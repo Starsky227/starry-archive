@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>星空档案馆</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <header class="sidebar__head">
+          <div class="brand">
+            <span class="brand__mark" aria-hidden="true">✦</span>
+            <h1 class="brand__name">星空档案馆</h1>
+          </div>
+          <button id="btn-new" class="btn btn--primary" type="button" title="新建笔记（Ctrl+N）">
+            ＋ 新建
+          </button>
+        </header>
+
+        <div class="search">
+          <input
+            id="search"
+            class="search__input"
+            type="search"
+            placeholder="搜索标题或正文…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+
+        <div class="list-head">
+          <span>全部笔记</span>
+          <span id="note-count" class="list-head__count">0</span>
+        </div>
+
+        <ul id="note-list" class="note-list" role="listbox" aria-label="笔记列表"></ul>
+
+        <footer class="sidebar__foot">
+          <span id="storage-info" class="muted" title="存档文件位置"></span>
+        </footer>
+      </aside>
+
+      <main class="editor">
+        <div id="empty-state" class="empty">
+          <p class="empty__title">档案馆还空着</p>
+          <p class="empty__hint">点左上角「＋ 新建」，或按 <kbd>Ctrl</kbd> + <kbd>N</kbd> 开始记录。</p>
+        </div>
+
+        <section id="editor-pane" class="pane" hidden>
+          <div class="pane__bar">
+            <input
+              id="note-title"
+              class="pane__title"
+              type="text"
+              placeholder="无标题笔记"
+              maxlength="120"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <div class="pane__actions">
+              <span id="save-status" class="status" aria-live="polite"></span>
+              <button id="btn-delete" class="btn btn--danger" type="button" title="删除这篇笔记">
+                删除
+              </button>
+            </div>
+          </div>
+
+          <textarea
+            id="note-body"
+            class="pane__body"
+            placeholder="在这里写下你的想法……"
+            spellcheck="false"
+          ></textarea>
+
+          <div class="pane__meta">
+            <span id="note-meta" class="muted"></span>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="confirm-dialog" class="dialog">
+      <p class="dialog__title">删除这篇笔记？</p>
+      <p id="confirm-text" class="dialog__text"></p>
+      <p class="dialog__note">删除后无法撤销，存档里会立刻抹掉这篇。</p>
+      <div class="dialog__actions">
+        <button id="confirm-cancel" class="btn" type="button">取消</button>
+        <button id="confirm-ok" class="btn btn--danger" type="button">删除</button>
+      </div>
+    </dialog>
+  </body>
+</html>
