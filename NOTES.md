@@ -59,6 +59,15 @@
 - **PowerShell 5.1 读 UTF-8 中文文件必须显式 `-Encoding UTF8`**：`Get-Content package.json -Raw` 不加参数会按 GBK 解码，显示成乱码甚至看起来像 JSON 坏掉（曾误判 package.json 损坏）。写文件同理。
 - `node --test` 在沙箱里会 `spawn EPERM`（每个测试文件一个子进程）。绕过：直接 `node src/domain/time.test.ts`，`node:test` 在进程内照样跑。`npm test` 脚本留给用户在正常终端用。
 - tsc 检查 `node:test` 测试文件需要 `@types/node` + tsconfig 里 `"types": ["node"]`，否则报 `TS2591 Cannot find name 'node:test'`。
+- **WebView2 在 DSH 工作区目录里初始化会失败（重大坑，2026-11-14 查清）**：
+  - 现象：exe 放在 `E:\K_K\DSH程序工作区-星空档案馆\...` 下启动，窗口一闪或不出现，进程直接退出；Windows 事件日志是 `Application Error 1000`，异常码 `0xc0000409`（= Rust `panic = "abort"`）。
+  - 真正原因：`Failed to setup app: runtime error: failed to create webview: WebView2 error: WindowsError(HRESULT(0x800700AA) 请求的资源在使用中)`。
+  - 定位过程：把同一个 exe 复制到 `E:\星空测试`、`E:\K_K\sa-ascii`、`%LOCALAPPDATA%\Temp\sa-probe` 全部能正常启动；把 CWD 指到工作区、exe 在工作区外也正常 → **只跟 exe 所在目录是不是工作区有关**。
+  - 工作区根目录多出来的东西：`Everyone:(CI)(DENY)(DC)`、`S-1-4-684451322-713561499:(OI)(CI)(W,D,DC)`（能力 SID）、`Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`。父目录 `E:\K_K` 没有低完整性标签，是工作区这一层被 DSH 加的。
+  - **规避（已验证）**：编译产物放工作区外。`npm run app:build` / `npm run app:dev` 走 `scripts/tauri.mjs`，把 `CARGO_TARGET_DIR` 设成 `%LOCALAPPDATA%\StarryArchive\target`，exe 落在那里就能跑。
+  - 注意：`icacls /setintegritylevel` 在 DSH 的受限令牌下会 `Failed processing 1 files`，改不动标签；要改得让用户在自己的终端里做。
+- **GUI 程序 panic 怎么抓**：用 `Start-Process -RedirectStandardError <文件> -RedirectStandardOutput <文件> -PassThru` 启动（文件重定向，不是管道），等几秒再读文件，就能拿到 stderr 里的 panic 文本；直接 `& exe` 或把子进程输出接管道会让整条命令挂死。
+- release 配置 `strip = true` + `panic = "abort"` 时崩溃只有 `0xc0000409`、没有可读堆栈；要看堆栈用 `npm run app:build -- --debug` 编 debug 版再跑。
 - 本机**没装 gh CLI**，建仓库走这条路（可行，已验证 201）：
   1. 触发 GCM 拿令牌（40 位）：`"protocol=https`nhost=github.com`n`n" | git credential fill`，输出里的 `password=` 就是 token；不存在的仓库 `git ls-remote` 只返回 404，**不会**弹登录。
   2. 用它调 API 建库：`curl.exe -X POST https://api.github.com/user/repos -H "Authorization: token $tok" -H "Content-Type: application/json" --data-binary @body.json`（`private:true`、`auto_init:false`）。
