@@ -23,12 +23,32 @@
   ```
   彻底解决需重启 DSH。
 - `npm --version` 在 `$( ... 2>&1)` 形式下可能返回空串，改用 `& npm.cmd --version` 判断。
+- git 全局配置已写入：`user.name=Starsky227`、`user.email=kennywang237@gmail.com`、`init.defaultBranch=main`、`core.autocrlf=true`、`core.quotepath=false`、`credential.helper=manager`。
+
+## 架构
+
+- 形态：本地离线记事本小工具，单窗口。**技术栈定为 Tauri 2 + Vite 8 + 原生 TypeScript**（不用前端框架，为了依赖少）。
+- 前端：`index.html` / `src/main.ts`（界面与自动保存）/ `src/notes.ts`（数据层）/ `src/styles.css`（深空主题）。
+- 存档：Rust 端 `load_notes` / `save_notes` / `storage_path` 三个命令，JSON 存 `%APPDATA%\com.starsky227.archive\notes.json`，写入用「先写 `.tmp` 再 rename」保证原子性。
+- 浏览器降级：`src/notes.ts` 用 `"__TAURI_INTERNALS__" in window` 判断环境，非 Tauri 时退到 localStorage —— 这样没装 Rust 也能 `npm run dev` 调 UI。
+- 关键版本（2026-11）：vite 8.3.8、typescript 6.0、@tauri-apps/api 2.x、tauri 2、Rust edition 2024。
+- `productName` 保持 ASCII（`StarryArchive`，决定 exe 名），窗口标题用中文「星空档案馆」。
 
 ## 坑
 
 - 工作区根目录曾被 Windows 文件权限挡住（DSH 无法取得 `WRITE_OWNER`，报 `SetNamedSecurityInfoW failed (Win32 5)`）。已用 skill `diagnose-windows-sandbox-acl` 修复；备份与回滚脚本在 `E:\K_K\dsh-acl-recovery`。
 - 该修复脚本无法直接 `&` 执行（执行策略 + `$script:` 变量在 scriptblock 里未初始化），必须用 `powershell.exe -ExecutionPolicy Bypass -File` 跑。
+- 用 `npm create tauri-app@latest . -m npm -t vanilla-ts -y` 会失败：npm 把 `-m`/`-t` 当自己的参数吞掉，剩下参数不够 → `IO error: not a terminal`。正确写法：
+  ```powershell
+  cmd.exe /c "npx --yes create-tauri-app@latest <目录> -m npm -t vanilla-ts --identifier com.starsky227.archive --yes"
+  ```
+  它会生成到指定子目录（不能直接生成到非空目录），再移到根目录。
+- git 全局 `core.autocrlf=true`，add 时会打印一堆 `LF will be replaced by CRLF` 警告，属正常现象，不影响提交。
+- 脚手架默认带 `tauri-plugin-opener` 依赖 + `opener:default` 能力项；删依赖时必须同时删 `lib.rs` 的 `.plugin(...)`、`capabilities/default.json` 里的 `opener:default`，否则权限校验报未知项。
 
 ## 项目
 
-- 目标：本地离线记事本类小工具（MVP 离线，未来可能联网版）。技术栈待定。
+- 目标：本地离线记事本类小工具（MVP 离线，未来可能联网版）。
+- 已初始化 git 仓库（分支 `main`），首个提交 `2c0855e`。远程仓库尚未创建。
+- GitHub 账号：`Starsky227` / `kennywang237@gmail.com`；认证走 Git Credential Manager（首次 push 弹浏览器登录），不需要 SSH 密钥。
+- 待办：Tauri 编译需要 Rust 工具链 + 微软 C++ 生成工具，**尚未安装**；装好后才能 `npm run tauri dev` / `tauri build`。
