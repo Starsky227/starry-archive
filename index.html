@@ -9,87 +9,195 @@
   </head>
 
   <body>
-    <div class="app">
-      <aside class="sidebar">
-        <header class="sidebar__head">
-          <div class="brand">
-            <span class="brand__mark" aria-hidden="true">✦</span>
-            <h1 class="brand__name">星空档案馆</h1>
-          </div>
-          <button id="btn-new" class="btn btn--primary" type="button" title="新建笔记（Ctrl+N）">
-            ＋ 新建
+    <!-- ========== 档案库 ========== -->
+    <section id="screen-picker" class="screen">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand__mark" aria-hidden="true">✦</span>
+          <h1 class="brand__name">星空档案馆</h1>
+        </div>
+        <div class="topbar__spacer"></div>
+        <button id="btn-new-archive" class="btn btn--primary" type="button">＋ 新建档案</button>
+      </header>
+
+      <div class="picker">
+        <div id="archive-grid" class="archive-grid"></div>
+        <p id="picker-empty" class="empty-hint" hidden>
+          还没有档案。新建一份，先定好时间格式，然后就能开始记录了。
+        </p>
+      </div>
+
+      <footer class="picker__foot">
+        <span id="storage-path" class="muted"></span>
+      </footer>
+    </section>
+
+    <!-- ========== 档案主页 ========== -->
+    <section id="screen-archive" class="screen" hidden>
+      <header class="topbar topbar--archive">
+        <button id="btn-back" class="btn btn--ghost" type="button">← 档案库</button>
+        <h1 id="archive-title" class="topbar__title"></h1>
+        <span id="archive-units" class="badge"></span>
+        <div class="topbar__spacer"></div>
+        <button id="btn-add-entry" class="btn btn--primary" type="button">＋ 条目</button>
+        <button id="btn-add-section" class="btn" type="button">＋ 板块</button>
+      </header>
+
+      <section class="timeline" id="timeline">
+        <div class="timeline__bar">
+          <button id="btn-latest" class="btn btn--ghost" type="button" title="跳到最新的时间点">
+            回到最新
           </button>
-        </header>
-
-        <div class="search">
-          <input
-            id="search"
-            class="search__input"
-            type="search"
-            placeholder="搜索标题或正文…"
-            autocomplete="off"
-            spellcheck="false"
-          />
+          <span id="timeline-cursor" class="timeline__cursor-label">—</span>
+          <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
+          <div class="timeline__spacer"></div>
+          <span id="timeline-hint" class="muted">拖动或点击时间轴切换时间点</span>
+          <button id="btn-zoom-out" class="btn btn--icon" type="button" title="缩小时间轴">−</button>
+          <button id="btn-zoom-in" class="btn btn--icon" type="button" title="放大时间轴">＋</button>
         </div>
-
-        <div class="list-head">
-          <span>全部笔记</span>
-          <span id="note-count" class="list-head__count">0</span>
-        </div>
-
-        <ul id="note-list" class="note-list" role="listbox" aria-label="笔记列表"></ul>
-
-        <footer class="sidebar__foot">
-          <span id="storage-info" class="muted" title="存档文件位置"></span>
-        </footer>
-      </aside>
-
-      <main class="editor">
-        <div id="empty-state" class="empty">
-          <p class="empty__title">档案馆还空着</p>
-          <p class="empty__hint">点左上角「＋ 新建」，或按 <kbd>Ctrl</kbd> + <kbd>N</kbd> 开始记录。</p>
-        </div>
-
-        <section id="editor-pane" class="pane" hidden>
-          <div class="pane__bar">
-            <input
-              id="note-title"
-              class="pane__title"
-              type="text"
-              placeholder="无标题笔记"
-              maxlength="120"
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <div class="pane__actions">
-              <span id="save-status" class="status" aria-live="polite"></span>
-              <button id="btn-delete" class="btn btn--danger" type="button" title="删除这篇笔记">
-                删除
-              </button>
+        <div id="timeline-scroll" class="timeline__scroll">
+          <div id="timeline-track" class="timeline__track">
+            <div id="timeline-keys" class="timeline__keys"></div>
+            <div id="timeline-playhead" class="timeline__playhead">
+              <span class="timeline__playhead-cap"></span>
             </div>
           </div>
+        </div>
+      </section>
 
-          <textarea
-            id="note-body"
-            class="pane__body"
-            placeholder="在这里写下你的想法……"
-            spellcheck="false"
-          ></textarea>
-
-          <div class="pane__meta">
-            <span id="note-meta" class="muted"></span>
+      <div class="workspace">
+        <aside class="sidebar">
+          <div class="sidebar__block">
+            <h2 class="sidebar__title">置顶标签</h2>
+            <div id="pinned-tags" class="tag-cloud"></div>
           </div>
-        </section>
-      </main>
-    </div>
+          <div class="sidebar__block">
+            <h2 class="sidebar__title">全部标签</h2>
+            <div id="all-tags" class="tag-cloud tag-cloud--scroll"></div>
+          </div>
+          <div class="sidebar__block sidebar__block--grow">
+            <h2 class="sidebar__title">板块</h2>
+            <ul id="section-list" class="section-list"></ul>
+          </div>
+        </aside>
 
+        <main id="board" class="board"></main>
+      </div>
+    </section>
+
+    <!-- ========== 新建档案 ========== -->
+    <dialog id="archive-dialog" class="dialog dialog--wide">
+      <form id="archive-form" class="form">
+        <h2 class="dialog__title">新建档案</h2>
+
+        <label class="field">
+          <span class="field__label">档案名</span>
+          <input id="archive-name" class="input" type="text" maxlength="60" placeholder="比如：群星纪年" required />
+        </label>
+
+        <div class="field">
+          <span class="field__label">时间格式（从粗到细，可自定义）</span>
+          <div id="unit-rows" class="unit-rows"></div>
+          <div class="unit-actions">
+            <button id="btn-add-unit" class="btn btn--ghost" type="button">＋ 更细一级</button>
+            <span id="unit-preview" class="muted"></span>
+          </div>
+          <div id="unit-presets" class="presets"></div>
+        </div>
+
+        <div class="dialog__actions">
+          <button id="archive-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--primary" type="submit">创建档案</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 板块 ========== -->
+    <dialog id="section-dialog" class="dialog">
+      <form id="section-form" class="form">
+        <h2 id="section-dialog-title" class="dialog__title">新建板块</h2>
+
+        <label class="field">
+          <span class="field__label">板块名</span>
+          <input id="section-name" class="input" type="text" maxlength="40" placeholder="比如：头条" required />
+        </label>
+
+        <div class="field">
+          <span class="field__label">类型</span>
+          <label class="radio">
+            <input type="radio" name="section-kind" value="normal" checked />
+            <span>普通板块（报纸分区：头条、侧边栏……）</span>
+          </label>
+          <label class="radio">
+            <input type="radio" name="section-kind" value="entity" />
+            <span>实体板块（人物、物品、设定，可被正文引用）</span>
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field__label">板块标签（逗号分隔）</span>
+          <input id="section-tags" class="input" type="text" placeholder="头条, 主线" />
+        </label>
+
+        <label class="field">
+          <span class="field__label">备注</span>
+          <textarea id="section-note" class="input" rows="2" placeholder="这个板块放什么"></textarea>
+        </label>
+
+        <div class="dialog__actions">
+          <button id="section-delete" class="btn btn--danger" type="button" hidden>删除板块</button>
+          <div class="spacer"></div>
+          <button id="section-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 条目 ========== -->
+    <dialog id="entry-dialog" class="dialog dialog--wide">
+      <form id="entry-form" class="form">
+        <div class="dialog__head">
+          <h2 id="entry-dialog-title" class="dialog__title">新建条目</h2>
+          <span id="entry-stamp" class="badge badge--accent"></span>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span class="field__label">标题</span>
+            <input id="entry-title" class="input" type="text" maxlength="80" placeholder="这一条讲什么" />
+          </label>
+          <label class="field">
+            <span class="field__label">条目标签（逗号分隔）</span>
+            <input id="entry-tags" class="input" type="text" placeholder="人物, 主线" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field__label">正文</span>
+          <textarea id="entry-body" class="input input--body" rows="10" placeholder="写在这里。保存后会在当前时间点留下一个关键帧。"></textarea>
+        </label>
+
+        <div class="history">
+          <h3 class="history__title">版本历史 <span id="entry-history-count" class="muted"></span></h3>
+          <ul id="entry-history-list" class="history__list"></ul>
+        </div>
+
+        <div class="dialog__actions">
+          <button id="entry-delete" class="btn btn--danger" type="button">在此时间点移除</button>
+          <div class="spacer"></div>
+          <button id="entry-cancel" class="btn" type="button">取消</button>
+          <button id="entry-save" class="btn btn--primary" type="submit">写入这个时间点</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 通用确认 ========== -->
     <dialog id="confirm-dialog" class="dialog">
-      <p class="dialog__title">删除这篇笔记？</p>
+      <p class="dialog__title">确认</p>
       <p id="confirm-text" class="dialog__text"></p>
-      <p class="dialog__note">删除后无法撤销，存档里会立刻抹掉这篇。</p>
       <div class="dialog__actions">
         <button id="confirm-cancel" class="btn" type="button">取消</button>
-        <button id="confirm-ok" class="btn btn--danger" type="button">删除</button>
+        <button id="confirm-ok" class="btn btn--danger" type="button">确定</button>
       </div>
     </dialog>
   </body>

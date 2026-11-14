@@ -2,12 +2,13 @@
   "name": "starry-archive",
   "private": true,
   "version": "0.1.0",
-  "description": "星空档案馆 — 本地离线笔记小工具",
+  "description": "星空档案馆 — 以时间轴为核心的本地档案工具",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "node --test src/domain/*.test.ts",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -15,7 +16,8 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
-    "vite": "^8.0.16",
-    "typescript": "~6.0.3"
+    "@types/node": "^26.6.6",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16"
   }
 }
