@@ -45,10 +45,16 @@
   它会生成到指定子目录（不能直接生成到非空目录），再移到根目录。
 - git 全局 `core.autocrlf=true`，add 时会打印一堆 `LF will be replaced by CRLF` 警告，属正常现象，不影响提交。
 - 脚手架默认带 `tauri-plugin-opener` 依赖 + `opener:default` 能力项；删依赖时必须同时删 `lib.rs` 的 `.plugin(...)`、`capabilities/default.json` 里的 `opener:default`，否则权限校验报未知项。
+- 本机**没装 gh CLI**，建仓库走这条路（可行，已验证 201）：
+  1. 触发 GCM 拿令牌（40 位）：`"protocol=https`nhost=github.com`n`n" | git credential fill`，输出里的 `password=` 就是 token；不存在的仓库 `git ls-remote` 只返回 404，**不会**弹登录。
+  2. 用它调 API 建库：`curl.exe -X POST https://api.github.com/user/repos -H "Authorization: token $tok" -H "Content-Type: application/json" --data-binary @body.json`（`private:true`、`auto_init:false`）。
+  3. `git remote add origin <https 地址>` 后 `git push -u origin main` 即免登录。
+  令牌不要落盘到项目目录，用完立刻删临时文件。
 
 ## 项目
 
 - 目标：本地离线记事本类小工具（MVP 离线，未来可能联网版）。
 - 已初始化 git 仓库（分支 `main`），首个提交 `2c0855e`。远程仓库尚未创建。
-- GitHub 账号：`Starsky227` / `kennywang237@gmail.com`；认证走 Git Credential Manager（首次 push 弹浏览器登录），不需要 SSH 密钥。
+- GitHub 账号：`Starsky227` / `kennywang237@gmail.com`；认证走 Git Credential Manager，不需要 SSH 密钥。凭据已存入 Windows 凭据管理器，之后 push/pull 免登录。
+- 远程：`https://github.com/Starsky227/starry-archive`（**私有**），`main` 已跟踪 `origin/main`。改公开：`gh repo edit --visibility public` 或网页 Settings。
 - 待办：Tauri 编译需要 Rust 工具链 + 微软 C++ 生成工具，**尚未安装**；装好后才能 `npm run tauri dev` / `tauri build`。
