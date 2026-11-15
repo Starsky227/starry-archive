@@ -1,180 +1,276 @@
 /**
- * 时间轴：关键帧条 + 可拖动的播放头。
+ * 时间轴：固定在窗口底部，播放头永远停在正中，滚动的是下面的刻度条。
  *
- * 滚轮左右平移、缩放按钮缩放、点击/拖动切换时间点。
- * 播放头可以停在两个关键帧之间 —— 那一刻显示的就是「上一个关键帧的状态」，
- * 停在第一个关键帧之前则是空版面，符合规划里的「更新制」。
+ * 交互对齐视频剪辑软件：滚轮/拖动手柄平移时间轴，播放头不动；
+ * 刻度按缩放层级自动换档（放大到一定程度才出现「日」这一级刻度）。
  */
 
 import type { Stamp, TimeUnit } from "../domain/types.ts";
 import { formatStamp, linearIndex, stampFromIndex, type TimeAxis } from "../domain/time.ts";
 
-const MIN_PX = 0.008;
-const MAX_PX = 80;
-const PAD = 48;
+const MIN_PX = 0.002;
+const MAX_PX = 90;
+/** 带文字的刻度之间至少留多少像素，决定换档时机。 */
+const LABEL_SPACING = 96;
+/** 最细一层无文字刻度之间至少留多少像素。 */
+const MINOR_SPACING = 15;
+const MAX_TICKS = 400;
 
-export interface TimelineData {
+export interface TimelineDocument {
   axis: TimeAxis;
   units: TimeUnit[];
   keyframes: Stamp[];
-  cursor: Stamp;
 }
 
-export interface TimelineElements {
-  scroll: HTMLElement;
-  track: HTMLElement;
-  keys: HTMLElement;
+interface TimelineElements {
+  viewport: HTMLElement;
+  ticks: HTMLElement;
   playhead: HTMLElement;
+}
+
+interface TickLevel {
+  /** 每次跨多少线性坐标。 */
+  step: number;
+  /** 对应的时间维度下标。 */
+  dim: number;
 }
 
 export class Timeline {
   private readonly els: TimelineElements;
   private readonly onCursor: (stamp: Stamp) => void;
 
-  private data: TimelineData;
-  private pxPerIndex = 6;
-  private origin = 0;
-  private dragging = false;
+  private doc: TimelineDocument;
+  private centerIndex = 1;
+  private px = 14;
+  private emittedKey = "";
+  private frame = 0;
+  private drag: { startX: number; startCenter: number } | null = null;
 
-  constructor(els: TimelineElements, initial: TimelineData, onCursor: (stamp: Stamp) => void) {
+  constructor(els: TimelineElements, doc: TimelineDocument, onCursor: (stamp: Stamp) => void) {
     this.els = els;
-    this.data = initial;
+    this.doc = doc;
     this.onCursor = onCursor;
+    this.bindEvents();
+    this.scheduleRender();
+  }
 
-    this.els.scroll.addEventListener(
+  /* ---------- 对外 ---------- */
+
+  /** 文档变了（新增了版本、改了板块）：保持当前视野中心不变，只重排刻度。 */
+  setDocument(doc: TimelineDocument): void {
+    this.doc = doc;
+    this.scheduleRender();
+  }
+
+  /** 打开档案时调用：把视野对准指定时间点。 */
+  reset(doc: TimelineDocument, cursor: Stamp): void {
+    this.doc = doc;
+    this.px = this.fitPx() ?? this.px;
+    this.centerIndex = linearIndex(cursor, doc.axis.bases);
+    this.scheduleRender();
+  }
+
+  goTo(stamp: Stamp): void {
+    this.centerIndex = linearIndex(stamp, this.doc.axis.bases);
+    this.scheduleRender();
+  }
+
+  step(delta: number): void {
+    this.centerIndex = Math.round(this.centerIndex) + delta;
+    this.scheduleRender();
+  }
+
+  zoom(direction: 1 | -1): void {
+    const ratio = direction > 0 ? 1.4 : 1 / 1.4;
+    this.px = clamp(this.px * ratio, MIN_PX, MAX_PX);
+    this.scheduleRender();
+  }
+
+  /** 缩放到刚好看到全部关键帧。 */
+  fit(): void {
+    const next = this.fitPx();
+    if (next === null) return;
+    this.px = next;
+    const indexes = this.keyIndexes();
+    this.centerIndex = (Math.min(...indexes) + Math.max(...indexes)) / 2;
+    this.scheduleRender();
+  }
+
+  /* ---------- 内部 ---------- */
+
+  private bindEvents(): void {
+    const viewport = this.els.viewport;
+
+    viewport.addEventListener(
       "wheel",
       (event) => {
         event.preventDefault();
-        this.els.scroll.scrollLeft += event.deltaY + event.deltaX;
+        // 向下滚 = 往未来走
+        this.centerIndex = this.clampCenter(this.centerIndex + (event.deltaY + event.deltaX) / this.px);
+        this.scheduleRender();
       },
       { passive: false },
     );
 
-    this.els.track.addEventListener("pointerdown", (event) => {
-      this.dragging = true;
-      this.els.track.setPointerCapture(event.pointerId);
-      this.pointToCursor(event.clientX);
+    viewport.addEventListener("pointerdown", (event) => {
+      viewport.setPointerCapture(event.pointerId);
+      this.drag = { startX: event.clientX, startCenter: this.centerIndex };
     });
 
-    this.els.track.addEventListener("pointermove", (event) => {
-      if (!this.dragging) return;
-      this.pointToCursor(event.clientX);
+    viewport.addEventListener("pointermove", (event) => {
+      if (!this.drag) return;
+      const moved = (event.clientX - this.drag.startX) / this.px;
+      this.centerIndex = this.clampCenter(this.drag.startCenter - moved);
+      this.scheduleRender();
     });
 
     const stop = () => {
-      this.dragging = false;
+      this.drag = null;
     };
-    this.els.track.addEventListener("pointerup", stop);
-    this.els.track.addEventListener("pointercancel", stop);
+    viewport.addEventListener("pointerup", stop);
+    viewport.addEventListener("pointercancel", stop);
+
+    window.addEventListener("resize", () => this.scheduleRender());
   }
 
-  setData(next: TimelineData): void {
-    this.data = next;
-    this.render();
+  private keyIndexes(): number[] {
+    return this.doc.keyframes.map((stamp) => linearIndex(stamp, this.doc.axis.bases));
   }
 
-  zoom(direction: 1 | -1): void {
-    const ratio = direction > 0 ? 1.35 : 1 / 1.35;
-    const next = clamp(this.pxPerIndex * ratio, MIN_PX, MAX_PX);
-    if (next === this.pxPerIndex) return;
+  /** 关键帧跨度刚好铺满视口所需的缩放；关键帧少于两个时返回 null。 */
+  private fitPx(): number | null {
+    const indexes = this.keyIndexes();
+    if (indexes.length < 2) return null;
 
-    const cursorX = this.cursorOffset();
-    const viewportCenter = this.els.scroll.clientWidth / 2;
+    const width = this.els.viewport.clientWidth;
+    if (width <= 0) return null;
 
-    this.pxPerIndex = next;
-    this.render();
-    this.els.scroll.scrollLeft = cursorX - viewportCenter;
+    const span = Math.max(1, Math.max(...indexes) - Math.min(...indexes));
+    return clamp(width / span / 1.15, MIN_PX, MAX_PX);
   }
 
-  /** 缩放到刚好能看到全部关键帧。 */
-  fit(): void {
-    const { axis, keyframes } = this.data;
-    if (keyframes.length === 0) return;
+  private clampCenter(index: number): number {
+    const indexes = this.keyIndexes();
+    if (indexes.length === 0) return index;
 
-    const indices = keyframes.map((stamp) => linearIndex(stamp, axis.bases));
-    const span = Math.max(1, Math.max(...indices) - Math.min(...indices) + 1);
-    const width = Math.max(240, this.els.scroll.clientWidth - PAD);
-    this.pxPerIndex = clamp(width / span, MIN_PX, MAX_PX);
-    this.render();
+    const min = Math.min(...indexes);
+    const max = Math.max(...indexes);
+    const pad = Math.max(24, (max - min) * 2);
+    return Math.min(max + pad, Math.max(min - pad, index));
   }
 
-  /** 把播放头滚到视野中间。 */
-  revealCursor(): void {
-    const cursorX = this.cursorOffset();
-    this.els.scroll.scrollLeft = cursorX - this.els.scroll.clientWidth / 2;
-  }
-
-  private cursorOffset(): number {
-    const { axis, cursor } = this.data;
-    return (linearIndex(cursor, axis.bases) - this.origin) * this.pxPerIndex;
-  }
-
-  private pointToCursor(clientX: number): void {
-    const rect = this.els.track.getBoundingClientRect();
-    const offset = clientX - rect.left;
-    const index = this.origin + offset / this.pxPerIndex;
-    const stamp = stampFromIndex(Math.round(index), this.data.axis);
-    this.onCursor(stamp);
+  private scheduleRender(): void {
+    if (this.frame !== 0) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.render();
+    });
   }
 
   private render(): void {
-    const { axis, units, keyframes, cursor } = this.data;
+    const width = this.els.viewport.clientWidth;
+    if (width <= 0) return;
 
-    const indices = keyframes.map((stamp) => linearIndex(stamp, axis.bases));
-    const cursorIndex = linearIndex(cursor, axis.bases);
+    const { axis, units, keyframes } = this.doc;
+    const half = width / 2;
+    const leftIndex = this.centerIndex - half / this.px;
+    const rightIndex = this.centerIndex + half / this.px;
 
-    const lowest = Math.min(cursorIndex, ...(indices.length > 0 ? indices : [cursorIndex]));
-    const highest = Math.max(cursorIndex, ...(indices.length > 0 ? indices : [cursorIndex]));
+    const fragment = document.createDocumentFragment();
 
-    const nextOrigin = lowest - 1;
-    if (nextOrigin !== this.origin) {
-      // 起点变了就让滚动位置同步补回去，避免画面突然跳一下
-      this.els.scroll.scrollLeft += (this.origin - nextOrigin) * this.pxPerIndex;
-      this.origin = nextOrigin;
-    }
+    const levels = buildLevels(axis.bases);
+    const labeled = levels.find((level) => level.step * this.px >= LABEL_SPACING) ?? levels[levels.length - 1];
+    const minor = levels
+      .filter((level) => level.step < labeled.step && level.step * this.px >= MINOR_SPACING)
+      .pop();
 
-    const width = Math.max(240, (highest - this.origin + 2) * this.pxPerIndex + PAD * 2);
-    this.els.track.style.width = `${width}px`;
+    if (minor) this.drawTicks(fragment, minor, leftIndex, rightIndex, false);
+    this.drawTicks(fragment, labeled, leftIndex, rightIndex, true);
 
-    this.els.keys.replaceChildren();
-    let previousX = -Infinity;
-
-    keyframes.forEach((stamp, i) => {
-      const x = (indices[i] - this.origin) * this.pxPerIndex;
+    for (const stamp of keyframes) {
+      const index = linearIndex(stamp, axis.bases);
+      if (index < leftIndex - 1 || index > rightIndex + 1) continue;
 
       const key = document.createElement("button");
       key.type = "button";
       key.className = "keyframe";
-      key.style.left = `${x}px`;
-      key.dataset.stamp = stamp.join("-");
+      key.style.left = `${(index - leftIndex) * this.px}px`;
       key.title = formatStamp(stamp, units);
 
       const dot = document.createElement("span");
       dot.className = "keyframe__dot";
       key.append(dot);
 
-      if (x - previousX >= 62) {
-        const label = document.createElement("span");
-        label.className = "keyframe__label";
-        label.textContent = formatStamp(stamp, units);
-        key.append(label);
-        previousX = x;
-      }
-
       key.addEventListener("pointerdown", (event) => {
         event.stopPropagation();
-        this.dragging = false;
-        this.onCursor(stamp);
-      });
-      key.addEventListener("click", (event) => {
-        event.stopPropagation();
+        this.drag = null;
+        this.goTo(stamp);
       });
 
-      this.els.keys.append(key);
-    });
+      fragment.append(key);
+    }
 
-    this.els.playhead.style.left = `${(cursorIndex - this.origin) * this.pxPerIndex}px`;
+    this.els.ticks.replaceChildren(fragment);
+    this.emitCursor();
   }
+
+  private drawTicks(
+    fragment: DocumentFragment,
+    level: TickLevel,
+    leftIndex: number,
+    rightIndex: number,
+    withLabel: boolean,
+  ): void {
+    const start = Math.ceil(leftIndex / level.step) * level.step;
+    const count = Math.floor((rightIndex - start) / level.step) + 1;
+    if (count <= 0 || count > MAX_TICKS) return;
+
+    for (let i = 0; i < count; i += 1) {
+      const index = start + i * level.step;
+      const tick = document.createElement("div");
+      tick.className = withLabel ? "tick tick--major" : "tick tick--minor";
+      tick.style.left = `${(index - leftIndex) * this.px}px`;
+
+      if (withLabel) {
+        const label = document.createElement("span");
+        label.className = "tick__label";
+        label.textContent = tickLabel(stampFromIndex(index, this.doc.axis), this.doc.units, level.dim);
+        tick.append(label);
+      }
+
+      fragment.append(tick);
+    }
+  }
+
+  private emitCursor(): void {
+    const stamp = stampFromIndex(Math.round(this.centerIndex), this.doc.axis);
+    const key = stamp.join("-");
+    if (key === this.emittedKey) return;
+    this.emittedKey = key;
+    this.onCursor(stamp);
+  }
+}
+
+/** 从最细到最粗，每一级「走一格」对应的线性步长。 */
+function buildLevels(bases: readonly number[]): TickLevel[] {
+  const levels: TickLevel[] = [];
+  let step = 1;
+  for (let dim = bases.length - 1; dim >= 0; dim -= 1) {
+    levels.push({ step, dim });
+    step *= bases[dim];
+  }
+  return levels;
+}
+
+/** 刻度文字：显示该维度本身和它的上一级，避免「11月」脱离年份。 */
+function tickLabel(stamp: Stamp, units: readonly TimeUnit[], dim: number): string {
+  if (units.length === 1) return `${stamp[0]}${units[0].label}`;
+
+  const from = Math.max(0, dim - 1);
+  return units
+    .slice(from, Math.min(units.length, dim + 1))
+    .map((unit, offset) => `${stamp[from + offset]}${unit.label}`)
+    .join("");
 }
 
 function clamp(value: number, min: number, max: number): number {

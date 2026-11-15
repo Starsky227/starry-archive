@@ -34,7 +34,10 @@
   - `project.ts`：`projectSections(doc, at)` 就是「更新制」—— 每个条目取 `stamp ≤ at` 的最新版本，`at=null` 取全链最新；条目排序按「首次出现的 stamp」而不是当前版本 stamp，否则改过的条目会跳到末尾。
   - `mutations.ts`：全部纯函数返回新 doc；同一时间点重复写入是覆盖（同 stamp 的 revision 替换）。
   - `serialize.ts`：读回时逐字段校验，结构不对返回 `null`，字段缺失补默认值。
-- 存储：每份档案一个 JSON，`%APPDATA%\com.starsky227.archive\archives\<id>.json`。Rust 命令：`storage_dir` / `list_archives` / `read_archive` / `write_archive` / `delete_archive`；id 只允许 `[A-Za-z0-9-_]` 防路径穿越；写入仍走 `.tmp` + rename。
+- 存储：每份档案一个 JSON，`%APPDATA%\com.starsky227.archive\archives\<id>.json`。Rust 命令：`storage_dir` / `startup_path` / `list_archives` / `read_archive` / `write_archive` / `delete_archive` / `read_text_file` / `write_text_file` / `open_folder`；id 只允许 `[A-Za-z0-9-_]` 防路径穿越；写入仍走临时文件 + rename。
+- 存档两种形态：**库内存档**（app data，新建档案走这条）与**外部文件**（`.stararchive`，通过「打开存档…」或双击关联打开，改动直接写回原路径）。`state.externalPath` 决定 `flush()` 写哪儿。
+- Tauri 插件：`tauri-plugin-dialog`（文件对话框，capability 需加 `dialog:default`）、`tauri-plugin-single-instance`（**必须第一个注册**，把第二次启动的 argv 转成 `open-file` 事件发给已有窗口）。双击关联还需 `bundle.fileAssociations`，且只有**安装版**才会注册注册表项。
+- 界面契约（2026-11-14 改版）：菜单栏在最顶部（文件/编辑/视图/帮助）；时间轴固定在窗口**底部**；**播放头固定居中**，滚动/拖动的是刻度条（`Timeline` 内部维护 `centerIndex`，不用原生 scroll，避免浏览器 33M px 宽度上限）；刻度按 `LABEL_SPACING=96px` / `MINOR_SPACING=15px` 自动换档，层级由混合进制的累积步长推导。
 - 浏览器降级：`src/storage.ts` 用 `"__TAURI_INTERNALS__" in window` 判断环境，非 Tauri 时退到 localStorage —— 没装 Rust 也能 `npm run dev` 调 UI。
 - 有意为之的取舍：**板块本身不参与时间旅行**（名称/标签改动立刻生效），只有条目有版本链。规划里没要求板块改名也留历史，先按简单实现。
 - 关键版本（2026-11）：vite 8.3.8、typescript 6.0、@tauri-apps/api 2.x、tauri 2.12、Rust edition 2024。

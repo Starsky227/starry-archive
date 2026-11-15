@@ -9,6 +9,10 @@ import type { ArchiveDoc } from "./domain/types.ts";
 import { parseArchive, serializeArchive } from "./domain/serialize.ts";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+/** 是否跑在桌面版（Tauri）里；浏览器预览时读写和文件对话框都不可用。 */
+export const isTauri = inTauri;
+
 const INDEX_KEY = "starry-archive:index";
 const docKey = (id: string) => `starry-archive:doc:${id}`;
 
@@ -103,5 +107,40 @@ export async function archiveStorageDir(): Promise<string> {
   } catch (err) {
     console.error("获取存档目录失败", err);
     return "";
+  }
+}
+
+/* ---------- 外部存档文件（.stararchive） ---------- */
+
+/** 读取任意路径的存档文件。 */
+export async function readArchiveFile(path: string): Promise<ArchiveDoc | null> {
+  try {
+    const raw = await invoke<string>("read_text_file", { path });
+    return parseArchive(raw);
+  } catch (err) {
+    console.error("读取存档文件失败", err);
+    return null;
+  }
+}
+
+/** 把文档写回任意路径（原子写由 Rust 侧保证）。 */
+export async function writeArchiveFile(path: string, doc: ArchiveDoc): Promise<void> {
+  await invoke("write_text_file", { path, data: serializeArchive(doc) });
+}
+
+/** 在资源管理器里打开存档目录。 */
+export async function openArchiveFolder(): Promise<void> {
+  if (!inTauri) return;
+  await invoke("open_folder", { path: await archiveStorageDir() });
+}
+
+/** 启动参数里带的存档路径（双击关联文件时由系统传入）。 */
+export async function startupArchivePath(): Promise<string | null> {
+  if (!inTauri) return null;
+  try {
+    return await invoke<string | null>("startup_path");
+  } catch (err) {
+    console.error("读取启动参数失败", err);
+    return null;
   }
 }

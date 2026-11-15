@@ -9,13 +9,57 @@
   </head>
 
   <body>
+    <!-- ========== 菜单栏（软件层） ========== -->
+    <nav class="menubar" id="menubar">
+      <span class="menubar__brand" aria-hidden="true">✦</span>
+
+      <div class="menu" data-menu>
+        <button class="menu__title" type="button">文件</button>
+        <div class="menu__list" hidden>
+          <button type="button" data-action="new-archive">新建档案…</button>
+          <button type="button" data-action="open-archive">打开存档…<span class="menu__key">Ctrl+O</span></button>
+          <button type="button" data-action="export">导出存档…</button>
+          <button type="button" data-action="save">立即保存<span class="menu__key">Ctrl+S</span></button>
+          <div class="menu__sep"></div>
+          <button type="button" data-action="back">返回档案库</button>
+          <button type="button" data-action="quit">退出</button>
+        </div>
+      </div>
+
+      <div class="menu" data-menu>
+        <button class="menu__title" type="button">编辑</button>
+        <div class="menu__list" hidden>
+          <button type="button" data-action="new-section">新建板块…</button>
+          <button type="button" data-action="new-entry">新建条目…<span class="menu__key">Ctrl+N</span></button>
+        </div>
+      </div>
+
+      <div class="menu" data-menu>
+        <button class="menu__title" type="button">视图</button>
+        <div class="menu__list" hidden>
+          <button type="button" data-action="zoom-in">放大时间轴<span class="menu__key">Ctrl +</span></button>
+          <button type="button" data-action="zoom-out">缩小时间轴<span class="menu__key">Ctrl −</span></button>
+          <button type="button" data-action="fit">适配全部关键帧</button>
+          <button type="button" data-action="latest">回到最新<span class="menu__key">End</span></button>
+        </div>
+      </div>
+
+      <div class="menu" data-menu>
+        <button class="menu__title" type="button">帮助</button>
+        <div class="menu__list" hidden>
+          <button type="button" data-action="about">关于星空档案馆</button>
+          <button type="button" data-action="open-folder">打开存档目录</button>
+        </div>
+      </div>
+
+      <div class="menubar__spacer"></div>
+      <span id="menubar-path" class="menubar__path" title=""></span>
+    </nav>
+
     <!-- ========== 档案库 ========== -->
     <section id="screen-picker" class="screen">
       <header class="topbar">
-        <div class="brand">
-          <span class="brand__mark" aria-hidden="true">✦</span>
-          <h1 class="brand__name">星空档案馆</h1>
-        </div>
+        <h1 class="topbar__title">档案库</h1>
         <div class="topbar__spacer"></div>
         <button id="btn-new-archive" class="btn btn--primary" type="button">＋ 新建档案</button>
       </header>
@@ -34,7 +78,7 @@
 
     <!-- ========== 档案主页 ========== -->
     <section id="screen-archive" class="screen" hidden>
-      <header class="topbar topbar--archive">
+      <header class="topbar">
         <button id="btn-back" class="btn btn--ghost" type="button">← 档案库</button>
         <h1 id="archive-title" class="topbar__title"></h1>
         <span id="archive-units" class="badge"></span>
@@ -42,28 +86,6 @@
         <button id="btn-add-entry" class="btn btn--primary" type="button">＋ 条目</button>
         <button id="btn-add-section" class="btn" type="button">＋ 板块</button>
       </header>
-
-      <section class="timeline" id="timeline">
-        <div class="timeline__bar">
-          <button id="btn-latest" class="btn btn--ghost" type="button" title="跳到最新的时间点">
-            回到最新
-          </button>
-          <span id="timeline-cursor" class="timeline__cursor-label">—</span>
-          <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
-          <div class="timeline__spacer"></div>
-          <span id="timeline-hint" class="muted">拖动或点击时间轴切换时间点</span>
-          <button id="btn-zoom-out" class="btn btn--icon" type="button" title="缩小时间轴">−</button>
-          <button id="btn-zoom-in" class="btn btn--icon" type="button" title="放大时间轴">＋</button>
-        </div>
-        <div id="timeline-scroll" class="timeline__scroll">
-          <div id="timeline-track" class="timeline__track">
-            <div id="timeline-keys" class="timeline__keys"></div>
-            <div id="timeline-playhead" class="timeline__playhead">
-              <span class="timeline__playhead-cap"></span>
-            </div>
-          </div>
-        </div>
-      </section>
 
       <div class="workspace">
         <aside class="sidebar">
@@ -83,6 +105,29 @@
 
         <main id="board" class="board"></main>
       </div>
+
+      <!-- 时间轴固定在窗口底部 -->
+      <section class="timeline" id="timeline">
+        <div class="timeline__bar">
+          <button id="btn-latest" class="btn btn--ghost" type="button" title="跳到最新的时间点">
+            回到最新
+          </button>
+          <span id="timeline-cursor" class="timeline__cursor-label">—</span>
+          <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
+          <div class="timeline__spacer"></div>
+          <span class="muted timeline__hint">滚轮平移 · 拖动刻度移动</span>
+          <button id="btn-zoom-out" class="btn btn--icon" type="button" title="缩小时间轴">−</button>
+          <button id="btn-zoom-in" class="btn btn--icon" type="button" title="放大时间轴">＋</button>
+          <button id="btn-fit" class="btn" type="button" title="缩放到刚好看到全部关键帧">适配</button>
+        </div>
+
+        <div id="timeline-viewport" class="timeline__viewport">
+          <div id="timeline-ticks" class="timeline__ticks"></div>
+          <div class="timeline__playhead" aria-hidden="true">
+            <span class="timeline__playhead-cap"></span>
+          </div>
+        </div>
+      </section>
     </section>
 
     <!-- ========== 新建档案 ========== -->
@@ -198,6 +243,19 @@
       <div class="dialog__actions">
         <button id="confirm-cancel" class="btn" type="button">取消</button>
         <button id="confirm-ok" class="btn btn--danger" type="button">确定</button>
+      </div>
+    </dialog>
+
+    <!-- ========== 关于 ========== -->
+    <dialog id="about-dialog" class="dialog">
+      <h2 class="dialog__title">星空档案馆</h2>
+      <p class="dialog__text">
+        以时间轴为核心的本地档案工具。每次写入都在时间轴上留下一个关键帧，拖到任何时间点就能看到那一刻的版面。
+      </p>
+      <p class="dialog__text muted" id="about-versions"></p>
+      <div class="dialog__actions">
+        <div class="spacer"></div>
+        <button id="about-close" class="btn btn--primary" type="button">知道了</button>
       </div>
     </dialog>
   </body>

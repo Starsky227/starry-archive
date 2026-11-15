@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "主窗口的默认权限：只开放核心能力，笔记读写走自定义命令。",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:default"]
 }

@@ -3,7 +3,15 @@
  *
  * 数据流：任何改动 → 不可变的 ArchiveDoc → 立刻投影出「当前时间点的版面」→ 渲染；
  * 落盘是防抖的，界面不等 IO。
+ *
+ * 存档两种形态：
+ *  - 库内存档：存在应用数据目录的 archives/ 下（新建档案走这条）
+ *  - 外部文件：通过「打开存档…」或双击关联文件打开的 .stararchive，改动直接写回原文件
  */
+
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import {
   addEntry,
@@ -31,17 +39,20 @@ import {
   createAxis,
   defaultUnits,
   formatStamp,
-  stepStamp,
-  type TimeAxis,
 } from "./domain/time.ts";
 import type { ArchiveDoc, Section, SectionKind, Stamp, TimeUnit } from "./domain/types.ts";
-import { Timeline } from "./ui/timeline.ts";
+import { Timeline, type TimelineDocument } from "./ui/timeline.ts";
 import {
   archiveStorageDir,
+  isTauri,
   listStoredArchives,
+  openArchiveFolder,
   readArchiveDoc,
+  readArchiveFile,
   removeArchiveDoc,
+  startupArchivePath,
   writeArchiveDoc,
+  writeArchiveFile,
   type StoredArchive,
 } from "./storage.ts";
 
@@ -53,6 +64,7 @@ function must<T extends Element>(selector: string): T {
   return el;
 }
 
+const menubarPathEl = must<HTMLElement>("#menubar-path");
 const screenPicker = must<HTMLElement>("#screen-picker");
 const screenArchive = must<HTMLElement>("#screen-archive");
 const archiveGrid = must<HTMLElement>("#archive-grid");
@@ -71,6 +83,7 @@ const timelineModeEl = must<HTMLElement>("#timeline-mode");
 const btnLatest = must<HTMLButtonElement>("#btn-latest");
 const btnZoomIn = must<HTMLButtonElement>("#btn-zoom-in");
 const btnZoomOut = must<HTMLButtonElement>("#btn-zoom-out");
+const btnFit = must<HTMLButtonElement>("#btn-fit");
 
 const pinnedTagsEl = must<HTMLElement>("#pinned-tags");
 const allTagsEl = must<HTMLElement>("#all-tags");
@@ -112,6 +125,10 @@ const confirmTextEl = must<HTMLElement>("#confirm-text");
 const confirmOk = must<HTMLButtonElement>("#confirm-ok");
 const confirmCancel = must<HTMLButtonElement>("#confirm-cancel");
 
+const aboutDialog = must<HTMLDialogElement>("#about-dialog");
+const aboutVersions = must<HTMLElement>("#about-versions");
+const aboutClose = must<HTMLButtonElement>("#about-close");
+
 /* ---------- 状态 ---------- */
 
 interface EntryDialogState {
@@ -122,6 +139,8 @@ interface EntryDialogState {
 interface State {
   archives: StoredArchive[];
   doc: ArchiveDoc | null;
+  /** 非空表示当前编辑的是外部存档文件，写回这个路径。 */
+  externalPath: string | null;
   cursor: Stamp;
   tagFilter: string | null;
   unitDraft: TimeUnit[];
@@ -132,6 +151,7 @@ interface State {
 const state: State = {
   archives: [],
   doc: null,
+  externalPath: null,
   cursor: [1, 1, 1],
   tagFilter: null,
   unitDraft: defaultUnits(),
@@ -141,15 +161,14 @@ const state: State = {
 
 const timeline = new Timeline(
   {
-    scroll: must<HTMLElement>("#timeline-scroll"),
-    track: must<HTMLElement>("#timeline-track"),
-    keys: must<HTMLElement>("#timeline-keys"),
-    playhead: must<HTMLElement>("#timeline-playhead"),
+    viewport: must<HTMLElement>("#timeline-viewport"),
+    ticks: must<HTMLElement>("#timeline-ticks"),
+    playhead: must<HTMLElement>(".timeline__playhead"),
   },
-  { axis: createAxis(defaultUnits()), units: defaultUnits(), keyframes: [], cursor: [1, 1, 1] },
+  { axis: createAxis(defaultUnits()), units: defaultUnits(), keyframes: [] },
   (stamp) => {
     state.cursor = stamp;
-    renderArchive();
+    renderView();
   },
 );
 
@@ -177,6 +196,15 @@ function formatWallTime(ms: number): string {
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
 
+function showToast(text: string): void {
+  const toast = document.createElement("div");
+  toast.className = "toast";
+  toast.textContent = text;
+  document.body.append(toast);
+  window.setTimeout(() => toast.classList.add("toast--out"), 2200);
+  window.setTimeout(() => toast.remove(), 2800);
+}
+
 function askConfirm(text: string, okLabel = "确定"): Promise<boolean> {
   confirmTextEl.textContent = text;
   confirmOk.textContent = okLabel;
@@ -202,6 +230,8 @@ function askConfirm(text: string, okLabel = "确定"): Promise<boolean> {
 function setScreen(name: "picker" | "archive"): void {
   screenPicker.hidden = name !== "picker";
   screenArchive.hidden = name !== "archive";
+  if (name === "picker") menubarPathEl.textContent = "";
+  updateMenuState();
 }
 
 /* ---------- 落盘 ---------- */
@@ -219,7 +249,9 @@ function persist(): void {
 }
 
 async function flush(): Promise<void> {
-  if (!state.doc) return;
+  const doc = state.doc;
+  if (!doc) return;
+
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -231,10 +263,11 @@ async function flush(): Promise<void> {
 
   saving = true;
   try {
-    await writeArchiveDoc(state.doc);
+    if (state.externalPath) await writeArchiveFile(state.externalPath, doc);
+    else await writeArchiveDoc(doc);
   } catch (err) {
     console.error("保存档案失败", err);
-    await askConfirm("档案保存失败，可能是存档目录没有写权限。", "知道了");
+    await askConfirm("档案保存失败，可能是目标文件或目录没有写权限。", "知道了");
   } finally {
     saving = false;
   }
@@ -276,12 +309,12 @@ function renderPicker(): void {
 
     card.append(name, meta, del);
     card.addEventListener("click", () => {
-      void openArchive(item.id);
+      void openLibraryArchive(item.id);
     });
     card.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        void openArchive(item.id);
+        void openLibraryArchive(item.id);
       }
     });
 
@@ -297,20 +330,27 @@ async function deleteArchive(item: StoredArchive): Promise<void> {
   await refreshPicker();
 }
 
-async function openArchive(id: string): Promise<void> {
+/** 打开库内存档。 */
+async function openLibraryArchive(id: string): Promise<void> {
   const doc = await readArchiveDoc(id);
   if (!doc) {
     await askConfirm("档案读取失败，文件可能已损坏。", "知道了");
     return;
   }
+  await openDocument(doc, null);
+}
 
+/** 打开一份文档（库内或外部文件）。 */
+async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promise<void> {
   state.doc = doc;
+  state.externalPath = externalPath;
   state.tagFilter = null;
   state.cursor = initialCursor(doc);
+
   setScreen("archive");
-  renderArchive();
-  timeline.fit();
-  timeline.revealCursor();
+  timeline.reset(timelineDocument(doc), state.cursor);
+  renderView();
+  updatePathLabel();
 }
 
 /** 打开档案时的默认游标：有内容就停在最新关键帧。 */
@@ -326,23 +366,46 @@ function initialCursor(doc: ArchiveDoc): Stamp {
   return doc.meta.units.map(() => 1);
 }
 
-/* ---------- 档案主页渲染 ---------- */
+function updatePathLabel(): void {
+  const doc = state.doc;
+  if (!doc) {
+    menubarPathEl.textContent = "";
+    menubarPathEl.title = "";
+    return;
+  }
 
-function axisFor(doc: ArchiveDoc, cursor: Stamp): TimeAxis {
-  return createAxis(doc.meta.units, [...keyframeStamps(doc), cursor]);
+  const text = state.externalPath ? `打开中：${state.externalPath}` : `库内存档 · ${doc.meta.name}`;
+  menubarPathEl.textContent = text;
+  menubarPathEl.title = state.externalPath ?? "";
 }
 
+/* ---------- 档案主页渲染 ---------- */
+
+function timelineDocument(doc: ArchiveDoc): TimelineDocument {
+  return {
+    axis: createAxis(doc.meta.units, keyframeStamps(doc)),
+    units: doc.meta.units,
+    keyframes: keyframeStamps(doc),
+  };
+}
+
+/** 文档结构变了：重排时间轴刻度，再重画版面。 */
 function renderArchive(): void {
   const doc = state.doc;
   if (!doc) return;
+  timeline.setDocument(timelineDocument(doc));
+  renderView();
+}
 
-  const axis = axisFor(doc, state.cursor);
+/** 只有游标或内容变了：不动时间轴视野。 */
+function renderView(): void {
+  const doc = state.doc;
+  if (!doc) return;
+
   const projected = projectSections(doc, state.cursor);
-
   renderHeader(doc);
   renderSidebar(doc, projected);
   renderBoard(doc, projected);
-  renderTimeline(doc, axis);
 }
 
 function renderHeader(doc: ArchiveDoc): void {
@@ -356,15 +419,6 @@ function renderHeader(doc: ArchiveDoc): void {
   timelineCursorEl.textContent = formatStamp(state.cursor, doc.meta.units, " ");
   timelineModeEl.hidden = !historical;
   btnLatest.disabled = !historical;
-}
-
-function renderTimeline(doc: ArchiveDoc, axis: TimeAxis): void {
-  timeline.setData({
-    axis,
-    units: doc.meta.units,
-    keyframes: keyframeStamps(doc),
-    cursor: state.cursor,
-  });
 }
 
 function matchesFilter(section: Section, entries: ProjectedEntry[]): boolean {
@@ -392,7 +446,7 @@ function renderSidebar(doc: ArchiveDoc, projected: ProjectedSection[]): void {
     clear.textContent = `筛选：${state.tagFilter} ✕`;
     clear.addEventListener("click", () => {
       state.tagFilter = null;
-      renderArchive();
+      renderView();
     });
     pinnedTagsEl.append(clear);
   }
@@ -406,7 +460,7 @@ function renderSidebar(doc: ArchiveDoc, projected: ProjectedSection[]): void {
     chip.title = "点击筛选，再点一次取消";
     chip.addEventListener("click", () => {
       state.tagFilter = state.tagFilter === tag ? null : tag;
-      renderArchive();
+      renderView();
     });
     pinnedTagsEl.append(chip);
   }
@@ -467,15 +521,21 @@ function renderBoard(doc: ArchiveDoc, projected: ProjectedSection[]): void {
   const visible = projected.filter((item) => matchesFilter(item.section, item.entries));
 
   if (projected.length === 0) {
-    boardEl.append(boardEmpty("还没有板块。先建一个「头条」或「人物」，再往里填条目。", "＋ 新建板块", () => openSectionDialog(null)));
+    boardEl.append(
+      boardEmpty("还没有板块。先建一个「头条」或「人物」，再往里填条目。", "＋ 新建板块", () =>
+        openSectionDialog(null),
+      ),
+    );
     return;
   }
 
   if (visible.length === 0) {
-    boardEl.append(boardEmpty(`没有带「${state.tagFilter}」标签的板块。`, "清除筛选", () => {
-      state.tagFilter = null;
-      renderArchive();
-    }));
+    boardEl.append(
+      boardEmpty(`没有带「${state.tagFilter}」标签的板块。`, "清除筛选", () => {
+        state.tagFilter = null;
+        renderView();
+      }),
+    );
     return;
   }
 
@@ -506,7 +566,6 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
   card.className = "section-card";
   card.id = `section-${section.id}`;
 
-  /* 头部 */
   const head = document.createElement("header");
   head.className = "section-card__head";
 
@@ -544,7 +603,6 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
     card.append(note);
   }
 
-  /* 条目 */
   const list = document.createElement("ul");
   list.className = "entry-list";
 
@@ -558,7 +616,6 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
   for (const entry of projected.entries) list.append(entryCard(entry));
   card.append(list);
 
-  /* 底部 */
   const foot = document.createElement("footer");
   foot.className = "section-card__foot";
 
@@ -585,7 +642,7 @@ function tagChip(doc: ArchiveDoc, tag: string): HTMLElement {
   label.title = "按这个标签筛选";
   label.addEventListener("click", () => {
     state.tagFilter = state.tagFilter === tag ? null : tag;
-    renderArchive();
+    renderView();
   });
 
   const pin = document.createElement("button");
@@ -599,7 +656,7 @@ function tagChip(doc: ArchiveDoc, tag: string): HTMLElement {
     if (!state.doc) return;
     state.doc = togglePinnedTag(state.doc, tag);
     persist();
-    renderArchive();
+    renderView();
   });
 
   wrap.append(label, pin);
@@ -778,7 +835,7 @@ function renderUnitRows(): void {
 function updateUnitPreview(): void {
   const usable = state.unitDraft.filter((unit) => unit.label.trim().length > 0);
   const text = usable.map((unit) => `[${unit.max ?? "∞"}](${unit.label.trim()})`).join("−");
-  const sample = usable.map((unit) => `${1}${unit.label.trim()}`).join(" ");
+  const sample = usable.map((unit) => `1${unit.label.trim()}`).join(" ");
   unitPreviewEl.textContent = usable.length > 0 ? `${text}　例如 ${sample}` : "至少需要一级时间单位";
 }
 
@@ -802,7 +859,7 @@ async function submitArchiveForm(): Promise<void> {
   await writeArchiveDoc(doc);
   archiveDialog.close();
   await refreshPicker();
-  await openArchive(doc.meta.id);
+  await openDocument(doc, null);
 }
 
 /* ---------- 板块对话框 ---------- */
@@ -830,7 +887,9 @@ function openSectionDialog(sectionId: string | null): void {
     sectionNameEl.value = "";
     sectionTagsEl.value = "";
     sectionNoteEl.value = "";
-    const radio = sectionForm.querySelector<HTMLInputElement>('input[name="section-kind"][value="normal"]');
+    const radio = sectionForm.querySelector<HTMLInputElement>(
+      'input[name="section-kind"][value="normal"]',
+    );
     if (radio) radio.checked = true;
   }
 
@@ -848,7 +907,9 @@ function submitSectionForm(): void {
     return;
   }
 
-  const kindRadio = sectionForm.querySelector<HTMLInputElement>('input[name="section-kind"]:checked');
+  const kindRadio = sectionForm.querySelector<HTMLInputElement>(
+    'input[name="section-kind"]:checked',
+  );
   const kind: SectionKind = kindRadio?.value === "entity" ? "entity" : "normal";
   const tags = parseTags(sectionTagsEl.value);
   const note = sectionNoteEl.value.trim();
@@ -988,6 +1049,211 @@ async function deleteEntryFromDialog(): Promise<void> {
   renderArchive();
 }
 
+/* ---------- 菜单 ---------- */
+
+const ARCHIVE_ONLY_ACTIONS = new Set([
+  "export",
+  "save",
+  "new-section",
+  "new-entry",
+  "zoom-in",
+  "zoom-out",
+  "fit",
+  "latest",
+  "back",
+]);
+
+function updateMenuState(): void {
+  const hasArchive = state.doc !== null && !screenArchive.hidden;
+  for (const btn of document.querySelectorAll<HTMLButtonElement>(".menu__list [data-action]")) {
+    const action = btn.dataset.action ?? "";
+    btn.disabled = ARCHIVE_ONLY_ACTIONS.has(action) && !hasArchive;
+  }
+  btnLatest.disabled = !hasArchive || btnLatest.disabled;
+}
+
+function setupMenus(): void {
+  const menus = [...document.querySelectorAll<HTMLElement>(".menu")];
+
+  const closeAll = (except?: HTMLElement): void => {
+    for (const menu of menus) {
+      if (menu === except) continue;
+      const list = menu.querySelector<HTMLElement>(".menu__list");
+      if (list) list.hidden = true;
+    }
+  };
+
+  for (const menu of menus) {
+    const title = menu.querySelector<HTMLButtonElement>(".menu__title");
+    const list = menu.querySelector<HTMLElement>(".menu__list");
+    if (!title || !list) continue;
+
+    title.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const willOpen = list.hidden;
+      closeAll(menu);
+      list.hidden = !willOpen;
+    });
+
+    list.addEventListener("click", (event) => {
+      const btn = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-action]");
+      if (!btn || btn.disabled) return;
+      list.hidden = true;
+      void runAction(btn.dataset.action ?? "");
+    });
+  }
+
+  document.addEventListener("click", () => closeAll());
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeAll();
+  });
+}
+
+async function runAction(action: string): Promise<void> {
+  switch (action) {
+    case "new-archive":
+      openArchiveDialog();
+      break;
+    case "open-archive":
+      await openArchiveFromFile();
+      break;
+    case "export":
+      await exportArchive();
+      break;
+    case "save":
+      await flush();
+      showToast("已保存");
+      break;
+    case "back":
+      await backToPicker();
+      break;
+    case "quit":
+      await getCurrentWindow().close();
+      break;
+    case "new-section":
+      openSectionDialog(null);
+      break;
+    case "new-entry":
+      quickNewEntry();
+      break;
+    case "zoom-in":
+      timeline.zoom(1);
+      break;
+    case "zoom-out":
+      timeline.zoom(-1);
+      break;
+    case "fit":
+      timeline.fit();
+      break;
+    case "latest":
+      goLatest();
+      break;
+    case "about":
+      aboutDialog.showModal();
+      break;
+    case "open-folder":
+      try {
+        await openArchiveFolder();
+      } catch (err) {
+        console.error(err);
+        showToast("打不开存档目录");
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+async function backToPicker(): Promise<void> {
+  await flush();
+  state.doc = null;
+  state.externalPath = null;
+  setScreen("picker");
+  await refreshPicker();
+}
+
+function goLatest(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const keyframes = keyframeStamps(doc);
+  const latest = keyframes[keyframes.length - 1];
+  if (!latest) return;
+  state.cursor = [...latest];
+  timeline.goTo(state.cursor);
+  renderView();
+}
+
+function quickNewEntry(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const first = doc.sections[0];
+  if (!first) {
+    openSectionDialog(null);
+    return;
+  }
+  openEntryDialog(first.id, null);
+}
+
+/* ---------- 外部存档 ---------- */
+
+async function openArchiveFromFile(): Promise<void> {
+  if (!isTauri) {
+    await askConfirm("浏览器预览模式读不了本地文件，请用桌面版打开存档。", "知道了");
+    return;
+  }
+
+  const picked = await openFileDialog({
+    multiple: false,
+    filters: [{ name: "星空档案馆存档", extensions: ["stararchive", "json"] }],
+  });
+  if (typeof picked !== "string") return;
+
+  const doc = await readArchiveFile(picked);
+  if (!doc) {
+    await askConfirm("这个文件不是有效的星空档案馆存档。", "知道了");
+    return;
+  }
+  await openDocument(doc, picked);
+  showToast("已打开外部存档");
+}
+
+async function exportArchive(): Promise<void> {
+  const doc = state.doc;
+  if (!doc) return;
+
+  if (!isTauri) {
+    await askConfirm("浏览器预览模式不能导出到本地文件，请用桌面版。", "知道了");
+    return;
+  }
+
+  const target = await saveFileDialog({
+    defaultPath: `${doc.meta.name}.stararchive`,
+    filters: [{ name: "星空档案馆存档", extensions: ["stararchive"] }],
+  });
+  if (typeof target !== "string") return;
+
+  try {
+    await writeArchiveFile(target, doc);
+    showToast("已导出存档");
+  } catch (err) {
+    console.error(err);
+    await askConfirm("导出失败，请检查目标位置是否可写。", "知道了");
+  }
+}
+
+/** 双击关联文件 / 命令行带参数启动时，直接打开那份存档。 */
+async function openStartupFile(): Promise<void> {
+  if (!isTauri) return;
+  const path = await startupArchivePath();
+  if (!path) return;
+
+  const doc = await readArchiveFile(path);
+  if (doc) {
+    await openDocument(doc, path);
+    showToast("已打开启动参数里的存档");
+  }
+}
+
 /* ---------- 事件 ---------- */
 
 function bindEvents(): void {
@@ -1003,34 +1269,16 @@ function bindEvents(): void {
   });
 
   btnBack.addEventListener("click", () => {
-    void flush();
-    state.doc = null;
-    setScreen("picker");
-    void refreshPicker();
+    void backToPicker();
   });
 
   btnAddSection.addEventListener("click", () => openSectionDialog(null));
-  btnAddEntry.addEventListener("click", () => {
-    const first = state.doc?.sections[0];
-    if (!first) {
-      openSectionDialog(null);
-      return;
-    }
-    openEntryDialog(first.id, null);
-  });
+  btnAddEntry.addEventListener("click", quickNewEntry);
 
   btnZoomIn.addEventListener("click", () => timeline.zoom(1));
   btnZoomOut.addEventListener("click", () => timeline.zoom(-1));
-  btnLatest.addEventListener("click", () => {
-    const doc = state.doc;
-    if (!doc) return;
-    const keyframes = keyframeStamps(doc);
-    const latest = keyframes[keyframes.length - 1];
-    if (!latest) return;
-    state.cursor = [...latest];
-    renderArchive();
-    timeline.revealCursor();
-  });
+  btnFit.addEventListener("click", () => timeline.fit());
+  btnLatest.addEventListener("click", goLatest);
 
   sectionCancel.addEventListener("click", () => sectionDialog.close());
   sectionForm.addEventListener("submit", (event) => {
@@ -1050,22 +1298,46 @@ function bindEvents(): void {
     void deleteEntryFromDialog();
   });
 
+  aboutClose.addEventListener("click", () => aboutDialog.close());
+
   window.addEventListener("keydown", (event) => {
-    if (!state.doc || screenArchive.hidden) return;
+    if (screenArchive.hidden || !state.doc) return;
 
     const target = event.target as HTMLElement | null;
     const typing = target !== null && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName);
+
+    if (event.ctrlKey && (event.key === "o" || event.key === "O")) {
+      event.preventDefault();
+      void openArchiveFromFile();
+      return;
+    }
+    if (event.ctrlKey && (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      void flush();
+      showToast("已保存");
+      return;
+    }
+    if (event.ctrlKey && event.key === "=") {
+      event.preventDefault();
+      timeline.zoom(1);
+      return;
+    }
+    if (event.ctrlKey && event.key === "-") {
+      event.preventDefault();
+      timeline.zoom(-1);
+      return;
+    }
     if (typing) return;
 
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    if (event.key === "End") {
       event.preventDefault();
-      const delta = event.key === "ArrowRight" ? 1 : -1;
-      state.cursor = stepStamp(state.cursor, state.doc.meta.units, delta);
-      renderArchive();
-    } else if (event.key.toLowerCase() === "n" && event.ctrlKey) {
+      goLatest();
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       event.preventDefault();
-      const first = state.doc.sections[0];
-      if (first) openEntryDialog(first.id, null);
+      timeline.step(event.key === "ArrowRight" ? 1 : -1);
+    } else if (event.ctrlKey && (event.key === "n" || event.key === "N")) {
+      event.preventDefault();
+      quickNewEntry();
     }
   });
 }
@@ -1074,9 +1346,24 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
+  setupMenus();
+
   storagePathEl.textContent = `存档：${await archiveStorageDir()}`;
   await refreshPicker();
   setScreen("picker");
+
+  if (isTauri) {
+    void listen<string>("open-file", async (event) => {
+      const doc = await readArchiveFile(event.payload);
+      if (doc) {
+        await openDocument(doc, event.payload);
+        showToast("已打开外部存档");
+      }
+    });
+    void openStartupFile();
+  }
+
+  aboutVersions.textContent = "存档格式 v2 · Tauri 2 · Vite 8 · TypeScript";
 }
 
 void boot();

@@ -1,14 +1,15 @@
 // 星空档案馆 —— 档案文件读写。全部在本地，不联网。
 //
 // 每份档案一个 JSON 文件：%APPDATA%\com.starsky227.archive\archives\<id>.json
-// 写入走「先写临时文件再改名」，避免写一半断电把档案写坏。
+// 也可以直接读写用户选中的外部存档（.stararchive），写入走「先写临时文件再改名」。
 
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +17,21 @@ struct ArchiveInfo {
     id: String,
     name: String,
     updated_at: u64,
+}
+
+/// 启动参数里带的存档路径（双击关联文件时由系统传入）。
+static STARTUP_PATH: OnceLock<Option<String>> = OnceLock::new();
+
+fn looks_like_archive(arg: &str) -> bool {
+    if arg.starts_with('-') {
+        return false;
+    }
+    let lower = arg.to_lowercase();
+    lower.ends_with(".stararchive") || lower.ends_with(".json")
+}
+
+fn first_archive_arg<I: Iterator<Item = String>>(args: I) -> Option<String> {
+    args.skip(1).find(|arg| looks_like_archive(arg))
 }
 
 fn archives_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -40,12 +56,35 @@ fn archive_path(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
     Ok(archives_dir(app)?.join(format!("{id}.json")))
 }
 
+/* ---------- 原子写 ---------- */
+
+fn write_atomic(path: &PathBuf, data: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp-write");
+    {
+        let mut handle = fs::File::create(&tmp).map_err(|err| format!("写入临时文件失败：{err}"))?;
+        handle
+            .write_all(data.as_bytes())
+            .map_err(|err| format!("写入临时文件失败：{err}"))?;
+        handle
+            .sync_all()
+            .map_err(|err| format!("刷写临时文件失败：{err}"))?;
+    }
+    fs::rename(&tmp, path).map_err(|err| format!("替换文件失败：{err}"))
+}
+
+/* ---------- 命令 ---------- */
+
 #[tauri::command]
 fn storage_dir(app: tauri::AppHandle) -> Result<String, String> {
     Ok(archives_dir(&app)?.display().to_string())
 }
 
-/// 列出所有档案的摘要，按最后修改时间倒序。
+#[tauri::command]
+fn startup_path() -> Option<String> {
+    STARTUP_PATH.get().cloned().flatten()
+}
+
+/// 列出所有库内存档的摘要，按最后修改时间倒序。
 #[tauri::command]
 fn list_archives(app: tauri::AppHandle) -> Result<Vec<ArchiveInfo>, String> {
     let dir = archives_dir(&app)?;
@@ -97,19 +136,7 @@ fn read_archive(app: tauri::AppHandle, id: String) -> Result<String, String> {
 #[tauri::command]
 fn write_archive(app: tauri::AppHandle, id: String, data: String) -> Result<(), String> {
     let path = archive_path(&app, &id)?;
-    let tmp = path.with_extension("json.tmp");
-
-    {
-        let mut handle = fs::File::create(&tmp).map_err(|err| format!("写入临时文件失败：{err}"))?;
-        handle
-            .write_all(data.as_bytes())
-            .map_err(|err| format!("写入临时文件失败：{err}"))?;
-        handle
-            .sync_all()
-            .map_err(|err| format!("刷写临时文件失败：{err}"))?;
-    }
-
-    fs::rename(&tmp, &path).map_err(|err| format!("替换档案失败：{err}"))
+    write_atomic(&path, &data)
 }
 
 #[tauri::command]
@@ -121,15 +148,62 @@ fn delete_archive(app: tauri::AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 读取任意路径的存档文件（外部 .stararchive）。
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    fs::read_to_string(&path).map_err(|err| format!("读取文件失败：{err}"))
+}
+
+/// 写回任意路径（外部 .stararchive）。
+#[tauri::command]
+fn write_text_file(path: String, data: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    write_atomic(&target, &data)
+}
+
+/// 在资源管理器里打开存档目录。
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("打开目录失败：{err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err(String::from("仅支持 Windows"))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    STARTUP_PATH.get_or_init(|| first_archive_arg(std::env::args()));
+
     tauri::Builder::default()
+        // 单实例插件必须最先注册：再次双击存档时把路径转给已有窗口
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(path) = first_archive_arg(argv.into_iter()) {
+                let _ = app.emit("open-file", path);
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             storage_dir,
+            startup_path,
             list_archives,
             read_archive,
             write_archive,
-            delete_archive
+            delete_archive,
+            read_text_file,
+            write_text_file,
+            open_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
