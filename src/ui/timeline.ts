@@ -1,19 +1,24 @@
 /**
  * 时间轴：固定在窗口底部，播放头永远停在正中，滚动的是下面的刻度条。
  *
- * 交互对齐视频剪辑软件：滚轮/拖动手柄平移时间轴，播放头不动；
- * 刻度按缩放层级自动换档（放大到一定程度才出现「日」这一级刻度）。
+ * 刻度分三层，按缩放自动显隐：
+ *   1. 主刻度（带完整标签，如「2010年11月」）
+ *   2. 细刻度（带短标签，如「3季」「14日」）——放大到一定程度才出现
+ *   3. 微刻度（只有短线）——再放大才出现
+ * 每一层跳过与上一层重合的位置，避免两个标签叠在一起。
  */
 
 import type { Stamp, TimeUnit } from "../domain/types.ts";
 import { formatStamp, linearIndex, stampFromIndex, type TimeAxis } from "../domain/time.ts";
 
 const MIN_PX = 0.002;
-const MAX_PX = 90;
-/** 带文字的刻度之间至少留多少像素，决定换档时机。 */
-const LABEL_SPACING = 96;
-/** 最细一层无文字刻度之间至少留多少像素。 */
-const MINOR_SPACING = 15;
+const MAX_PX = 200;
+/** 主刻度之间至少留多少像素。 */
+const MAJOR_SPACING = 88;
+/** 细刻度（带短标签）之间至少留多少像素。 */
+const FINE_SPACING = 46;
+/** 微刻度（只有短线）之间至少留多少像素。 */
+const MINOR_SPACING = 14;
 const MAX_TICKS = 400;
 
 export interface TimelineDocument {
@@ -35,12 +40,46 @@ interface TickLevel {
   dim: number;
 }
 
+export interface TickTiers {
+  major: TickLevel;
+  fine: TickLevel | null;
+  micro: TickLevel | null;
+}
+
+type TickKind = "major" | "fine" | "minor";
+
+/**
+ * 按当前缩放挑三层刻度。
+ * 放大到最大时最细一级也会成为主刻度（例如「年-季」格式里的季），
+ * 只有这样才能看到季的标签。
+ */
+export function chooseTiers(bases: readonly number[], px: number): TickTiers {
+  const levels = buildLevels(bases);
+  if (levels.length === 0) {
+    return { major: { step: 1, dim: 0 }, fine: null, micro: null };
+  }
+
+  let majorIdx = levels.findIndex((level) => level.step * px >= MAJOR_SPACING);
+  if (majorIdx < 0) majorIdx = levels.length - 1;
+
+  const fine = majorIdx > 0 ? levels[majorIdx - 1] : null;
+  const fineVisible = fine !== null && fine.step * px >= FINE_SPACING;
+
+  const microIdx = majorIdx - (fineVisible ? 2 : 1);
+  const micro = microIdx >= 0 ? levels[microIdx] : null;
+  const microVisible = micro !== null && micro.step * px >= MINOR_SPACING;
+
+  return { major: levels[majorIdx], fine: fineVisible ? fine : null, micro: microVisible ? micro : null };
+}
+
 export class Timeline {
   private readonly els: TimelineElements;
   private readonly onCursor: (stamp: Stamp) => void;
 
   private doc: TimelineDocument;
   private centerIndex = 1;
+  /** 视野中心对应的时间点，用于进制变化（新增关键帧）后重新定位。 */
+  private centerStamp: Stamp = [1];
   private px = 14;
   private emittedKey = "";
   private frame = 0;
@@ -56,9 +95,13 @@ export class Timeline {
 
   /* ---------- 对外 ---------- */
 
-  /** 文档变了（新增了版本、改了板块）：保持当前视野中心不变，只重排刻度。 */
+  /** 文档变了：若进制（bases）变化就按时间点重新定位，避免视野乱跳。 */
   setDocument(doc: TimelineDocument): void {
+    const before = this.doc.axis.bases.join(",");
     this.doc = doc;
+    if (doc.axis.bases.join(",") !== before) {
+      this.centerIndex = linearIndex(this.centerStamp, doc.axis.bases);
+    }
     this.scheduleRender();
   }
 
@@ -66,11 +109,14 @@ export class Timeline {
   reset(doc: TimelineDocument, cursor: Stamp): void {
     this.doc = doc;
     this.px = this.fitPx() ?? this.px;
+    this.centerStamp = [...cursor];
     this.centerIndex = linearIndex(cursor, doc.axis.bases);
+    this.emittedKey = "";
     this.scheduleRender();
   }
 
   goTo(stamp: Stamp): void {
+    this.centerStamp = [...stamp];
     this.centerIndex = linearIndex(stamp, this.doc.axis.bases);
     this.scheduleRender();
   }
@@ -91,6 +137,7 @@ export class Timeline {
     const next = this.fitPx();
     if (next === null) return;
     this.px = next;
+
     const indexes = this.keyIndexes();
     this.centerIndex = (Math.min(...indexes) + Math.max(...indexes)) / 2;
     this.scheduleRender();
@@ -106,7 +153,9 @@ export class Timeline {
       (event) => {
         event.preventDefault();
         // 向下滚 = 往未来走
-        this.centerIndex = this.clampCenter(this.centerIndex + (event.deltaY + event.deltaX) / this.px);
+        this.centerIndex = this.clampCenter(
+          this.centerIndex + (event.deltaY + event.deltaX) / this.px,
+        );
         this.scheduleRender();
       },
       { passive: false },
@@ -149,13 +198,16 @@ export class Timeline {
     return clamp(width / span / 1.15, MIN_PX, MAX_PX);
   }
 
+  /** 允许滚出数据范围，但别让用户无限漂走。 */
   private clampCenter(index: number): number {
     const indexes = this.keyIndexes();
     if (indexes.length === 0) return index;
 
     const min = Math.min(...indexes);
     const max = Math.max(...indexes);
-    const pad = Math.max(24, (max - min) * 2);
+    const span = Math.max(1, max - min);
+    const perScreen = this.els.viewport.clientWidth / Math.max(this.px, 1e-9);
+    const pad = Math.max(span * 1.5, perScreen * 3);
     return Math.min(max + pad, Math.max(min - pad, index));
   }
 
@@ -177,15 +229,16 @@ export class Timeline {
     const rightIndex = this.centerIndex + half / this.px;
 
     const fragment = document.createDocumentFragment();
+    const tiers = chooseTiers(axis.bases, this.px);
 
-    const levels = buildLevels(axis.bases);
-    const labeled = levels.find((level) => level.step * this.px >= LABEL_SPACING) ?? levels[levels.length - 1];
-    const minor = levels
-      .filter((level) => level.step < labeled.step && level.step * this.px >= MINOR_SPACING)
-      .pop();
-
-    if (minor) this.drawTicks(fragment, minor, leftIndex, rightIndex, false);
-    this.drawTicks(fragment, labeled, leftIndex, rightIndex, true);
+    if (tiers.micro) {
+      const skip = tiers.fine ? tiers.fine.step : tiers.major.step;
+      this.drawTicks(fragment, tiers.micro, "minor", leftIndex, rightIndex, skip);
+    }
+    if (tiers.fine) {
+      this.drawTicks(fragment, tiers.fine, "fine", leftIndex, rightIndex, tiers.major.step);
+    }
+    this.drawTicks(fragment, tiers.major, "major", leftIndex, rightIndex, 0);
 
     for (const stamp of keyframes) {
       const index = linearIndex(stamp, axis.bases);
@@ -211,15 +264,22 @@ export class Timeline {
     }
 
     this.els.ticks.replaceChildren(fragment);
-    this.emitCursor();
+
+    this.centerStamp = stampFromIndex(Math.round(this.centerIndex), axis);
+    const key = this.centerStamp.join("-");
+    if (key !== this.emittedKey) {
+      this.emittedKey = key;
+      this.onCursor(this.centerStamp);
+    }
   }
 
   private drawTicks(
     fragment: DocumentFragment,
     level: TickLevel,
+    kind: TickKind,
     leftIndex: number,
     rightIndex: number,
-    withLabel: boolean,
+    skipStep: number,
   ): void {
     const start = Math.ceil(leftIndex / level.step) * level.step;
     const count = Math.floor((rightIndex - start) / level.step) + 1;
@@ -227,27 +287,25 @@ export class Timeline {
 
     for (let i = 0; i < count; i += 1) {
       const index = start + i * level.step;
+      if (skipStep > 0 && index % skipStep === 0) continue;
+
       const tick = document.createElement("div");
-      tick.className = withLabel ? "tick tick--major" : "tick tick--minor";
+      tick.className = `tick tick--${kind}`;
       tick.style.left = `${(index - leftIndex) * this.px}px`;
 
-      if (withLabel) {
+      if (kind !== "minor") {
+        const stamp = stampFromIndex(index, this.doc.axis);
         const label = document.createElement("span");
         label.className = "tick__label";
-        label.textContent = tickLabel(stampFromIndex(index, this.doc.axis), this.doc.units, level.dim);
+        label.textContent =
+          kind === "major"
+            ? majorLabel(stamp, this.doc.units, level.dim)
+            : shortLabel(stamp, this.doc.units, level.dim);
         tick.append(label);
       }
 
       fragment.append(tick);
     }
-  }
-
-  private emitCursor(): void {
-    const stamp = stampFromIndex(Math.round(this.centerIndex), this.doc.axis);
-    const key = stamp.join("-");
-    if (key === this.emittedKey) return;
-    this.emittedKey = key;
-    this.onCursor(stamp);
   }
 }
 
@@ -262,8 +320,8 @@ function buildLevels(bases: readonly number[]): TickLevel[] {
   return levels;
 }
 
-/** 刻度文字：显示该维度本身和它的上一级，避免「11月」脱离年份。 */
-function tickLabel(stamp: Stamp, units: readonly TimeUnit[], dim: number): string {
+/** 主刻度：带上「上一级」，避免「11月」脱离年份。 */
+export function majorLabel(stamp: Stamp, units: readonly TimeUnit[], dim: number): string {
   if (units.length === 1) return `${stamp[0]}${units[0].label}`;
 
   const from = Math.max(0, dim - 1);
@@ -271,6 +329,11 @@ function tickLabel(stamp: Stamp, units: readonly TimeUnit[], dim: number): strin
     .slice(from, Math.min(units.length, dim + 1))
     .map((unit, offset) => `${stamp[from + offset]}${unit.label}`)
     .join("");
+}
+
+/** 细刻度：只写自己这一级，短一些。 */
+export function shortLabel(stamp: Stamp, units: readonly TimeUnit[], dim: number): string {
+  return `${stamp[dim]}${units[dim].label}`;
 }
 
 function clamp(value: number, min: number, max: number): number {

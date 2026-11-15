@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node --test src/domain/*.test.ts",
+    "test": "node --test src/domain/*.test.ts src/ui/*.test.ts",
     "app:dev": "node scripts/tauri.mjs dev",
     "app:build": "node scripts/tauri.mjs build",
     "tauri": "tauri"

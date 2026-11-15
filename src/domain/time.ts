@@ -79,16 +79,24 @@ export function linearIndex(stamp: Stamp, bases: readonly number[]): number {
   return index;
 }
 
-/** 线性坐标 → 时间点（可能夹到边界，夹过之后用 linearIndex 重新算才是准的）。 */
+/**
+ * 线性坐标 → 时间点（可能夹到边界，夹过之后用 linearIndex 重新算才是准的）。
+ *
+ * 最高维不取模：它对应「还没出现过的年份/页码」，必须能一直往未来或过去走。
+ * 早期版本对最高维也做了 `% base`，结果时间轴只能在自己写过的范围内打转，
+ * 年份会 1、2、1、2 地回绕。
+ */
 export function stampFromIndex(index: number, axis: TimeAxis): Stamp {
   const { bases, units } = axis;
   const digits: number[] = new Array(bases.length).fill(1);
   let rest = Math.max(0, Math.floor(index));
 
-  for (let i = bases.length - 1; i >= 0; i -= 1) {
+  for (let i = bases.length - 1; i >= 1; i -= 1) {
     digits[i] = rest % bases[i];
     rest = Math.floor(rest / bases[i]);
   }
+  digits[0] = rest;
+
   return clampStamp(digits, units);
 }
 

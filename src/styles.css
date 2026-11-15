@@ -783,7 +783,7 @@ body::after {
 
 .timeline__viewport {
   position: relative;
-  height: 86px;
+  height: 94px;
   margin: 0 12px 8px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -812,27 +812,46 @@ body::after {
 }
 
 .tick--minor {
-  height: 12px;
+  height: 10px;
+}
+
+.tick--fine {
+  height: 18px;
+  background: rgba(140, 170, 255, 0.32);
 }
 
 .tick--major {
-  height: 24px;
-  background: rgba(140, 170, 255, 0.42);
+  height: 26px;
+  background: rgba(140, 170, 255, 0.5);
 }
 
 .tick__label {
   position: absolute;
-  bottom: 30px;
   left: 4px;
-  color: var(--muted);
-  font-size: 10.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
+.tick--minor .tick__label {
+  display: none;
+}
+
+/* 细刻度的文字压在下排，主刻度的文字压在上排，互不打架 */
+.tick--fine .tick__label {
+  bottom: 28px;
+  color: rgba(141, 151, 186, 0.85);
+  font-size: 10px;
+}
+
+.tick--major .tick__label {
+  bottom: 44px;
+  color: var(--muted);
+}
+
 .keyframe {
   position: absolute;
-  bottom: 30px;
+  bottom: 3px;
   display: block;
   padding: 0;
   border: none;
@@ -843,11 +862,12 @@ body::after {
 
 .keyframe__dot {
   display: block;
-  width: 9px;
-  height: 9px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid rgba(8, 12, 24, 0.9);
   border-radius: 50%;
   background: var(--accent);
-  box-shadow: 0 0 10px rgba(138, 180, 255, 0.85);
+  box-shadow: 0 0 10px rgba(138, 180, 255, 0.9);
 }
 
 .keyframe:hover .keyframe__dot {
