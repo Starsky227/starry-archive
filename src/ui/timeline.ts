@@ -1,15 +1,23 @@
 /**
  * 时间轴：固定在窗口底部，播放头永远停在正中，滚动的是下面的刻度条。
  *
- * 刻度分三层，按缩放自动显隐：
- *   1. 主刻度（带完整标签，如「2010年11月」）
- *   2. 细刻度（带短标签，如「3季」「14日」）——放大到一定程度才出现
- *   3. 微刻度（只有短线）——再放大才出现
- * 每一层跳过与上一层重合的位置，避免两个标签叠在一起。
+ * 刻度按「时间单位层级」生成：每一级从该周期的起点开始，跳一格就是下一个周期。
+ *  - 现实时间格式：月长按真实日历（2 月 28/29，闰年规则和公历一致）
+ *  - 自定义格式：按混合进制进位
+ * 粗刻度先画，细刻度跳过已经占用的位置，所以不会出现「1年、1年1季」这种同一时刻两块钱。
+ * 档案起点左侧是「档案之外」的死区，游标拖不进去。
  */
 
+import {
+  formatStamp,
+  linearIndex,
+  nominalStep,
+  nextPeriod,
+  periodStart,
+  stampFromIndex,
+  type TimeAxis,
+} from "../domain/time.ts";
 import type { Stamp, TimeUnit } from "../domain/types.ts";
-import { formatStamp, linearIndex, stampFromIndex, type TimeAxis } from "../domain/time.ts";
 
 const MIN_PX = 0.002;
 const MAX_PX = 200;
@@ -33,43 +41,42 @@ interface TimelineElements {
   playhead: HTMLElement;
 }
 
-interface TickLevel {
-  /** 每次跨多少线性坐标。 */
-  step: number;
-  /** 对应的时间维度下标。 */
-  dim: number;
-}
-
 export interface TickTiers {
-  major: TickLevel;
-  fine: TickLevel | null;
-  micro: TickLevel | null;
+  /** 主刻度所在的单位层级（0 = 最粗）。 */
+  major: number;
+  fine: number | null;
+  micro: number | null;
 }
 
 type TickKind = "major" | "fine" | "minor";
 
 /**
  * 按当前缩放挑三层刻度。
- * 放大到最大时最细一级也会成为主刻度（例如「年-季」格式里的季），
- * 只有这样才能看到季的标签。
+ * 放大到底时最细一级也会成为主刻度（例如「年-季」里的季），这样季才看得到标签。
  */
-export function chooseTiers(bases: readonly number[], px: number): TickTiers {
-  const levels = buildLevels(bases);
-  if (levels.length === 0) {
-    return { major: { step: 1, dim: 0 }, fine: null, micro: null };
-  }
+export function chooseTiers(axis: TimeAxis, px: number): TickTiers {
+  const count = axis.units.length;
+  if (count === 0) return { major: 0, fine: null, micro: null };
 
-  let majorIdx = levels.findIndex((level) => level.step * px >= MAJOR_SPACING);
-  if (majorIdx < 0) majorIdx = levels.length - 1;
+  const spacing = (dim: number): number => nominalStep(axis, dim) * px;
 
-  const fine = majorIdx > 0 ? levels[majorIdx - 1] : null;
-  const fineVisible = fine !== null && fine.step * px >= FINE_SPACING;
+  const fineToCoarse: number[] = [];
+  for (let dim = count - 1; dim >= 0; dim -= 1) fineToCoarse.push(dim);
 
-  const microIdx = majorIdx - (fineVisible ? 2 : 1);
-  const micro = microIdx >= 0 ? levels[microIdx] : null;
-  const microVisible = micro !== null && micro.step * px >= MINOR_SPACING;
+  const major = fineToCoarse.find((dim) => spacing(dim) >= MAJOR_SPACING) ?? 0;
 
-  return { major: levels[majorIdx], fine: fineVisible ? fine : null, micro: microVisible ? micro : null };
+  const fine = major + 1 < count ? major + 1 : null;
+  const fineVisible = fine !== null && spacing(fine) >= FINE_SPACING;
+
+  const microCandidate = fineVisible ? major + 2 : major + 1;
+  const micro = microCandidate < count ? microCandidate : null;
+  const microVisible = micro !== null && spacing(micro) >= MINOR_SPACING;
+
+  return {
+    major,
+    fine: fineVisible ? fine : null,
+    micro: microVisible ? micro : null,
+  };
 }
 
 export class Timeline {
@@ -97,11 +104,12 @@ export class Timeline {
 
   /** 文档变了：若进制（bases）变化就按时间点重新定位，避免视野乱跳。 */
   setDocument(doc: TimelineDocument): void {
-    const before = this.doc.axis.bases.join(",");
+    const before = `${this.doc.axis.kind}:${this.doc.axis.bases.join(",")}`;
     this.doc = doc;
-    if (doc.axis.bases.join(",") !== before) {
-      this.centerIndex = linearIndex(this.centerStamp, doc.axis.bases);
+    if (`${doc.axis.kind}:${doc.axis.bases.join(",")}` !== before) {
+      this.centerIndex = linearIndex(this.centerStamp, doc.axis);
     }
+    this.centerIndex = this.clampCenter(this.centerIndex);
     this.scheduleRender();
   }
 
@@ -110,19 +118,19 @@ export class Timeline {
     this.doc = doc;
     this.px = this.fitPx() ?? this.px;
     this.centerStamp = [...cursor];
-    this.centerIndex = linearIndex(cursor, doc.axis.bases);
+    this.centerIndex = this.clampCenter(linearIndex(cursor, doc.axis));
     this.emittedKey = "";
     this.scheduleRender();
   }
 
   goTo(stamp: Stamp): void {
     this.centerStamp = [...stamp];
-    this.centerIndex = linearIndex(stamp, this.doc.axis.bases);
+    this.centerIndex = this.clampCenter(linearIndex(stamp, this.doc.axis));
     this.scheduleRender();
   }
 
   step(delta: number): void {
-    this.centerIndex = Math.round(this.centerIndex) + delta;
+    this.centerIndex = this.clampCenter(Math.round(this.centerIndex) + delta);
     this.scheduleRender();
   }
 
@@ -183,7 +191,7 @@ export class Timeline {
   }
 
   private keyIndexes(): number[] {
-    return this.doc.keyframes.map((stamp) => linearIndex(stamp, this.doc.axis.bases));
+    return this.doc.keyframes.map((stamp) => linearIndex(stamp, this.doc.axis));
   }
 
   /** 关键帧跨度刚好铺满视口所需的缩放；关键帧少于两个时返回 null。 */
@@ -198,17 +206,17 @@ export class Timeline {
     return clamp(width / span / 1.15, MIN_PX, MAX_PX);
   }
 
-  /** 允许滚出数据范围，但别让用户无限漂走。 */
+  /**
+   * 游标的活动范围：左边界就是档案能表示的最早时间点，右边界给数据外留三屏。
+   * 拖不过去 = 不会出现「越往左全是 1」的情况。
+   */
   private clampCenter(index: number): number {
+    const axis = this.doc.axis;
     const indexes = this.keyIndexes();
-    if (indexes.length === 0) return index;
-
-    const min = Math.min(...indexes);
-    const max = Math.max(...indexes);
-    const span = Math.max(1, max - min);
+    const dataMax = indexes.length > 0 ? Math.max(...indexes) : axis.minIndex;
     const perScreen = this.els.viewport.clientWidth / Math.max(this.px, 1e-9);
-    const pad = Math.max(span * 1.5, perScreen * 3);
-    return Math.min(max + pad, Math.max(min - pad, index));
+    const pad = Math.max(perScreen * 3, 10);
+    return Math.min(dataMax + pad, Math.max(axis.minIndex, index));
   }
 
   private scheduleRender(): void {
@@ -229,19 +237,35 @@ export class Timeline {
     const rightIndex = this.centerIndex + half / this.px;
 
     const fragment = document.createDocumentFragment();
-    const tiers = chooseTiers(axis.bases, this.px);
 
-    if (tiers.micro) {
-      const skip = tiers.fine ? tiers.fine.step : tiers.major.step;
-      this.drawTicks(fragment, tiers.micro, "minor", leftIndex, rightIndex, skip);
+    // 档案起点左侧的死区
+    const voidWidth = (axis.minIndex - leftIndex) * this.px;
+    if (voidWidth > 0) {
+      const dead = document.createElement("div");
+      dead.className = "timeline__void";
+      dead.style.width = `${Math.min(width, voidWidth)}px`;
+      if (Math.min(width, voidWidth) > 70) {
+        const hint = document.createElement("span");
+        hint.className = "timeline__void-label";
+        hint.textContent = "档案之外";
+        dead.append(hint);
+      }
+      fragment.append(dead);
     }
-    if (tiers.fine) {
-      this.drawTicks(fragment, tiers.fine, "fine", leftIndex, rightIndex, tiers.major.step);
+
+    const tiers = chooseTiers(axis, this.px);
+    const taken = new Set<number>();
+
+    this.drawTicks(fragment, tiers.major, "major", leftIndex, rightIndex, taken);
+    if (tiers.fine !== null) {
+      this.drawTicks(fragment, tiers.fine, "fine", leftIndex, rightIndex, taken);
     }
-    this.drawTicks(fragment, tiers.major, "major", leftIndex, rightIndex, 0);
+    if (tiers.micro !== null) {
+      this.drawTicks(fragment, tiers.micro, "minor", leftIndex, rightIndex, taken);
+    }
 
     for (const stamp of keyframes) {
-      const index = linearIndex(stamp, axis.bases);
+      const index = linearIndex(stamp, axis);
       if (index < leftIndex - 1 || index > rightIndex + 1) continue;
 
       const key = document.createElement("button");
@@ -275,49 +299,48 @@ export class Timeline {
 
   private drawTicks(
     fragment: DocumentFragment,
-    level: TickLevel,
+    dim: number,
     kind: TickKind,
     leftIndex: number,
     rightIndex: number,
-    skipStep: number,
+    taken: Set<number>,
   ): void {
-    const start = Math.ceil(leftIndex / level.step) * level.step;
-    const count = Math.floor((rightIndex - start) / level.step) + 1;
-    if (count <= 0 || count > MAX_TICKS) return;
+    const { axis, units } = this.doc;
 
-    for (let i = 0; i < count; i += 1) {
-      const index = start + i * level.step;
-      if (skipStep > 0 && index % skipStep === 0) continue;
+    let stamp = periodStart(stampFromIndex(Math.floor(leftIndex), axis), dim, units);
+    let index = linearIndex(stamp, axis);
+    let guard = 0;
 
-      const tick = document.createElement("div");
-      tick.className = `tick tick--${kind}`;
-      tick.style.left = `${(index - leftIndex) * this.px}px`;
+    while (index <= rightIndex + 1 && guard < MAX_TICKS) {
+      guard += 1;
 
-      if (kind !== "minor") {
-        const stamp = stampFromIndex(index, this.doc.axis);
-        const label = document.createElement("span");
-        label.className = "tick__label";
-        label.textContent =
-          kind === "major"
-            ? majorLabel(stamp, this.doc.units, level.dim)
-            : shortLabel(stamp, this.doc.units, level.dim);
-        tick.append(label);
+      if (!taken.has(index)) {
+        taken.add(index);
+
+        const tick = document.createElement("div");
+        tick.className = `tick tick--${kind}`;
+        tick.style.left = `${(index - leftIndex) * this.px}px`;
+
+        if (kind !== "minor") {
+          const label = document.createElement("span");
+          label.className = "tick__label";
+          label.textContent =
+            kind === "major"
+              ? majorLabel(stampFromIndex(index, axis), units, dim)
+              : shortLabel(stampFromIndex(index, axis), units, dim);
+          tick.append(label);
+        }
+
+        fragment.append(tick);
       }
 
-      fragment.append(tick);
+      const next = nextPeriod(stamp, dim, units);
+      const nextIndex = linearIndex(next, axis);
+      if (nextIndex <= index) break;
+      stamp = next;
+      index = nextIndex;
     }
   }
-}
-
-/** 从最细到最粗，每一级「走一格」对应的线性步长。 */
-function buildLevels(bases: readonly number[]): TickLevel[] {
-  const levels: TickLevel[] = [];
-  let step = 1;
-  for (let dim = bases.length - 1; dim >= 0; dim -= 1) {
-    levels.push({ step, dim });
-    step *= bases[dim];
-  }
-  return levels;
 }
 
 /** 主刻度：带上「上一级」，避免「11月」脱离年份。 */

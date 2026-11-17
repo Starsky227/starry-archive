@@ -37,7 +37,12 @@
 - 存储：每份档案一个 JSON，`%APPDATA%\com.starsky227.archive\archives\<id>.json`。Rust 命令：`storage_dir` / `startup_path` / `list_archives` / `read_archive` / `write_archive` / `delete_archive` / `read_text_file` / `write_text_file` / `open_folder`；id 只允许 `[A-Za-z0-9-_]` 防路径穿越；写入仍走临时文件 + rename。
 - 存档两种形态：**库内存档**（app data，新建档案走这条）与**外部文件**（`.stararchive`，通过「打开存档…」或双击关联打开，改动直接写回原路径）。`state.externalPath` 决定 `flush()` 写哪儿。
 - Tauri 插件：`tauri-plugin-dialog`（文件对话框，capability 需加 `dialog:default`）、`tauri-plugin-single-instance`（**必须第一个注册**，把第二次启动的 argv 转成 `open-file` 事件发给已有窗口）。双击关联还需 `bundle.fileAssociations`，且只有**安装版**才会注册注册表项。
-- 界面契约（2026-11-14 改版）：菜单栏在最顶部（文件/编辑/视图/帮助）；时间轴固定在窗口**底部**；**播放头固定居中**，滚动/拖动的是刻度条（`Timeline` 内部维护 `centerIndex`，不用原生 scroll，避免浏览器 33M px 宽度上限）；刻度按 `LABEL_SPACING=96px` / `MINOR_SPACING=15px` 自动换档，层级由混合进制的累积步长推导。
+- 时间轴两种模式（`TimeAxis.kind`）：
+  - `calendar`：单位正好是 年-月-日 或 年-月-日-时-分-秒 时启用。线性坐标 = 公历日序（带时分秒时按秒），`daysFromCivil` / `civilFromDays` 用 Hinnant 算法，闰年与月长按真实公历；`2月30日` 会被夹到当月最后一天。
+  - `radix`：其余格式（年-季、页、时-分-秒……）用混合进制，最高维不取模。
+  - 每个轴有 `minIndex`（第 1 年 1 月 1 日 / 全 1 起点），游标不允许拖到它左边；时间轴在起点左侧画斜纹「档案之外」死区。
+- 刻度生成**不能**用「步长 × n」：1..max 的值域配 `base = max+1` 会留下 0 号位，坐标 `y*base` 反解成 `[y, 0]` 再被夹成 `[y, 1]`，于是同一边界出现「1年」和「1年1季」两块钱。现在按 `periodStart` / `nextPeriod` 逐周期生成，粗刻度先占位、细刻度用 `Set<index>` 跳过重复位置。
+- 界面契约（2026-11-14 改版）：菜单栏在最顶部（文件/编辑/视图/帮助）；时间轴固定在窗口**底部**；**播放头固定居中**，滚动/拖动的是刻度条（`Timeline` 内部维护 `centerIndex`，不用原生 scroll，避免浏览器 33M px 宽度上限）；刻度按 `MAJOR_SPACING=88` / `FINE_SPACING=46` / `MINOR_SPACING=14` 三层换档。
 - 浏览器降级：`src/storage.ts` 用 `"__TAURI_INTERNALS__" in window` 判断环境，非 Tauri 时退到 localStorage —— 没装 Rust 也能 `npm run dev` 调 UI。
 - 有意为之的取舍：**板块本身不参与时间旅行**（名称/标签改动立刻生效），只有条目有版本链。规划里没要求板块改名也留历史，先按简单实现。
 - 关键版本（2026-11）：vite 8.3.8、typescript 6.0、@tauri-apps/api 2.x、tauri 2.12、Rust edition 2024。

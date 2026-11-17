@@ -803,6 +803,32 @@ body::after {
   inset: 0;
 }
 
+/* 档案起点左侧：不存在的区域，斜纹+提示，游标拖不进来 */
+.timeline__void {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 10px;
+  border-right: 1px solid rgba(140, 170, 255, 0.28);
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(0, 0, 0, 0.5) 0 6px,
+    rgba(0, 0, 0, 0.32) 6px 12px
+  );
+  pointer-events: none;
+}
+
+.timeline__void-label {
+  color: rgba(141, 151, 186, 0.7);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+}
+
 .tick {
   position: absolute;
   bottom: 0;
