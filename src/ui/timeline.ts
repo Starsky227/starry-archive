@@ -90,6 +90,7 @@ export class Timeline {
   private px = 14;
   private emittedKey = "";
   private frame = 0;
+  private snapTimer: number | undefined;
   private drag: { startX: number; startCenter: number } | null = null;
 
   constructor(els: TimelineElements, doc: TimelineDocument, onCursor: (stamp: Stamp) => void) {
@@ -165,6 +166,7 @@ export class Timeline {
           this.centerIndex + (event.deltaY + event.deltaX) / this.px,
         );
         this.scheduleRender();
+        this.scheduleSnap();
       },
       { passive: false },
     );
@@ -182,7 +184,10 @@ export class Timeline {
     });
 
     const stop = () => {
+      if (!this.drag) return;
       this.drag = null;
+      // 松手后吸附到最近的一个最小单位（季 / 日 / 秒……）
+      this.snapToUnit();
     };
     viewport.addEventListener("pointerup", stop);
     viewport.addEventListener("pointercancel", stop);
@@ -217,6 +222,27 @@ export class Timeline {
     const perScreen = this.els.viewport.clientWidth / Math.max(this.px, 1e-9);
     const pad = Math.max(perScreen * 3, 10);
     return Math.min(dataMax + pad, Math.max(axis.minIndex, index));
+  }
+
+  /** 把游标吸附到最近的最小时间单位（季 / 日 / 秒……）。 */
+  private snapToUnit(): void {
+    if (this.snapTimer !== undefined) {
+      window.clearTimeout(this.snapTimer);
+      this.snapTimer = undefined;
+    }
+    const snapped = this.clampCenter(Math.round(this.centerIndex));
+    if (snapped === this.centerIndex) return;
+    this.centerIndex = snapped;
+    this.scheduleRender();
+  }
+
+  /** 滚轮停下来之后才吸附，滚动途中不打断手感。 */
+  private scheduleSnap(): void {
+    if (this.snapTimer !== undefined) window.clearTimeout(this.snapTimer);
+    this.snapTimer = window.setTimeout(() => {
+      this.snapTimer = undefined;
+      this.snapToUnit();
+    }, 180);
   }
 
   private scheduleRender(): void {
@@ -307,40 +333,63 @@ export class Timeline {
   ): void {
     const { axis, units } = this.doc;
 
-    let stamp = periodStart(stampFromIndex(Math.floor(leftIndex), axis), dim, units);
-    let index = linearIndex(stamp, axis);
-    let guard = 0;
+    for (const mark of collectTickMarks(axis, dim, leftIndex, rightIndex, taken)) {
+      taken.add(mark.index);
 
-    while (index <= rightIndex + 1 && guard < MAX_TICKS) {
-      guard += 1;
+      const tick = document.createElement("div");
+      tick.className = `tick tick--${kind}`;
+      tick.style.left = `${(mark.index - leftIndex) * this.px}px`;
 
-      if (!taken.has(index)) {
-        taken.add(index);
-
-        const tick = document.createElement("div");
-        tick.className = `tick tick--${kind}`;
-        tick.style.left = `${(index - leftIndex) * this.px}px`;
-
-        if (kind !== "minor") {
-          const label = document.createElement("span");
-          label.className = "tick__label";
-          label.textContent =
-            kind === "major"
-              ? majorLabel(stampFromIndex(index, axis), units, dim)
-              : shortLabel(stampFromIndex(index, axis), units, dim);
-          tick.append(label);
-        }
-
-        fragment.append(tick);
+      if (kind !== "minor") {
+        const label = document.createElement("span");
+        label.className = "tick__label";
+        label.textContent =
+          kind === "major" ? majorLabel(mark.stamp, units, dim) : shortLabel(mark.stamp, units, dim);
+        tick.append(label);
       }
 
-      const next = nextPeriod(stamp, dim, units);
-      const nextIndex = linearIndex(next, axis);
-      if (nextIndex <= index) break;
-      stamp = next;
-      index = nextIndex;
+      fragment.append(tick);
     }
   }
+}
+
+export interface TickMark {
+  index: number;
+  stamp: Stamp;
+}
+
+/**
+ * 收集 [leftIndex, rightIndex] 范围内的刻度位置。
+ *
+ * 从「包含左边界的那一刻所在周期的起点」开始逐周期推进，因此起点永远落在左边界左侧，
+ * 不会漏掉最左边那几块刻度（早期版本用 step 乘法取起点，遇到 0 号位空洞会跳到右边去）。
+ */
+export function collectTickMarks(
+  axis: TimeAxis,
+  dim: number,
+  leftIndex: number,
+  rightIndex: number,
+  skip?: ReadonlySet<number>,
+): TickMark[] {
+  const units = axis.units;
+  const marks: TickMark[] = [];
+
+  let stamp = periodStart(stampFromIndex(Math.floor(leftIndex), axis), dim, units);
+  let index = linearIndex(stamp, axis);
+  let guard = 0;
+
+  while (index <= rightIndex + 1 && guard < MAX_TICKS) {
+    guard += 1;
+    if (!skip || !skip.has(index)) marks.push({ index, stamp });
+
+    const next = nextPeriod(stamp, dim, units);
+    const nextIndex = linearIndex(next, axis);
+    if (nextIndex <= index) break;
+    stamp = next;
+    index = nextIndex;
+  }
+
+  return marks;
 }
 
 /** 主刻度：带上「上一级」，避免「11月」脱离年份。 */

@@ -98,6 +98,33 @@ test("年-季：最高维能一直递增，不会回绕到已写过的范围", (
   }
 });
 
+test("年-季：坐标稠密，4季 到 2年1季 之间不留空位", () => {
+  const yq = [
+    { label: "年", max: null },
+    { label: "季", max: 4 },
+  ];
+  const axis = createAxis(yq, [[1, 1]]);
+  assert.equal(axis.minIndex, 0);
+
+  const sequence: Stamp[] = [
+    [1, 1],
+    [1, 2],
+    [1, 3],
+    [1, 4],
+    [2, 1],
+    [2, 2],
+  ];
+  const indexes = sequence.map((stamp) => linearIndex(stamp, axis));
+
+  assert.equal(indexes[0], 0);
+  for (let i = 1; i < indexes.length; i += 1) {
+    assert.equal(indexes[i] - indexes[i - 1], 1, `第 ${i} 段坐标有空隙`);
+  }
+  for (const [i, stamp] of sequence.entries()) {
+    assert.deepEqual(stampFromIndex(indexes[i], axis), stamp);
+  }
+});
+
 test("现实时间格式是日历模式，其他格式仍走混合进制", () => {
   assert.equal(createAxis(defaultUnits()).kind, "calendar");
   assert.equal(

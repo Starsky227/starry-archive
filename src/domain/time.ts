@@ -97,11 +97,10 @@ function clampInt(value: number, min: number, max: number): number {
 
 /* ---------- 建立坐标轴 ---------- */
 
-export function createAxis(units: TimeUnit[], stamps: readonly Stamp[] = []): TimeAxis {
-  const kind: AxisKind = isCalendarUnits(units) ? "calendar" : "radix";
-
-  const bases = units.map((unit, i) => {
-    if (unit.max !== null && unit.max > 0) return unit.max + 1;
+/** 混合进制的进制：有上界的维度用上界本身，无上界的用「已出现最大值 + 1」。 */
+function radixBases(units: readonly TimeUnit[], stamps: readonly Stamp[]): number[] {
+  return units.map((unit, i) => {
+    if (unit.max !== null && unit.max > 0) return Math.max(1, unit.max);
     let observed = 1;
     for (const stamp of stamps) {
       const value = stamp[i];
@@ -109,21 +108,29 @@ export function createAxis(units: TimeUnit[], stamps: readonly Stamp[] = []): Ti
     }
     return observed + 1;
   });
+}
 
+export function createAxis(units: TimeUnit[], stamps: readonly Stamp[] = []): TimeAxis {
+  const kind: AxisKind = isCalendarUnits(units) ? "calendar" : "radix";
+  const bases = radixBases(units, stamps);
   const minIndex =
-    kind === "calendar"
-      ? daysFromCivil(1, 1, 1) * perDay(units)
-      : linearIndexRadix(units.map(() => 1), bases);
+    kind === "calendar" ? daysFromCivil(1, 1, 1) * perDay(units) : linearIndexRadix(units.map(() => 1), bases);
 
   return { kind, units, bases, minIndex };
 }
 
 /* ---------- 时间点 ↔ 线性坐标 ---------- */
 
+/**
+ * 稠密编码：每个维度用 `值 - 1` 作数字，所以相邻时间点的坐标差恒为 1。
+ * 早期版本把 `值` 直接当数字、进制用 `上界 + 1`，每个周期会多出一个用不到的 0 号位，
+ * 表现就是「4季」和「2年」之间空一格、左侧刻度还会被夹取漏掉。
+ */
 function linearIndexRadix(stamp: Stamp, bases: readonly number[]): number {
   let index = 0;
   for (let i = 0; i < bases.length; i += 1) {
-    index = index * bases[i] + (stamp[i] ?? 1);
+    const value = Math.max(1, Math.round(stamp[i] ?? 1));
+    index = index * bases[i] + (value - 1);
   }
   return index;
 }
@@ -169,12 +176,12 @@ function calendarStamp(index: number, axis: TimeAxis): Stamp {
 }
 
 /**
- * 混合进制的反解。
- * 最高维不取模：它对应「还没出现过的年份/页码」，必须能一直往未来或过去走。
+ * 混合进制的反解。数字是 0 基的（值是数字 + 1），最高维不取模 ——
+ * 它对应「还没出现过的年份/页码」，必须能一直往未来或过去走。
  */
 function radixStamp(index: number, axis: TimeAxis): Stamp {
   const { bases, units } = axis;
-  const digits: number[] = new Array(bases.length).fill(1);
+  const digits: number[] = new Array(bases.length).fill(0);
   let rest = Math.max(0, Math.floor(index));
 
   for (let i = bases.length - 1; i >= 1; i -= 1) {
@@ -183,7 +190,10 @@ function radixStamp(index: number, axis: TimeAxis): Stamp {
   }
   digits[0] = rest;
 
-  return clampStamp(digits, units);
+  return clampStamp(
+    digits.map((digit) => digit + 1),
+    units,
+  );
 }
 
 /** 取整成合法时间点对应的线性坐标（用于点击位置 → 游标）。 */

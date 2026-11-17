@@ -41,7 +41,8 @@
   - `calendar`：单位正好是 年-月-日 或 年-月-日-时-分-秒 时启用。线性坐标 = 公历日序（带时分秒时按秒），`daysFromCivil` / `civilFromDays` 用 Hinnant 算法，闰年与月长按真实公历；`2月30日` 会被夹到当月最后一天。
   - `radix`：其余格式（年-季、页、时-分-秒……）用混合进制，最高维不取模。
   - 每个轴有 `minIndex`（第 1 年 1 月 1 日 / 全 1 起点），游标不允许拖到它左边；时间轴在起点左侧画斜纹「档案之外」死区。
-- 刻度生成**不能**用「步长 × n」：1..max 的值域配 `base = max+1` 会留下 0 号位，坐标 `y*base` 反解成 `[y, 0]` 再被夹成 `[y, 1]`，于是同一边界出现「1年」和「1年1季」两块钱。现在按 `periodStart` / `nextPeriod` 逐周期生成，粗刻度先占位、细刻度用 `Set<index>` 跳过重复位置。
+- 刻度生成**不能**用「步长 × n」：混合进制必须用**稠密编码**（数字取 `值-1`，有上界维度进制用 `max`），否则 `1..max` 会留下 0 号位，同一周期多一格、左侧刻度还会因为 `stampFromIndex` 夹取而整块消失。现在按 `periodStart` / `nextPeriod` 逐周期生成，粗刻度先占位、细刻度用 `Set<index>` 跳过重复位置。回归测试在 `src/ui/timeline.test.ts` 的 `collectTickMarks` 用例里。
+- 交互：拖拽结束 / 滚轮停下 180ms 后，游标吸附到最近的最小单位（`Timeline.snapToUnit`，即 `Math.round(centerIndex)`，稠密编码下等价于最近季/日/秒）。
 - 界面契约（2026-11-14 改版）：菜单栏在最顶部（文件/编辑/视图/帮助）；时间轴固定在窗口**底部**；**播放头固定居中**，滚动/拖动的是刻度条（`Timeline` 内部维护 `centerIndex`，不用原生 scroll，避免浏览器 33M px 宽度上限）；刻度按 `MAJOR_SPACING=88` / `FINE_SPACING=46` / `MINOR_SPACING=14` 三层换档。
 - 浏览器降级：`src/storage.ts` 用 `"__TAURI_INTERNALS__" in window` 判断环境，非 Tauri 时退到 localStorage —— 没装 Rust 也能 `npm run dev` 调 UI。
 - 有意为之的取舍：**板块本身不参与时间旅行**（名称/标签改动立刻生效），只有条目有版本链。规划里没要求板块改名也留历史，先按简单实现。
