@@ -1,0 +1,172 @@
+# src/domain —— 领域层
+
+档案的数据模型与全部业务规则都在这里：**时间轴的数学、更新制投影、纯函数改写、存档校验**。
+
+这一层不碰 DOM、不碰 Tauri、不碰 `localStorage`，只依赖同目录模块，因此可以被单元测试直接覆盖，也可以被将来的撤销/重做或第二种前端复用。
+
+> 本 README 只描述模块当前的功能与待办，不记录改动历史。
+
+## 设计约束
+
+- 所有改写函数都是纯函数：输入旧 `ArchiveDoc`，返回新 `ArchiveDoc`，不原地修改（为撤销/重做留余地）。
+- 存档格式固定为 `version: 2`；读档时一律做形状校验，不信任文件内容。
+- 时间点是**整数向量** `Stamp = number[]`，长度必须与档案的 `units` 一致；比较按字典序。
+
+## 数据模型（types.ts）
+
+| 类型 | 内容 | 要点 |
+| --- | --- | --- |
+| `Stamp` | `number[]`，如 `[2010, 11, 1]` | 与 `units` 等长；不要求是真实日期 |
+| `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
+| `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
+| `Section` | `{ id, name, tags, note }` | 板块只有一种，没有 `kind`；**不参与时间旅行** |
+| `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
+| `Revision` | `{ id, stamp, at, title, body, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容 |
+| `ArchiveDoc` | `{ version: 2, meta, sections, entries }` | 一份档案一个 JSON |
+
+`ArchiveSummary` 是档案库列表用的轻量摘要，不属于存档内容。
+
+模型里有两个**有序数组**，语义不同，改动时别混：
+
+- `doc.sections` 的顺序 = 侧栏「快速跳转」的顺序；
+- `doc.entries` 的顺序 = 板块内条目的显示顺序（拖动排序改的就是它，不写进版本/时间点）。
+
+## time.ts —— 自定义时间轴数学
+
+### 两种时间轴
+
+`createAxis(units, stamps)` 根据 `units` 选一种：
+
+- **calendar（日历模式）**：仅当单位正好是`年-月-日`或`年-月-日-时-分-秒`。
+  - 用 Howard Hinnant 的 `days_from_civil` / `civil_from_days` 换算成「距 1970-01-01 的天数」；
+  - 带时分秒时线性坐标 = `天 * 86400 + 秒内偏移`；
+  - 闰年、月长、`2月30日` 夹到月末都由真实公历决定；
+  - `minIndex` = 公元 1 年 1 月 1 日，游标拖不到更早。
+- **radix（混合进制）**：其余所有格式（年-季、页、时-分-秒……）。
+  - **稠密编码**：每一维用 `值 - 1` 当数字，进制取 `max`（有上界）或「已观察到的最大值 + 1」（无上界）；
+  - 因此相邻时间点的坐标**恒差 1**，不会在「4季 → 2年1季」之间空出一格；
+  - 最高维不取模，可以一直往未来/过去走；
+  - `minIndex` = 全 1 时间点。
+
+`axis.bases` 会在关键帧增加后重算（`app.ts` 用它判断是否需要重新定位视野）。
+
+### 函数一览
+
+| 函数 | 作用 |
+| --- | --- |
+| `defaultUnits()` | 默认 `年-月-日` |
+| `isCalendarUnits(units)` | 是否走日历模式（只认 3 维和 6 维两种固定标签序列） |
+| `isLeapYear / daysInMonth / daysFromCivil / civilFromDays` | 公历基础运算 |
+| `createAxis(units, stamps)` | 建立坐标轴（含 kind、bases、minIndex） |
+| `linearIndex(stamp, axis)` | 时间点 → 线性坐标 |
+| `stampFromIndex(index, axis)` | 线性坐标 → 合法时间点 |
+| `normalizeIndex(index, axis)` | 取整到合法时间点对应的坐标（点击/吸附用） |
+| `clampStamp(stamp, units)` | 把任意向量夹成合法时间点（日期夹到当月最后一天） |
+| `compareStamps / sameStamp / stampKey` | 字典序比较、相等判断、Map/DOM key |
+| `formatStamp(stamp, units, sep)` | `2010年11月1日` |
+| `stepStamp(stamp, units, delta)` | 在最小单位上前后移动，自动进位 |
+| `periodStart(stamp, dim, units)` | 对齐到某一维的周期起点（如「当月 1 日」） |
+| `nextPeriod(stamp, dim, units)` | 跳到同一维的下一个周期起点（带进位、按真实月长） |
+| `nominalStep(axis, dim)` | 某一维一格大约占多少坐标，用于决定刻度密度 |
+| `UNIT_PRESETS` | 新建档案的四个预设：年-月-日 / 精确到时分秒 / 页 / 时-分-秒 |
+| `unitsSignature` | 单位序列的稳定字符串签名 |
+| `sortUniqueStamps` | 去重 + 升序 |
+
+> 刻度的生成必须用 `periodStart` / `nextPeriod` **逐周期推进**，不要用「步长 × 序号」乘法：后者在有上界维度回绕时会算错，日历模式下也会遇到月长不等。
+
+## project.ts —— 「更新制」投影
+
+`projectSections(doc, at)` 把「档案 + 时间点」折叠成那一刻的版面：
+
+- 每个条目只看 `stamp <= at` 的版本，取其中最新的一版；
+- 一版都还没出现的条目**不出现在版面**（不会显示未来内容）；
+- 最新一版是 `removed: true` 的条目被跳过（隐藏）；
+- 条目排序 = `doc.entries` 的顺序，不是首次出现时间。
+
+| 函数 | 作用 |
+| --- | --- |
+| `revisionAt(entry, at)` | 取 `stamp <= at` 的最新版本；`at = null` 取全链最新 |
+| `projectSections(doc, at)` | 版面数据：按板块分组，附带 `hasNewer`、`revisionCount`、`firstStamp` |
+| `keyframeStamps(doc)` | 时间轴上所有关键帧（有写入的时间点），升序去重 |
+| `entryHistory(entry)` | 某条目的完整版本历史，新的在前 |
+| `hiddenEntriesAt(doc, sectionId, at)` | 当前时间点被隐藏、但档案里仍存在的条目（供「找回条目」） |
+| `sectionMatchesTags(section, tags)` | 多选标签是**与**：必须同时命中全部标签；空筛选全通过 |
+| `collectTags(doc)` | 正在被板块使用的标签 + 使用次数（侧栏「全部标签」用） |
+| `knownTags(doc)` | 标签池 ∪ 置顶 ∪ 板块标签（**含闲置标签**，标签选择浮层用） |
+| `idleTags(doc)` | 已创建但没有任何板块在用的标签 |
+
+`hasNewer` 表示「当前时间点之后这个条目还改过」，版面借此提示「有更新」，但不提前展示内容。
+
+## mutations.ts —— 纯函数改写
+
+### 档案与标签
+
+| 函数 | 语义 |
+| --- | --- |
+| `newArchive(name, units)` | 建空档案（`version: 2`、标签池为空） |
+| `renameArchive(doc, name)` | 改名，空名字保留原名 |
+| `togglePinnedTag(doc, tag)` | 置顶/取消置顶；置顶时顺手把标签并入标签池 |
+| `pruneIdleTags(doc)` | **唯一的删标签入口**：清掉没有板块在用的标签，并同步取消其置顶 |
+
+### 板块
+
+| 函数 | 语义 |
+| --- | --- |
+| `addSection(doc, {name, tags, note})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池 |
+| `updateSection(doc, id, patch)` | 就地改名称/标签/备注；新标签并入池（只加不删） |
+| `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
+| `moveSection(doc, id, delta)` | 侧栏顺序上下移动 |
+| `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位 |
+
+`addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
+
+### 条目与版本
+
+| 函数 | 语义 |
+| --- | --- |
+| `addEntry(doc, sectionId, stamp, {title, body})` | 新建条目并写入第一个版本，返回新 doc 与 entryId |
+| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版 |
+| `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body，因此能原样找回 |
+| `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容） |
+| `deleteRevisionAt(doc, entryId, stamp)` | 只删一个 stamp 的关键帧；删空则整个条目消失 |
+| `deleteEntryForever(doc, entryId)` | 彻底删除条目的全部版本（不可找回，UI 会二次确认） |
+| `findEntry(doc, entryId)` | 按 id 取条目 |
+
+所有 `touch()` 过的函数都会更新 `meta.updatedAt`（现实时间），供档案库列表排序。
+
+## serialize.ts —— 存档解析与校验
+
+- `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段。
+- `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
+  - 必须是 JSON 对象且 `version === 2`、`meta.id` 是字符串，否则返回 `null`；
+  - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
+  - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
+  - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
+  - 旧存档里的 `section.kind`、条目的 `tags` 等字段被静默忽略。
+
+## 测试
+
+```powershell
+npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
+```
+
+| 文件 | 覆盖 |
+| --- | --- |
+| `time.test.ts` | 字典序、坐标一一对应、混合进制、年-季稠密性、公历闰年/月长/连续坐标、周期起点与进位、越界夹取 |
+| `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧 |
+| `serialize.test.ts` | 序列化往返一致、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错、孤儿条目丢弃、旧条目字段丢弃 |
+
+## 待办
+
+领域层相关的待办（完整清单见 [`../../TODO.md`](../../TODO.md)）：
+
+- [ ] 撤销 / 重做：改写函数已是纯函数，还缺一层命令栈与快照策略。
+- [ ] 存档格式 v3：富文本（粗斜体/字号/颜色/链接）、图片、原生表格需要新的模型，并要写迁移（v2 → v3）。
+- [ ] Word 列表编号：导入时把自动编号固化成正文文本（属于 `docx.rs`，但会影响条目正文的表示）。
+- [ ] 更细的校验错误反馈：现在只有「整份拒绝 / 给默认值」两档，没有逐字段错误说明。
+
+## 改动这一层时注意
+
+- 改 `time.ts` 的坐标或进位，`time.test.ts` 与 `ui/timeline.test.ts` 必须一起过。
+- 改投影语义，先看 `archive.test.ts` 里的例子，它们是需求文档。
+- 不要在领域层引入 DOM/Tauri 依赖，否则测试与将来的复用都会断。

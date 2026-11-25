@@ -29,8 +29,8 @@
       <div class="menu" data-menu>
         <button class="menu__title" type="button">编辑</button>
         <div class="menu__list" hidden>
-          <button type="button" data-action="new-section">新建板块…</button>
-          <button type="button" data-action="new-entry">新建条目…<span class="menu__key">Ctrl+N</span></button>
+          <button type="button" data-action="new-section">新建板块</button>
+          <button type="button" data-action="new-entry">新建条目<span class="menu__key">Ctrl+N</span></button>
         </div>
       </div>
 
@@ -83,22 +83,31 @@
         <h1 id="archive-title" class="topbar__title"></h1>
         <span id="archive-units" class="badge"></span>
         <div class="topbar__spacer"></div>
-        <button id="btn-add-entry" class="btn btn--primary" type="button">＋ 条目</button>
-        <button id="btn-add-section" class="btn" type="button">＋ 板块</button>
+        <button id="btn-add-section" class="btn btn--primary" type="button" title="新建一个空白板块">＋ 板块</button>
+        <button id="btn-import-section" class="btn" type="button" title="从 Word 导入为新板块">导入</button>
+        <button id="btn-save-archive" class="btn" type="button" title="保存整个档案库">保存</button>
       </header>
 
       <div class="workspace">
         <aside class="sidebar">
           <div class="sidebar__block">
-            <h2 class="sidebar__title">置顶标签</h2>
-            <div id="pinned-tags" class="tag-cloud"></div>
-          </div>
-          <div class="sidebar__block">
-            <h2 class="sidebar__title">全部标签</h2>
-            <div id="all-tags" class="tag-cloud tag-cloud--scroll"></div>
+            <div class="sidebar__head">
+              <h2 class="sidebar__title">置顶标签</h2>
+              <button
+                id="btn-all-tags"
+                class="sidebar__link"
+                type="button"
+                popovertarget="tags-popover"
+                aria-haspopup="dialog"
+                title="打开全部标签"
+              >
+                全部标签 <span aria-hidden="true">››</span>
+              </button>
+            </div>
+            <div id="pinned-tags" class="tag-cloud tag-cloud--scroll"></div>
           </div>
           <div class="sidebar__block sidebar__block--grow">
-            <h2 class="sidebar__title">板块</h2>
+            <h2 class="sidebar__title">快速跳转</h2>
             <ul id="section-list" class="section-list"></ul>
           </div>
         </aside>
@@ -157,91 +166,13 @@
       </form>
     </dialog>
 
-    <!-- ========== 板块 ========== -->
-    <dialog id="section-dialog" class="dialog">
-      <form id="section-form" class="form">
-        <h2 id="section-dialog-title" class="dialog__title">新建板块</h2>
-
-        <label class="field">
-          <span class="field__label">板块名</span>
-          <input id="section-name" class="input" type="text" maxlength="40" placeholder="比如：头条" required />
-        </label>
-
-        <div class="field">
-          <span class="field__label">类型</span>
-          <label class="radio">
-            <input type="radio" name="section-kind" value="normal" checked />
-            <span>普通板块（报纸分区：头条、侧边栏……）</span>
-          </label>
-          <label class="radio">
-            <input type="radio" name="section-kind" value="entity" />
-            <span>实体板块（人物、物品、设定，可被正文引用）</span>
-          </label>
-        </div>
-
-        <label class="field">
-          <span class="field__label">板块标签（逗号分隔）</span>
-          <input id="section-tags" class="input" type="text" placeholder="头条, 主线" />
-        </label>
-
-        <label class="field">
-          <span class="field__label">备注</span>
-          <textarea id="section-note" class="input" rows="2" placeholder="这个板块放什么"></textarea>
-        </label>
-
-        <div class="dialog__actions">
-          <button id="section-delete" class="btn btn--danger" type="button" hidden>删除板块</button>
-          <div class="spacer"></div>
-          <button id="section-cancel" class="btn" type="button">取消</button>
-          <button class="btn btn--primary" type="submit">保存</button>
-        </div>
-      </form>
-    </dialog>
-
-    <!-- ========== 条目 ========== -->
-    <dialog id="entry-dialog" class="dialog dialog--wide">
-      <form id="entry-form" class="form">
-        <div class="dialog__head">
-          <h2 id="entry-dialog-title" class="dialog__title">新建条目</h2>
-          <span id="entry-stamp" class="badge badge--accent"></span>
-        </div>
-
-        <div class="field-row">
-          <label class="field">
-            <span class="field__label">标题</span>
-            <input id="entry-title" class="input" type="text" maxlength="80" placeholder="这一条讲什么" />
-          </label>
-          <label class="field">
-            <span class="field__label">条目标签（逗号分隔）</span>
-            <input id="entry-tags" class="input" type="text" placeholder="人物, 主线" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span class="field__label">正文</span>
-          <textarea id="entry-body" class="input input--body" rows="10" placeholder="写在这里。保存后会在当前时间点留下一个关键帧。"></textarea>
-        </label>
-
-        <div class="history">
-          <h3 class="history__title">版本历史 <span id="entry-history-count" class="muted"></span></h3>
-          <ul id="entry-history-list" class="history__list"></ul>
-        </div>
-
-        <div class="dialog__actions">
-          <button id="entry-delete" class="btn btn--danger" type="button">在此时间点移除</button>
-          <div class="spacer"></div>
-          <button id="entry-cancel" class="btn" type="button">取消</button>
-          <button id="entry-save" class="btn btn--primary" type="submit">写入这个时间点</button>
-        </div>
-      </form>
-    </dialog>
-
     <!-- ========== 通用确认 ========== -->
     <dialog id="confirm-dialog" class="dialog">
       <p class="dialog__title">确认</p>
       <p id="confirm-text" class="dialog__text"></p>
       <div class="dialog__actions">
         <button id="confirm-cancel" class="btn" type="button">取消</button>
+        <button id="confirm-alt" class="btn" type="button" hidden></button>
         <button id="confirm-ok" class="btn btn--danger" type="button">确定</button>
       </div>
     </dialog>
@@ -258,5 +189,88 @@
         <button id="about-close" class="btn btn--primary" type="button">知道了</button>
       </div>
     </dialog>
+    <!-- ========== 板块操作菜单 ========== -->
+    <div id="section-menu" class="section-menu" popover role="menu" aria-label="板块操作">
+      <button type="button" data-section-action="import">导入 Word…</button>
+      <button type="button" data-section-action="export">导出 Word…</button>
+      <div class="section-menu__sep"></div>
+      <button type="button" data-section-action="delete" class="is-danger">删除板块</button>
+    </div>
+
+    <!-- ========== 板块内快速跳转 / 排序 ========== -->
+    <div id="entry-jump" class="entry-jump" popover role="dialog" aria-label="板块内快速跳转">
+      <p class="entry-jump__hint">点条目跳转；拖动左侧 ⠿ 排序</p>
+      <ul id="entry-jump-list" class="entry-jump__list"></ul>
+    </div>
+
+    <!-- ========== 条目三点菜单 ========== -->
+    <div id="entry-menu" class="section-menu entry-menu" popover role="menu" aria-label="条目操作">
+      <button type="button" data-entry-action="hide">在此时间隐藏</button>
+      <button type="button" data-entry-action="delete-revision">删除关键帧</button>
+      <div class="section-menu__sep"></div>
+      <button type="button" data-entry-action="delete" class="is-danger">删除条目（整个时间线）</button>
+    </div>
+
+    <!-- ========== 找回隐藏条目 ========== -->
+    <div id="entry-picker" class="entry-picker" popover role="dialog" aria-label="找回条目">
+      <p class="entry-picker__hint">找回当前时间点隐藏的条目</p>
+      <ul id="entry-picker-list" class="entry-picker__list"></ul>
+    </div>
+
+    <!-- ========== 全部标签浮层 ========== -->
+    <div
+      id="tags-popover"
+      class="tags-popover"
+      popover
+      role="dialog"
+      aria-label="全部标签"
+    >
+      <input
+        id="tags-search"
+        class="input tags-popover__search"
+        type="search"
+        placeholder="搜索"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="搜索标签"
+      />
+      <ul id="tags-list" class="tags-popover__list"></ul>
+      <div class="tags-popover__foot">
+        <p class="tags-popover__hint">点标签加入筛选，可多选（板块需同时具备全部选中标签）；☆ 置顶到侧栏</p>
+        <div class="tags-popover__actions">
+          <span id="tags-count" class="tags-popover__count"></span>
+          <button id="tags-close" class="tags-popover__close" type="button">取消</button>
+        </div>
+      </div>
+    </div>
+    <!-- ========== 板块标签选择浮层 ========== -->
+    <div
+      id="section-tag-picker"
+      class="tags-popover"
+      popover
+      role="dialog"
+      aria-label="编辑板块标签"
+    >
+      <input
+        id="section-tag-search"
+        class="input tags-popover__search"
+        type="search"
+        placeholder="搜索或新建标签"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="搜索或新建标签"
+      />
+      <ul id="section-tag-list" class="tags-popover__list"></ul>
+      <div class="tags-popover__foot">
+        <p class="tags-popover__hint">点已有标签加入或移出（移出不会立刻删除）；输入新名字后回车创建</p>
+        <div class="tags-popover__actions">
+          <span id="section-tag-count" class="tags-popover__count"></span>
+          <div class="tags-popover__buttons">
+            <button id="section-tag-clean" class="tags-popover__close" type="button">清理闲置标签</button>
+            <button id="section-tag-close" class="tags-popover__close" type="button">完成</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </body>
 </html>

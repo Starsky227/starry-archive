@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+mod docx;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchiveInfo {
@@ -179,6 +181,22 @@ fn open_folder(path: String) -> Result<(), String> {
     }
 }
 
+/// 读取 Word 文档，返回 Heading 1 分组的条目和首个标题前的文字。
+#[tauri::command]
+async fn import_docx(path: String) -> Result<docx::DocxContent, String> {
+    tauri::async_runtime::spawn_blocking(move || docx::read_content(&path))
+        .await
+        .map_err(|err| format!("导入 Word 失败：{err}"))?
+}
+
+/// 把一个板块的当前快照写成 Word。
+#[tauri::command]
+async fn export_docx(path: String, content: docx::DocxExport) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || docx::write_content(&path, &content))
+        .await
+        .map_err(|err| format!("导出 Word 失败：{err}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     STARTUP_PATH.get_or_init(|| first_archive_arg(std::env::args()));
@@ -203,7 +221,9 @@ pub fn run() {
             delete_archive,
             read_text_file,
             write_text_file,
-            open_folder
+            open_folder,
+            import_docx,
+            export_docx
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -11,8 +11,8 @@ const NOV3 = [2010, 11, 3];
 
 function buildDoc() {
   let doc = newArchive("群星纪年", defaultUnits());
-  doc = addSection(doc, { name: "头条", kind: "normal", tags: ["主线", "人物"] });
-  doc = addSection(doc, { name: "人物", kind: "entity", tags: ["设定"] });
+  doc = addSection(doc, { name: "头条", tags: ["主线", "人物"] });
+  doc = addSection(doc, { name: "人物", tags: ["设定"] });
 
   const head = doc.sections[0].id;
   const built1 = addEntry(doc, head, NOV1, { title: "启程", body: "第一段内容，含中文与 emoji ✦" });
@@ -39,6 +39,52 @@ test("序列化后读回来，投影结果完全一致", () => {
     const after = projectSections(restored, at);
     assert.deepEqual(summarize(after), summarize(before), `时间点 ${at.join("-")} 投影不一致`);
   }
+});
+
+test("旧存档里板块的 kind 字段被忽略，其余内容照常读回", () => {
+  const legacy = {
+    version: 2,
+    meta: { id: "arc-legacy" },
+    sections: [
+      { id: "sec-1", name: "人物", kind: "entity", tags: ["设定"], note: "固定设定" },
+    ],
+    entries: [],
+  };
+
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.deepEqual(doc.sections, [
+    { id: "sec-1", name: "人物", tags: ["设定"], note: "固定设定" },
+  ]);
+});
+
+test("旧存档没有 tagPool 时从板块标签和置顶标签补齐", () => {
+  const legacy = {
+    version: 2,
+    meta: { id: "arc-pool", pinnedTags: ["置顶"] },
+    sections: [{ id: "sec-1", name: "头条", tags: ["主线", "人物"] }],
+    entries: [],
+  };
+
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.deepEqual(doc.meta.tagPool.sort(), ["人物", "主线", "置顶"].sort());
+});
+
+test("闲置标签能原样存回，不会被读档丢掉", () => {
+  const raw = {
+    version: 2,
+    meta: { id: "arc-idle", tagPool: ["主线", "闲置"] },
+    sections: [{ id: "sec-1", name: "头条", tags: ["主线"] }],
+    entries: [],
+  };
+
+  const doc = parseArchive(JSON.stringify(raw));
+  assert.ok(doc);
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  assert.deepEqual(restored.meta.tagPool, ["主线", "闲置"]);
 });
 
 test("损坏或来路不明的存档一律拒绝", () => {
@@ -68,7 +114,8 @@ test("字段缺失时给默认值而不是整份崩掉", () => {
   assert.ok(doc);
   assert.equal(doc.meta.name, "未命名档案");
   assert.deepEqual(doc.meta.units, defaultUnits());
-  assert.equal(doc.sections[0].kind, "normal");
+  assert.equal(doc.sections[0].name, "头条");
+  assert.equal(doc.sections[0].note, "");
   assert.deepEqual(doc.sections[0].tags, []);
   assert.equal(doc.entries[0].revisions[0].title, "");
   assert.equal(doc.entries[0].revisions[0].removed, false);
@@ -94,15 +141,42 @@ test("条目缺版本或板块 id 对不上时被安全丢弃", () => {
   assert.equal(projectSections(doc, [2010, 1, 1])[0].entries.length, 0, "指向不存在板块的条目不显示");
 });
 
+test("旧存档里的条目标签会被丢弃（条目不再有标签）", () => {
+  const legacy = {
+    version: 2,
+    meta: { id: "arc-legacy", name: "旧档案", units: defaultUnits() },
+    sections: [{ id: "sec-1", name: "头条", tags: ["主线"] }],
+    entries: [
+      {
+        id: "ent-1",
+        sectionId: "sec-1",
+        tags: ["人物", "主线"],
+        revisions: [{ id: "rev-1", stamp: NOV1, title: "旧条目", body: "正文" }],
+      },
+    ],
+  };
+
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.deepEqual(doc.sections[0].tags, ["主线"], "板块标签必须保留");
+  assert.equal(
+    "tags" in (doc.entries[0] as unknown as Record<string, unknown>),
+    false,
+    "条目标签不应再读进模型",
+  );
+
+  const projected = projectSections(doc, NOV1);
+  assert.equal(projected[0].entries.length, 1);
+  assert.equal(projected[0].entries[0].title, "旧条目");
+});
+
 function summarize(projected: ReturnType<typeof projectSections>) {
   return projected.map((item) => ({
     section: item.section.name,
-    kind: item.section.kind,
     tags: item.section.tags,
     entries: item.entries.map((entry) => ({
       title: entry.title,
       body: entry.body,
-      tags: entry.tags,
       stamp: entry.stamp,
       count: entry.revisionCount,
     })),

@@ -1,7 +1,11 @@
 /** 改档案：全部是纯函数，返回新的 doc，方便以后接撤销/重做。 */
 
-import type { ArchiveDoc, Entry, Revision, Section, SectionKind, Stamp, TimeUnit } from "./types.ts";
+import type { ArchiveDoc, Entry, Revision, Section, Stamp, TimeUnit } from "./types.ts";
 import { compareStamps, sameStamp } from "./time.ts";
+
+/** 新建板块的默认名与默认备注（板块不随时间线变化）。 */
+export const NEW_SECTION_NAME = "新板块";
+export const NEW_SECTION_NOTE = "板块下不随时间线变化的内容";
 
 export function newId(prefix: string): string {
   const raw =
@@ -15,6 +19,14 @@ function touch(doc: ArchiveDoc): ArchiveDoc {
   return { ...doc, meta: { ...doc.meta, updatedAt: Date.now() } };
 }
 
+/** 把标签并进标签池：去重，并保持标签第一次出现的顺序。 */
+function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[] {
+  if (tags.length === 0) return [...pool];
+  const merged = new Set(pool);
+  for (const tag of tags) merged.add(tag);
+  return [...merged];
+}
+
 export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
   const now = Date.now();
   return {
@@ -24,6 +36,7 @@ export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
       name: name.trim() || "未命名档案",
       units,
       pinnedTags: [],
+      tagPool: [],
       createdAt: now,
       updatedAt: now,
     },
@@ -34,10 +47,12 @@ export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
 
 /** 置顶/取消置顶一个标签。 */
 export function togglePinnedTag(doc: ArchiveDoc, tag: string): ArchiveDoc {
-  const pinned = doc.meta.pinnedTags.includes(tag)
+  const pinnedNow = doc.meta.pinnedTags.includes(tag);
+  const pinnedTags = pinnedNow
     ? doc.meta.pinnedTags.filter((item) => item !== tag)
     : [...doc.meta.pinnedTags, tag];
-  return touch({ ...doc, meta: { ...doc.meta, pinnedTags: pinned } });
+  const tagPool = pinnedNow ? doc.meta.tagPool : mergeTagPool(doc.meta.tagPool, [tag]);
+  return touch({ ...doc, meta: { ...doc.meta, pinnedTags, tagPool } });
 }
 
 export function renameArchive(doc: ArchiveDoc, name: string): ArchiveDoc {
@@ -48,16 +63,19 @@ export function renameArchive(doc: ArchiveDoc, name: string): ArchiveDoc {
 
 export function addSection(
   doc: ArchiveDoc,
-  input: { name: string; kind: SectionKind; tags: string[]; note?: string },
+  input: { name: string; tags: string[]; note?: string },
 ): ArchiveDoc {
   const section: Section = {
     id: newId("sec"),
-    name: input.name.trim() || "新板块",
-    kind: input.kind,
+    name: input.name.trim() || NEW_SECTION_NAME,
     tags: input.tags,
-    note: input.note ?? "",
+    note: input.note ?? NEW_SECTION_NOTE,
   };
-  return touch({ ...doc, sections: [...doc.sections, section] });
+  return touch({
+    ...doc,
+    meta: { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, section.tags) },
+    sections: [...doc.sections, section],
+  });
 }
 
 export function updateSection(
@@ -65,8 +83,12 @@ export function updateSection(
   sectionId: string,
   patch: Partial<Pick<Section, "name" | "tags" | "note">>,
 ): ArchiveDoc {
+  const meta = patch.tags
+    ? { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, patch.tags) }
+    : doc.meta;
   return touch({
     ...doc,
+    meta,
     sections: doc.sections.map((section) =>
       section.id === sectionId ? { ...section, ...patch } : section,
     ),
@@ -81,6 +103,26 @@ export function removeSection(doc: ArchiveDoc, sectionId: string): ArchiveDoc {
   });
 }
 
+/**
+ * 清理闲置标签：把没有任何板块在用的标签从标签池和置顶里移除。
+ * 这是唯一的删除标签入口 —— 从板块上移出标签只会让它闲置，不会直接消失。
+ */
+export function pruneIdleTags(doc: ArchiveDoc): ArchiveDoc {
+  const used = new Set<string>();
+  for (const section of doc.sections) {
+    for (const tag of section.tags) used.add(tag);
+  }
+
+  return touch({
+    ...doc,
+    meta: {
+      ...doc.meta,
+      tagPool: doc.meta.tagPool.filter((tag) => used.has(tag)),
+      pinnedTags: doc.meta.pinnedTags.filter((tag) => used.has(tag)),
+    },
+  });
+}
+
 export function moveSection(doc: ArchiveDoc, sectionId: string, delta: number): ArchiveDoc {
   const index = doc.sections.findIndex((section) => section.id === sectionId);
   const target = index + delta;
@@ -92,12 +134,47 @@ export function moveSection(doc: ArchiveDoc, sectionId: string, delta: number): 
   return touch({ ...doc, sections: next });
 }
 
+/**
+ * 手动调整板块内条目的顺序。
+ *
+ * `orderedIds` 只包含当前时间点看得见的条目；它们在 doc.entries 里的槽位按新顺序重排，
+ * 看不见的条目（更晚才出现/已被移除）留在原槽位，避免拖一次就把未来内容全挪走。
+ */
+export function reorderSectionEntries(
+  doc: ArchiveDoc,
+  sectionId: string,
+  orderedIds: readonly string[],
+): ArchiveDoc {
+  const sectionEntries = doc.entries.filter((entry) => entry.sectionId === sectionId);
+  if (sectionEntries.length < 2) return doc;
+
+  const byId = new Map(sectionEntries.map((entry) => [entry.id, entry]));
+  const visibleIds = new Set(orderedIds.filter((id) => byId.has(id)));
+  const queue = orderedIds
+    .map((id) => byId.get(id))
+    .filter((entry): entry is Entry => entry !== undefined);
+
+  let index = 0;
+  const nextSectionEntries = sectionEntries.map((entry) => {
+    if (!visibleIds.has(entry.id)) return entry;
+    const replacement = queue[index];
+    index += 1;
+    return replacement ?? entry;
+  });
+
+  let sectionIndex = 0;
+  const entries = doc.entries.map((entry) =>
+    entry.sectionId === sectionId ? nextSectionEntries[sectionIndex++] : entry,
+  );
+
+  return touch({ ...doc, entries });
+}
+
 /* ---------- 条目 ---------- */
 
 export interface RevisionInput {
   title: string;
   body: string;
-  tags?: string[];
 }
 
 /** 新建条目，并在指定时间点写入第一个版本。 */
@@ -110,7 +187,6 @@ export function addEntry(
   const entry: Entry = {
     id: newId("ent"),
     sectionId,
-    tags: input.tags ?? [],
     revisions: [
       {
         id: newId("rev"),
@@ -156,13 +232,12 @@ export function saveRevision(
 
       revisions.sort((a, b) => compareStamps(a.stamp, b.stamp));
 
-      const tags = input.tags ?? entry.tags;
-      return { ...entry, tags, revisions };
+      return { ...entry, revisions };
     }),
   });
 }
 
-/** 在某个时间点起移除条目（仍保留历史）。 */
+/** 在某个时间点起隐藏条目（仍保留历史与内容，之后可以「找回」）。 */
 export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): ArchiveDoc {
   return touch({
     ...doc,
@@ -171,12 +246,28 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
 
       const revisions = [...entry.revisions];
       const existing = revisions.findIndex((revision) => sameStamp(revision.stamp, stamp));
+      const current = existing >= 0 ? revisions[existing] : undefined;
+
+      // 隐藏也要把当时的内容存下来，否则同一个时间点隐藏再找回就只剩空壳。
+      let source = current;
+      if (!source) {
+        for (const revision of revisions) {
+          if (
+            compareStamps(revision.stamp, stamp) <= 0 &&
+            (!source || compareStamps(revision.stamp, source.stamp) >= 0)
+          ) {
+            source = revision;
+          }
+        }
+      }
+      source ??= revisions[0];
+
       const next: Revision = {
-        id: existing >= 0 ? revisions[existing].id : newId("rev"),
+        id: current?.id ?? newId("rev"),
         stamp: [...stamp],
         at: Date.now(),
-        title: "",
-        body: "",
+        title: source?.title ?? "",
+        body: source?.body ?? "",
         removed: true,
       };
 
@@ -186,6 +277,69 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
       revisions.sort((a, b) => compareStamps(a.stamp, b.stamp));
       return { ...entry, revisions };
     }),
+  });
+}
+
+/** 只删除某一个时间点的关键帧；如果删空了，这个条目也一起移除。 */
+export function deleteRevisionAt(
+  doc: ArchiveDoc,
+  entryId: string,
+  stamp: Stamp,
+): ArchiveDoc {
+  const entry = doc.entries.find((item) => item.id === entryId);
+  if (!entry || !entry.revisions.some((revision) => sameStamp(revision.stamp, stamp))) {
+    return doc;
+  }
+
+  const entries: Entry[] = [];
+  for (const item of doc.entries) {
+    if (item.id !== entryId) {
+      entries.push(item);
+      continue;
+    }
+
+    const revisions = item.revisions.filter(
+      (revision) => !sameStamp(revision.stamp, stamp),
+    );
+    if (revisions.length > 0) entries.push({ ...item, revisions });
+  }
+
+  return touch({ ...doc, entries });
+}
+
+/**
+ * 在当前时间点找回一个被隐藏的条目：优先用隐藏时保留的内容，
+ * 老存档里隐藏版本没有内容时退回最近一个可见版本。
+ */
+export function restoreEntryAt(
+  doc: ArchiveDoc,
+  entryId: string,
+  stamp: Stamp,
+): ArchiveDoc {
+  const entry = doc.entries.find((item) => item.id === entryId);
+  if (!entry) return doc;
+
+  let source: Revision | undefined;
+  for (const revision of entry.revisions) {
+    if (
+      compareStamps(revision.stamp, stamp) <= 0 &&
+      (!source || compareStamps(revision.stamp, source.stamp) >= 0)
+    ) {
+      source = revision;
+    }
+  }
+
+  source ??= entry.revisions.find((revision) => !revision.removed);
+  source ??= entry.revisions[0];
+  if (!source) return doc;
+
+  if (source.removed && !source.title && !source.body) {
+    source = [...entry.revisions].reverse().find((revision) => !revision.removed) ?? source;
+  }
+
+  return saveRevision(doc, entryId, stamp, {
+    title: source.title,
+    body: source.body,
   });
 }
 

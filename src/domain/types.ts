@@ -12,24 +12,26 @@ export interface TimeUnit {
   max: number | null;
 }
 
-/** 板块类型：普通板块；实体板块是「人物/物品」这类固定条目的板块。 */
-export type SectionKind = "normal" | "entity";
-
 export interface ArchiveMeta {
   id: string;
   name: string;
   units: TimeUnit[];
   /** 侧栏置顶的标签，方便一键跳到对应品类。 */
   pinnedTags: string[];
+  /**
+   * 见过的标签池：包含正在被板块使用的标签，也包含暂时没有任何板块在用的「闲置标签」。
+   * 从板块上移除标签只影响板块本身，不会把它从标签池里删掉；要清掉闲置标签得走「清理闲置标签」。
+   */
+  tagPool: string[];
   /** 现实时间（毫秒），用于列表排序，与时间轴无关。 */
   createdAt: number;
   updatedAt: number;
 }
 
+/** 板块只有一种：名称 + 标签 + 备注，不参与时间旅行。 */
 export interface Section {
   id: string;
   name: string;
-  kind: SectionKind;
   tags: string[];
   note: string;
 }
@@ -49,8 +51,6 @@ export interface Revision {
 export interface Entry {
   id: string;
   sectionId: string;
-  /** 条目自身的标签（实体的 性别/种族 等）。 */
-  tags: string[];
   /** 版本链，按 stamp 升序，永不删改既有版本。 */
   revisions: Revision[];
 }

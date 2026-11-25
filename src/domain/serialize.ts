@@ -30,6 +30,10 @@ function toStringArray(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
 }
 
+function uniqueStrings(values: readonly string[]): string[] {
+  return [...new Set(values)];
+}
+
 function toSections(raw: unknown): Section[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((item) => {
@@ -41,7 +45,6 @@ function toSections(raw: unknown): Section[] {
       {
         id: record.id,
         name: record.name,
-        kind: record.kind === "entity" ? "entity" : "normal",
         tags: toStringArray(record.tags),
         note: typeof record.note === "string" ? record.note : "",
       },
@@ -83,7 +86,6 @@ function toEntries(raw: unknown): Entry[] {
       {
         id: record.id,
         sectionId: record.sectionId,
-        tags: toStringArray(record.tags),
         revisions,
       },
     ];
@@ -107,17 +109,27 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   const meta = record.meta as Record<string, unknown>;
   if (typeof meta.id !== "string") return null;
 
+  const sections = toSections(record.sections);
+  const pinnedTags = toStringArray(meta.pinnedTags);
+  // 旧存档没有 tagPool：从板块标签和置顶标签补齐，读回来就能继续用「清理闲置标签」
+  const tagPool = uniqueStrings([
+    ...toStringArray(meta.tagPool),
+    ...pinnedTags,
+    ...sections.flatMap((section) => section.tags),
+  ]);
+
   return {
     version: 2,
     meta: {
       id: meta.id,
       name: typeof meta.name === "string" ? meta.name : "未命名档案",
       units: toUnits(meta.units),
-      pinnedTags: toStringArray(meta.pinnedTags),
+      pinnedTags,
+      tagPool,
       createdAt: typeof meta.createdAt === "number" ? meta.createdAt : Date.now(),
       updatedAt: typeof meta.updatedAt === "number" ? meta.updatedAt : Date.now(),
     },
-    sections: toSections(record.sections),
+    sections,
     entries: toEntries(record.entries),
   };
 }
