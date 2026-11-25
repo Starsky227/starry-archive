@@ -56,6 +56,9 @@
 - 验证关闭：`Start-Process` 起程序后 `taskkill /PID <pid>`（**不带 `/F`**）等价于点右上角 X，6 秒内进程消失即正常。
 - `node --test` 在沙箱里 `spawn EPERM`，直接 `node src/domain/time.test.ts` 跑；`npm run test` 同样会失败，逐个文件跑即可。tsc 检查测试需 `@types/node` 与 tsconfig 的 `"types": ["node"]`。
 - **重新链接 release exe 偶发 `failed to remove file ... os error 5`**（2026-11-25）：旧 exe 被临时占用（杀毒/索引）。先删掉 `%LOCALAPPDATA%\StarryArchive\target\release\starry-archive.exe` 再 build，即可继续增量编译。
+- **PowerShell 5.1 的 `Get-Content -Raw` 字符串带 ETS 属性**（`PSPath`/`PSDrive`/`Length`…），直接 `ConvertTo-Json` 会把它序列化成 `{ "value": ... }` 对象，payload 能从 2 KB 膨胀到 4 MB，GitHub 直接 422。取干净字符串用 `[IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)`，或 `[string]` 强转。
+- **调 GitHub API 用 `curl.exe` 比 `Invoke-RestMethod` 稳**（2026-11-25）：`--data-binary '@payload.json'` 原样发 UTF-8 字节，不受 PS 5.1 的 JSON/编码怪癖影响；payload 文件用 `[IO.File]::WriteAllText(..., UTF8Encoding($false))` 写（不要 BOM）。
+- 发布的临时脚本放 `.tmp/`（已在 `.gitignore`），PowerShell 5.1 按 ANSI 读 `.ps1`，脚本里**不要出现中文**，否则可能吞掉引号导致解析失败。
 
 - 工作区根目录曾被 ACL 挡住（缺 `WRITE_OWNER`），用 skill `diagnose-windows-sandbox-acl` 修好；回滚脚本在 `E:\K_K\dsh-acl-recovery`。
 
