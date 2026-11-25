@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# 临时分析/发布草稿（不进 Git）
+.tmp/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
