@@ -74,9 +74,13 @@
 
 ### 导出（`write_content`）
 
-- 版式照 `红日堡（小红）.docx` 复刻：`Normal` 等线 11pt（`size(22)` 半磅）、`Heading1` 等线 14pt 粗体（`size(28)`）、行距 278/240 ≈ 1.158、段前 240 / 段后 160、A4（11906×16838 twips）、页边距 1440/1800 twips（72/90pt）。
+- 版式照 `红日堡（小红）.docx` 复刻：`Normal` 等线 11pt（`size(22)` 半磅）、`Heading1` 等线 14pt 粗体（`size(28)`）、行距 278/240 ≈ 1.158、A4（11906×16838 twips）、页边距 1440/1800 twips（72/90pt）。
+- **正文段落默认无段前/段后间距**：`Normal` 与正文段落都写 `before(0).after(0)`；标题仍保留段前 240，用来分隔条目。
+- 行内引用（`TextSpan.sectionId`）不会传给 Rust；前端只把显示文字放进 `runs`，所以 Word 里是普通文字，不会生成超链接。
+- 行内标签（`TextSpan.tag`）是零长度标记，不产生 `DocxRun`，因此不会写进 Word。
+- 保留应用内的粗体/斜体/下划线/删除线：前端把 `body + TextSpan` 转成 `runs: [{text, bold?, italic?, underline?, strike?}]`，Rust 按 `\n` 拆段、按 `\t` 拆 tab，每段再用 `Run::bold()/italic()/underline("single")/strike()`。
 - 板块备注非空时先写备注段落，再接一个空行；每个条目标题写 Heading 1，正文按 `\n` 拆段；`\t` 写成 Word 的 tab（`Run::add_tab`）。
-- 条目之间插一个空段落；空标题同样写 `（空标题）`。
+- 条目之间插一个空段落；空标题同样写 `（空标题）`。`runs` 为空时回退到 `body` 纯文本，兼容旧前端。
 
 ### 测试
 
@@ -87,6 +91,9 @@ cargo test
 
 - `reads_reference_document_when_present`：读仓库根目录的 `红日堡（小红）.docx`，断言 8 个条目、首条标题、正文含 `\t`；参考文档不存在时自动跳过。
 - `export_then_read_roundtrip`：导出到临时文件再读回，校验前言、条目、缩进 tab、空标题。
+- `deserializes_camel_case_runs_payload`：校验前端传来的 `prefaceRuns` / `runs` 字段能按 camelCase 解析。
+- `splits_runs_into_lines_and_keeps_styles`：带格式片段跨行时按 `\n` 拆段并保留样式。
+- `export_styled_runs_keeps_text_and_layout`：导出带粗体/斜体/下划线/删除线的正文，读回文字一致，并从生成的 docx 里断言 run 属性与段前/段后为 0。
 
 ## 构建与产物
 
@@ -111,6 +118,7 @@ node scripts/tauri.mjs build --bundles nsis   # NSIS 安装包
 ## 已知限制
 
 - 只支持 `.docx`；`.doc` / `.docm` / 加密文档不支持。
-- Word 的字体、颜色、粗斜体、对齐、缩进、编号、表格、图片、页眉页脚、脚注、批注、修订、文本框、公式、图表都不会进入档案模型。
+- **导入**时 Word 的字体、颜色、粗斜体、对齐、缩进、编号、表格、图片、页眉页脚、脚注、批注、修订、文本框、公式、图表都不会进入档案模型。
+- **导出**保留应用内的粗体/斜体/下划线/删除线；字体、颜色、对齐、缩进、编号、表格、图片等仍不导出。
 - 文件关联只在安装版注册；便携版请用「文件 → 打开存档…」。
 - `.stararchive` 本质是 JSON，可以用文本编辑器打开，但没有格式校验之外的保护。

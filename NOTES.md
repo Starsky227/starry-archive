@@ -21,7 +21,11 @@
 ## 架构
 
 - Tauri 2 + Vite 8 + 原生 TypeScript，无框架，单窗口；`productName` 保持 ASCII（`StarryArchive`），窗口标题用中文。
-- `src/domain/`：`types.ts` 文档模型（板块 + 条目版本链）、`time.ts` 时间数学、`project.ts` 更新制投影、`mutations.ts` 纯函数改写、`serialize.ts` 存档校验。
+- `src/domain/`：`types.ts` 文档模型（板块 + 条目版本链 + 行内格式 `TextSpan`）、`marks.ts` 格式区间归一化、`time.ts` 时间数学、`project.ts` 更新制投影、`mutations.ts` 纯函数改写、`serialize.ts` 存档校验。
+- `src/editor/rich-text.ts`：正文/板块备注的富文本编辑端。`contenteditable` 内部用 `strong/em/u/s` 承载粗体/斜体/下划线/删除线，序列化成 `{ text, spans }`；`TextSpan` 是不重叠的 UTF-16 半开区间，`sectionId` 表示这段是跳转到板块的行内引用。格式工具栏 `#format-toolbar` 是全局单例，只在选区非空且落在同一个 `.rich-editor` 内时出现。链接是带 `data-section-id` 的 `.ref` span，长这样：`<span class="ref" data-section-id="sec-…">显示文字</span>`。
+- **存档格式 v3**：`Revision.spans` / `Section.noteSpans` 可选，片段可带 `sectionId`；`parseArchive` 接受 v2 并自动升级，`serializeArchive` 写 v3。旧 0.1.0 程序打不开 v3 文件。
+- **行内引用交互**：`app.ts` 在 `boardEl` 上做事件委托；右键 `.rich-editor` 打开 `#context-menu`（`[引用…]` / 链接操作 / 剪贴板），选板块用 `#link-dialog`，悬停 `.ref` 用 `#link-preview` 展示整个板块（名称/标签/备注/当前时间点全部条目）。浮窗默认放在链接右侧，放不下翻左侧；`Ctrl+点击` 调 `jumpToSection()`，双击选中链接文字改名，图钉固定后鼠标离开不关闭，并且可拖动标题栏移动（位置 clamp 在窗口内）。链接目标只能是 `doc.sections[].id`；目标被删后 `.ref--broken` 红色虚线，右键可改目标/解除。
+- **行内标签**：`TextSpan.tag = "temporary" | "pending"` + `tagAt`，是 `start === end` 的零长度标记；标签本身不进 `body`，编辑器里渲染成 `.inline-tag` chip，chip 里是真实文字 `临时` / `待更新`（不是 CSS `::before`）。`temporary` 在 `tagAt` 之后显示待更新（游标相等还是临时）；`pending` 一直待更新；状态由 `compareStamps` / tag 类型派生，不往存档写结果。侧栏板块行/板块内跳转列表的橙色圆点由 `entryHasPendingTag()` 算；离屏跳转按钮 `#pending-jump` 查 DOM 里的 `.inline-tag--pending`。复制含标签的选区时，`copy` 事件把 chip 文字写回纯文本（粘贴不会还原成 chip）。
 - **两种时间轴**（`TimeAxis.kind`）：
   - `calendar`：单位是 年-月-日 或 年-月-日-时-分-秒 → 真实公历（Hinnant 算法），闰年与月长正确，非法日期夹到当月最后一天。
   - `radix`：其余格式（年-季、页…）→ **稠密编码**（数字取 `值-1`，有上界维度进制取 `max`），相邻时间点坐标恒差 1。
@@ -34,15 +38,16 @@
 - 插件：`tauri-plugin-dialog`（capability 加 `dialog:default`）、`tauri-plugin-single-instance`（**必须第一个注册**）。双击关联靠 `bundle.fileAssociations`，只有安装版生效。
 - 界面：菜单栏在顶部（文件/编辑/视图/帮助）；时间轴在底部、播放头固定居中；松手与滚轮停下后吸附到最小单位。
 - 侧栏「置顶标签」= 已选未置顶标签（临时排最前）+ 真正置顶标签；每条右侧显示 ★/☆，普通点五角星不动作，Ctrl+点击标签或五角星切换置顶（避免误触）。
-- 板块只有一种（**不区分普通/实体**，`Section` 无 `kind` 字段），名称/备注在卡片上就地编辑；标签以 chip 展示（样式同「置顶标签」，末尾的「修改」chip 打开 `#section-tag-picker` 浮层：原生 Popover，搜索/勾选/回车新建，点外部或 Esc 关闭；已在板块上的标签置顶，移出后不重排，底栏「清理闲置标签」才真正删除）；「＋ 板块」直接生成空白板块（名「新板块」、无标签、备注「板块下不随时间线变化的内容」），没有任何板块编辑弹窗。
+- 板块只有一种（**不区分普通/实体**，`Section` 无 `kind` 字段），名称/备注在卡片上就地编辑；标签以 chip 展示（样式同「置顶标签」，末尾的「修改」chip 打开 `#section-tag-picker` 浮层：原生 Popover，搜索/勾选/回车新建，点外部或 Esc 关闭；已在板块上的标签置顶，移出后不重排，底栏「清理闲置标签」才真正删除）；顶栏「＋ 板块」打开 `#new-section-menu`，可选「新建空白板块」或「从 Word 导入为新板块」，不再单列一个「导入」按钮；新建空白板块（名「新板块」、无标签、备注「板块下不随时间线变化的内容」）没有任何板块编辑弹窗。
 - 标签池 `meta.tagPool`：所有见过的标签（含闲置）。`addSection`/`updateSection` 只往池里加、不删；`pruneIdleTags` 才清闲置并同步取消置顶；旧存档 `parseArchive` 会自动从 `pinnedTags` + 板块标签补齐。浮层列表用 `knownTags()`（池 ∪ 置顶 ∪ 板块标签），侧栏「全部标签」筛选仍用 `collectTags()`（只统计正在使用的）。
-- 条目编辑是**草稿制**：`app.ts` 的 `state.drafts` 暂存改动（新建条目也先放草稿）。每份草稿带 `stamp`，绑定开始编辑时的时间点：在 3 日改的内容拖到 1 日不会跟过去，1 日仍显示 1 日的版本；回到 3 日才重新看到它。
-- 条目状态：`removeEntryAt()` 是**隐藏**，现在会把隐藏当刻的 title/body 一起存进 `removed` revision，不再清空；投影跳过它。`hiddenEntriesAt()` 列出当前 stamp 被隐藏的条目，条目卡片 ⋮ 和 (+条目 ▾) 的 `#entry-picker` 用它；`restoreEntryAt()` 在当前 stamp 写回可见版本，`deleteRevisionAt()` 只删一个 stamp（删空则移除条目），`deleteEntryForever()` 是带警示的全局删除。
+- 条目编辑是**草稿制**：`app.ts` 的 `state.drafts` 暂存改动（新建条目也先放草稿），每份草稿带 `stamp`、`body` 和 `spans`。每份草稿绑定开始编辑时的时间点：在 3 日改的内容拖到 1 日不会跟过去，1 日仍显示 1 日的版本；回到 3 日才重新看到它。草稿的脏判断同时比较 `title/body/spans`。
+- 条目状态：`addEntry()` 只在创建 stamp 写**一个可见 revision**；创建之前的节点没有 revision，投影视为「尚未出现」。`recoverableEntriesAt()` 会同时列出 `status: "hidden"`（当前被隐藏版本盖住）和 `status: "future"`（首次出现在更晚时间）的条目，条目卡片 ⋮ 和 (+条目 ▾) 的 `#entry-picker` 用它；`restoreEntryAt()` 在当前 stamp 写回可见版本（未来条目会用最早的可见内容），`deleteRevisionAt()` 只删一个 stamp（删空则移除条目），`deleteEntryForever()` 是带警示的全局删除。`removeEntryAt()` 仍是隐藏，会把隐藏当刻的 title/body 一起存进 `removed` revision，不再清空；投影跳过它。
 - 保存是**整个档案库**的：顶栏「保存」/ `Ctrl+S` / 文件→立即保存调用 `saveEverything()`，`commitAllDrafts()` 把每份草稿写回自己的 `stamp`，然后 `persist()` + `renderArchive()`；保存会重建一次版面刷新版本数，但 `renderView()` 会原样恢复 `boardEl.scrollTop`（单板块视图里它正好是「视窗距板块顶端」）。切时间点也走同一个恢复，不再用板块卡锚点计算。
 - 关闭窗口：有草稿时三选一「保存并关闭 / 不保存关闭 / 取消」；确认框 `askChoice` 用 `#confirm-alt` 第三个按钮。
-- 正文/板块内容的 `textarea` 用 Tab 插入 `\t`、Shift+Tab 反缩进；单行输入框的 Tab 仍是切换焦点。
-- Word：`docx-rs`（`default-features = false`，不启用图片解码）在 `src-tauri/src/docx.rs`。导入只认 Heading 1（`Paragraph.property.style` 的 `Heading1`/标题 1/1，或段落 `outline_lvl == 0`）；首个标题前文字返回 `preface`，前端写入板块备注；表格/图片/列表编号/格式全部忽略（TODO）。导出用 `Normal` + `Heading1` 样式，等线 11pt / 14pt 粗体、行距 1.158、段前 12/段后 8、A4 边距 72/90pt；空标题写「（空标题）」。
+- 正文/板块备注是 `contenteditable`：Tab 插入一个真正的制表符（`.rich-editor { tab-size: 16 }`，当前 14px 字体下视觉约 4 个汉字宽；Word 导出仍写成真 tab）、Shift+Tab 反缩进；Enter/粘贴多行走 Range 直接插文本节点（配合 `white-space: pre-wrap`），单行文本仍走 `execCommand("insertText")` 保留原生撤销；`Ctrl+B/I/U` 加粗/斜体/下划线，`Ctrl+Shift+X` 删除线。单行输入框的 Tab 仍是切换焦点。全局快捷键用 `target.isContentEditable` 跳过输入状态，否则 `End`/方向键会误触时间轴。
+- Word：`docx-rs`（`default-features = false`，不启用图片解码）在 `src-tauri/src/docx.rs`。导入只认 Heading 1（`Paragraph.property.style` 的 `Heading1`/标题 1/1，或段落 `outline_lvl == 0`）；首个标题前文字返回 `preface`，前端写入板块备注；表格/图片/列表编号/格式全部忽略（TODO）。导出用 `Normal` + `Heading1` 样式，等线 11pt / 14pt 粗体、行距 1.158、A4 边距 72/90pt；**正文段落段前/段后为 0**，标题保留段前 240；正文保留粗体/斜体/下划线/删除线（前端传 `runs`，Rust 按 `\n`/`\t` 拆段）；空标题写「（空标题）」。
 - Word 覆盖导入只改当前时间点：当前可见条目 `removeEntryAt`（变成可找回的隐藏版本），再逐条 `addEntry`；板块名称/标签/备注规则见 README；覆盖前把档案备份成 `<存档路径>.bak`。
+- 清除板块当前关键帧：`clearSectionKeyframes()` 找出该板块所有在 `state.cursor` 有 revision 的条目（含隐藏条目），逐个 `deleteRevisionAt()`；删空修订的条目会被移除；受影响条目在当前 stamp 的草稿一并丢弃，避免保存时又把关键帧写回来；操作前确认并显示条数/单版本条数。
 - 取舍：板块的名称与标签不参与时间旅行，只有条目有版本链（有意为之）。
 
 ## 坑
@@ -52,11 +57,17 @@
 - release 的 `strip + panic=abort` 让崩溃只剩 `0xc0000409`，没有堆栈；要看堆栈编 `--debug`。
 - **关闭按钮没反应**（2026-11-18 修）：`getCurrentWindow().close()` / `destroy()` 需要显式权限，`core:window:default` **不含** `allow-close`，所以 `core:default` 下调用会静默失败；而关闭流程是「先 `preventDefault()` 再 await 确认/落盘」，任何一步挂住就等于点 X 无响应。现在的做法：capability 加 `core:window:allow-close` + `allow-destroy`；确认框单例化（新请求把旧请求以 `cancel` 收场，否则 `showModal()` 抛 `InvalidStateError` 让 await 永久挂起）；关窗统一走 `preventDefault()` → 有草稿时三选一 → 落盘（最多等 1.5s）→ `destroy()`。
 - **WebView2 原生 popover 里的 HTML5 拖拽会显示禁止符号**（2026-11-23）：`draggable` + `dragstart/dragover` 在 `#entry-jump` 这种 popover 内会让光标变成 no-drop，条目拖不动。改用 Pointer Events：在 ⠿ 上 `pointerdown`，窗口级 `pointermove/pointerup` + `dragAfterElement()` 几何排序，松手再提交顺序；不要依赖 `dataTransfer`。
-- **靠近板块末尾输入时版面突然上跳**（2026-11-23）：`autoGrow` 不能再写成 `height:auto` → 读 `scrollHeight` → 设高度。接近底部时 textarea 会瞬间塌回 rows，内容总高度变小，浏览器把 `board.scrollTop` 夹到新的最大值（视窗上移）；再展开时 `scrollTop` 不会回来。现在只增不减：`const next = area.scrollHeight; if (next > area.clientHeight) area.style.height = next + "px"`；缩短留到下次重建 textarea。
+- **靠近板块末尾输入时版面突然上跳**（2026-11-23）：不能写成 `height:auto` → 读 `scrollHeight` → 设高度。接近底部时输入框会瞬间塌回最小高度，内容总高度变小，浏览器把 `board.scrollTop` 夹到新的最大值（视窗上移）；再展开时 `scrollTop` 不会回来。现在只增不减：`const next = el.scrollHeight; if (next > el.clientHeight) el.style.height = next + "px"`；缩短留到下次重建编辑区。
 - 验证关闭：`Start-Process` 起程序后 `taskkill /PID <pid>`（**不带 `/F`**）等价于点右上角 X，6 秒内进程消失即正常。
 - `node --test` 在沙箱里 `spawn EPERM`，直接 `node src/domain/time.test.ts` 跑；`npm run test` 同样会失败，逐个文件跑即可。tsc 检查测试需 `@types/node` 与 tsconfig 的 `"types": ["node"]`。
 - **重新链接 release exe 偶发 `failed to remove file ... os error 5`**（2026-11-25）：旧 exe 被临时占用（杀毒/索引）。先删掉 `%LOCALAPPDATA%\StarryArchive\target\release\starry-archive.exe` 再 build，即可继续增量编译。
 - **PowerShell 5.1 的 `Get-Content -Raw` 字符串带 ETS 属性**（`PSPath`/`PSDrive`/`Length`…），直接 `ConvertTo-Json` 会把它序列化成 `{ "value": ... }` 对象，payload 能从 2 KB 膨胀到 4 MB，GitHub 直接 422。取干净字符串用 `[IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)`，或 `[string]` 强转。
+- **contenteditable 替换 textarea 时**（2026-11-26）：`change` 事件不再触发，草稿“改回原样”要靠 `input` + `blur`；全局键盘的 `typing` 判断必须加 `target.isContentEditable`，否则 `End` / 方向键会去动时间轴；换行/多行粘贴用 `Range` 直接插文本节点（配合 `white-space: pre-wrap`），不要依赖 `execCommand('insertText', '\n')` 生成的 `<div>/<br>`，否则序列化时空行数会算错。
+- **行内引用的点击语义**：单击只放光标，`Ctrl+点击` 才跳转；双击 `.ref` 选中整段显示文字，直接输入就是改名。不要把单击改成跳转，否则没法在链接旁边正常编辑。
+- **行内标签是零长度标记**：`TextSpan.start === end`，chip 的文字是 DOM 里的真实文本，但序列化时必须跳过 `.inline-tag` 的子节点；不能把标签文字写进 `body`，否则时间状态变化会改动正文/历史。标签会把所在格式/链接片段按位置拆开；`normalizeSpans` 在标签位置阻止格式片段合并，否则渲染顺序会错。编辑器选区偏移用 `countTextOutsideTags()` / `pointAtOffset` 跳过 chip 文字，否则链接插入/右键恢复选区会偏。
+- **标签状态是派生值**：`tagAt` 是插入时的游标，`temporary` 当前游标严格晚于它才显示待更新；`pending` 一直待更新；不要在存档里存状态。标签只能插条目正文，不能插板块备注、引用或已有标签里。复制时 `handleCopy` 把标签替换成当前文字写纯文本。
+- **断链不自动清理**：删除板块不会删掉其它正文里指向它的 `sectionId`，渲染后 `.ref--broken` 标红；右键可重新指定目标或解除。Word 导出永远只取链接显示文字。
+- **存档 v3 与旧版不兼容**：`serializeArchive` 写 `version: 3`；0.1.0 的旧程序会把 v3 文件当成无效存档。读档仍接受 v2 并升级，但外部 `.stararchive` 保存后就是 v3。
 - **调 GitHub API 用 `curl.exe` 比 `Invoke-RestMethod` 稳**（2026-11-25）：`--data-binary '@payload.json'` 原样发 UTF-8 字节，不受 PS 5.1 的 JSON/编码怪癖影响；payload 文件用 `[IO.File]::WriteAllText(..., UTF8Encoding($false))` 写（不要 BOM）。
 - 发布的临时脚本放 `.tmp/`（已在 `.gitignore`），PowerShell 5.1 按 ANSI 读 `.ps1`，脚本里**不要出现中文**，否则可能吞掉引号导致解析失败。
 
@@ -64,11 +75,11 @@
 
 ## 项目
 
-- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.1.0**（时间轴架构与 Word 导入导出在同一个发布包里）。
-- 版本号写在三处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
+- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.2.0**（行内引用/富文本 + 存档 v3）。0.1.0 仍是上一个发布包，存档 v3 与它不兼容。
+- 版本号写在三处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；关于框里的版本串在 `app.ts` 末尾，也一起改。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（私有，`main` 跟踪 `origin/main`）；账号 `Starsky227`，凭据走 Git Credential Manager（已存 Windows 凭据管理器，免密 push）。
-- 下一步候选：Word 列表编号文本化、富文本/图片/表格、往返编辑。
+- 下一步候选：地图、全文搜索、撤销/重做、Word 列表编号文本化、Word 导入还原行内格式、图片/表格。
 
 ## 文档
 
@@ -81,7 +92,7 @@
 - 机器上没有 `gh` CLI，发布走 GitHub REST API：
   - 令牌从凭据管理器取：`"protocol=https`nhost=github.com`n`n" | git credential fill`（需要 `danger-full-access`，沙箱里 `git credential` 会因命名管道被禁而失败）。
   - 取到的密码是 `gho_` 开头的 OAuth token，`Authorization: Bearer <token>` 调 `api.github.com` 即可。
-  - 建 release 用 `POST /repos/<owner>/<repo>/releases`（`tag_name` 用 `v0.1.0`，仓库没有 tag 时会从 `target_commitish` 建）。
+  - 建 release 用 `POST /repos/<owner>/<repo>/releases`（`tag_name` 用当前版本，如 `v0.2.0`；仓库没有 tag 时会从 `target_commitish` 建）。
   - 传资产用 `POST https://uploads.github.com/repos/<owner>/<repo>/releases/<id>/assets?name=<文件名>`，`Content-Type: application/octet-stream` + `-InFile`。
 - 发布产物（都在 `%LOCALAPPDATA%\StarryArchive\target\release\`）：
   - `starry-archive.exe` 便携版

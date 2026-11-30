@@ -9,7 +9,7 @@
 ## 设计约束
 
 - 所有改写函数都是纯函数：输入旧 `ArchiveDoc`，返回新 `ArchiveDoc`，不原地修改（为撤销/重做留余地）。
-- 存档格式固定为 `version: 2`；读档时一律做形状校验，不信任文件内容。
+- 存档格式固定为 `version: 3`；读档时接受 v2 并迁成 v3，一律做形状校验，不信任文件内容。
 - 时间点是**整数向量** `Stamp = number[]`，长度必须与档案的 `units` 一致；比较按字典序。
 
 ## 数据模型（types.ts）
@@ -18,11 +18,12 @@
 | --- | --- | --- |
 | `Stamp` | `number[]`，如 `[2010, 11, 1]` | 与 `units` 等长；不要求是真实日期 |
 | `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
+| `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
 | `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
-| `Section` | `{ id, name, tags, note }` | 板块只有一种，没有 `kind`；**不参与时间旅行** |
+| `Section` | `{ id, name, tags, note, noteSpans? }` | 板块只有一种，没有 `kind`；**不参与时间旅行**；`noteSpans` 为空时省略 |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
-| `Revision` | `{ id, stamp, at, title, body, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容 |
-| `ArchiveDoc` | `{ version: 2, meta, sections, entries }` | 一份档案一个 JSON |
+| `Revision` | `{ id, stamp, at, title, body, spans?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容；`spans` 为空时省略 |
+| `ArchiveDoc` | `{ version: 3, meta, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级 |
 
 `ArchiveSummary` 是档案库列表用的轻量摘要，不属于存档内容。
 
@@ -30,6 +31,21 @@
 
 - `doc.sections` 的顺序 = 侧栏「快速跳转」的顺序；
 - `doc.entries` 的顺序 = 板块内条目的显示顺序（拖动排序改的就是它，不写进版本/时间点）。
+
+## marks.ts —— 行内格式区间
+
+富文本不把 HTML 写进 `body`：正文仍是字符串，格式由 `TextSpan[]` 描述。`marks.ts` 负责把任意输入归一成模型可用的片段：
+
+- `normalizeSpans(textLength, spans)`：裁剪越界、丢弃空区间/无格式区间、按边界拆开重叠区间并合并属性、合并相邻同格式片段、按 `start` 升序。纯链接（只有 `sectionId`）和零长度标签（只有 `tag`）也算有内容，不会被丢掉；标签会把所在格式片段拆开，同一位置标签排在文字前面。
+- `spansEqual(a, b)`：比较两份片段（含全部格式位、`sectionId`、`tag` 和 `tagAt`），用于草稿脏标记。
+
+约束：
+
+- 区间是 UTF-16 半开区间 `[start, end)`；行内标签是例外，`start === end`，只占一个插入位置。
+- 片段**互不重叠**；同一段文字的多重格式由同一个片段上的多个布尔位表达；`sectionId` 也只挂在片段上。
+- 正文为空时没有文字片段；空正文仍然可以有标签（`textLength` 为 0）。
+- 链接只支持板块：`sectionId` 是 `doc.sections[].id`，显示文字就是片段覆盖的正文。
+- 标签目前支持 `temporary` / `pending`：`tagAt` 是写入时间点；`temporary` 在当前游标晚于它时显示为「待更新」，`pending` 一直显示「待更新」。
 
 ## time.ts —— 自定义时间轴数学
 
@@ -88,6 +104,8 @@
 | `revisionAt(entry, at)` | 取 `stamp <= at` 的最新版本；`at = null` 取全链最新 |
 | `projectSections(doc, at)` | 版面数据：按板块分组，附带 `hasNewer`、`revisionCount`、`firstStamp` |
 | `keyframeStamps(doc)` | 时间轴上所有关键帧（有写入的时间点），升序去重 |
+| `tagIsPending(tagAt, at)` | 游标严格晚于标签写入时间点时视为「待更新」 |
+| `entryHasPendingTag(entry, at)` | 条目在当前时间点是否有待更新标签（侧栏圆点/跳转按钮用） |
 | `entryHistory(entry)` | 某条目的完整版本历史，新的在前 |
 | `hiddenEntriesAt(doc, sectionId, at)` | 当前时间点被隐藏、但档案里仍存在的条目（供「找回条目」） |
 | `sectionMatchesTags(section, tags)` | 多选标签是**与**：必须同时命中全部标签；空筛选全通过 |
@@ -103,7 +121,7 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `newArchive(name, units)` | 建空档案（`version: 2`、标签池为空） |
+| `newArchive(name, units)` | 建空档案（`version: 3`、标签池为空） |
 | `renameArchive(doc, name)` | 改名，空名字保留原名 |
 | `togglePinnedTag(doc, tag)` | 置顶/取消置顶；置顶时顺手把标签并入标签池 |
 | `pruneIdleTags(doc)` | **唯一的删标签入口**：清掉没有板块在用的标签，并同步取消其置顶 |
@@ -112,8 +130,8 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addSection(doc, {name, tags, note})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池 |
-| `updateSection(doc, id, patch)` | 就地改名称/标签/备注；新标签并入池（只加不删） |
+| `addSection(doc, {name, tags, note, noteSpans?})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池；`noteSpans` 会按备注长度归一 |
+| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
 | `moveSection(doc, id, delta)` | 侧栏顺序上下移动 |
 | `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位 |
@@ -124,10 +142,10 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addEntry(doc, sectionId, stamp, {title, body})` | 新建条目并写入第一个版本，返回新 doc 与 entryId |
-| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版 |
-| `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body，因此能原样找回 |
-| `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容） |
+| `addEntry(doc, sectionId, stamp, {title, body, spans?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`spans` 按 `body` 长度归一 |
+| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`spans` 随正文一起写入 |
+| `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body/spans，因此能原样找回 |
+| `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式） |
 | `deleteRevisionAt(doc, entryId, stamp)` | 只删一个 stamp 的关键帧；删空则整个条目消失 |
 | `deleteEntryForever(doc, entryId)` | 彻底删除条目的全部版本（不可找回，UI 会二次确认） |
 | `findEntry(doc, entryId)` | 按 id 取条目 |
@@ -136,11 +154,12 @@
 
 ## serialize.ts —— 存档解析与校验
 
-- `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段。
+- `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段；写入 `version: 3`。
 - `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
-  - 必须是 JSON 对象且 `version === 2`、`meta.id` 是字符串，否则返回 `null`；
+  - 必须是 JSON 对象且 `version` 是 2 或 3、`meta.id` 是字符串，否则返回 `null`；v2 读入后统一升级为 v3；
   - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
+  - `spans` / `noteSpans` 缺失或损坏时按 `normalizeSpans()` 裁剪；空数组不写回对象（保持旧存档的干净形状）；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
   - 旧存档里的 `section.kind`、条目的 `tags` 等字段被静默忽略。
 
@@ -153,15 +172,16 @@ npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
 | 文件 | 覆盖 |
 | --- | --- |
 | `time.test.ts` | 字典序、坐标一一对应、混合进制、年-季稠密性、公历闰年/月长/连续坐标、周期起点与进位、越界夹取 |
-| `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧 |
-| `serialize.test.ts` | 序列化往返一致、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错、孤儿条目丢弃、旧条目字段丢弃 |
+| `marks.test.ts` | 重叠区间拆分、越界裁剪、相邻合并、空正文、纯链接片段、链接与格式重叠、零长度标签（临时/待更新）、格式/目标/标签比较 |
+| `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、备注/正文格式随版本保留、临时标签转待更新、直接待更新标签 |
+| `serialize.test.ts` | 序列化往返一致、v2→v3 迁移、格式/引用/标签（临时/待更新）区间往返、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错、孤儿条目丢弃、旧条目字段丢弃 |
 
 ## 待办
 
 领域层相关的待办（完整清单见 [`../../TODO.md`](../../TODO.md)）：
 
 - [ ] 撤销 / 重做：改写函数已是纯函数，还缺一层命令栈与快照策略。
-- [ ] 存档格式 v3：富文本（粗斜体/字号/颜色/链接）、图片、原生表格需要新的模型，并要写迁移（v2 → v3）。
+- [ ] 富文本继续扩展：字号、颜色、图片、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。
 - [ ] Word 列表编号：导入时把自动编号固化成正文文本（属于 `docx.rs`，但会影响条目正文的表示）。
 - [ ] 更细的校验错误反馈：现在只有「整份拒绝 / 给默认值」两档，没有逐字段错误说明。
 
