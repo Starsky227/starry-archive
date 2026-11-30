@@ -74,7 +74,7 @@
 
 ### 导出（`write_content`）
 
-- 版式照 `红日堡（小红）.docx` 复刻：`Normal` 等线 11pt（`size(22)` 半磅）、`Heading1` 等线 14pt 粗体（`size(28)`）、行距 278/240 ≈ 1.158、A4（11906×16838 twips）、页边距 1440/1800 twips（72/90pt）。
+- 版式照参考文档 `红日堡（小红）.docx` 复刻（本地参考，不随仓库分发）：`Normal` 等线 11pt（`size(22)` 半磅）、`Heading1` 等线 14pt 粗体（`size(28)`）、行距 278/240 ≈ 1.158、A4（11906×16838 twips）、页边距 1440/1800 twips（72/90pt）。
 - **正文段落默认无段前/段后间距**：`Normal` 与正文段落都写 `before(0).after(0)`；标题仍保留段前 240，用来分隔条目。
 - 行内引用（`TextSpan.sectionId`）不会传给 Rust；前端只把显示文字放进 `runs`，所以 Word 里是普通文字，不会生成超链接。
 - 行内标签（`TextSpan.tag`）是零长度标记，不产生 `DocxRun`，因此不会写进 Word。
@@ -89,7 +89,7 @@ cd src-tauri
 cargo test
 ```
 
-- `reads_reference_document_when_present`：读仓库根目录的 `红日堡（小红）.docx`，断言 8 个条目、首条标题、正文含 `\t`；参考文档不存在时自动跳过。
+- `reads_reference_document_when_present`：读工作区根目录的 `红日堡（小红）.docx`（本地参考文档，不随仓库分发），断言 8 个条目、首条标题、正文含 `\t`；参考文档不存在时自动跳过。
 - `export_then_read_roundtrip`：导出到临时文件再读回，校验前言、条目、缩进 tab、空标题。
 - `deserializes_camel_case_runs_payload`：校验前端传来的 `prefaceRuns` / `runs` 字段能按 camelCase 解析。
 - `splits_runs_into_lines_and_keeps_styles`：带格式片段跨行时按 `\n` 拆段并保留样式。
