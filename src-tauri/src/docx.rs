@@ -1,12 +1,11 @@
 //! Word（.docx）导入导出。
 //!
-//! 只处理纯文本与标题：
-//! - 导入：Heading 1 作为条目，后面的段落/列表作为正文；首个 Heading 1 之前的文字作为板块的
-//!   非时间线内容（前端写入板块备注）。表格/图片/格式全部忽略。
-//! - 导出：每个条目标题写 Heading 1，正文写 Normal；字体、字号、行距、页面按
-//!   `红日堡（小红）.docx` 复刻（等线 14pt 粗体 / 等线 11pt）。
-//!
-//! 这是 v1 的刻意取舍，富文本/表格/图片留在后续 TODO。
+//! 导入只处理纯文本与标题：
+//! - Heading 1 作为条目，后面的段落/列表作为正文；首个 Heading 1 之前的文字作为板块的
+//!   非时间线内容（前端写入板块备注）。表格/图片/字体/颜色/对齐等格式全部忽略。
+//! - 导出：每个条目标题写 Heading 1，正文写 Normal；保留应用内的粗体/斜体/下划线/删除线，
+//!   正文段落默认没有段前/段后间距（更接近软件内的连续文本观感）。
+//!   字体、字号、行距、页面仍按 `红日堡（小红）.docx` 复刻（等线 14pt 粗体 / 等线 11pt）。
 
 use std::fs::{self, File};
 use std::path::Path;
@@ -18,11 +17,28 @@ const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const BODY_FONT: &str = "等线";
 const EMPTY_TITLE: &str = "（空标题）";
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DocxRun {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strike: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct DocxEntry {
     pub title: String,
     pub body: String,
+    /// 行内格式片段；空数组时回退到 `body` 纯文本。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<DocxRun>,
 }
 
 #[derive(Serialize, Debug)]
@@ -40,6 +56,8 @@ pub struct DocxContent {
 pub struct DocxExport {
     #[serde(default)]
     pub preface: String,
+    #[serde(default)]
+    pub preface_runs: Vec<DocxRun>,
     pub entries: Vec<DocxEntry>,
 }
 
@@ -99,6 +117,7 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
                         entries.push(DocxEntry {
                             title,
                             body: join_lines(&current_body),
+                            runs: Vec::new(),
                         });
                         current_body.clear();
                     }
@@ -124,6 +143,7 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
         entries.push(DocxEntry {
             title,
             body: join_lines(&current_body),
+            runs: Vec::new(),
         });
     }
 
@@ -138,12 +158,17 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
 
 /* ---------- 导出 ---------- */
 
+fn normal_line_spacing() -> LineSpacing {
+    // 正文默认不额外留段前/段后空白，读起来更接近软件里的连续文本。
+    LineSpacing::new().before(0).after(0).line(278)
+}
+
 fn normal_style() -> Style {
     Style::new("Normal", StyleType::Paragraph)
         .name("Normal")
         .fonts(RunFonts::new().ascii(BODY_FONT).hi_ansi(BODY_FONT).east_asia(BODY_FONT))
         .size(22)
-        .line_spacing(LineSpacing::new().after(160).line(278))
+        .line_spacing(normal_line_spacing())
         .q_format(true)
 }
 
@@ -160,31 +185,99 @@ fn heading_style() -> Style {
         .q_format(true)
 }
 
-/// 一行正文：`\t` 写成 Word 的 tab；字体/字号固定。
-fn body_run(line: &str) -> Run {
-    let mut run = Run::new();
-    let mut first = true;
-    for part in line.split('\t') {
-        if !first {
-            run = run.add_tab();
-        }
-        if !part.is_empty() {
-            run = run.add_text(part.to_string());
-        }
-        first = false;
+/// 给一个 Run 套上统一的字体/字号和应用内的行内格式。
+fn styled_run(run: Run, style: &DocxRun) -> Run {
+    let mut run = run
+        .fonts(RunFonts::new().ascii(BODY_FONT).hi_ansi(BODY_FONT).east_asia(BODY_FONT))
+        .size(22);
+
+    if style.bold {
+        run = run.bold();
     }
-    run.fonts(RunFonts::new().ascii(BODY_FONT).hi_ansi(BODY_FONT).east_asia(BODY_FONT))
-        .size(22)
+    if style.italic {
+        run = run.italic();
+    }
+    if style.underline {
+        run = run.underline("single");
+    }
+    if style.strike {
+        run = run.strike();
+    }
+    run
 }
 
-fn normal_paragraph(line: &str) -> Paragraph {
-    let paragraph = Paragraph::new()
+fn plain_runs(text: &str) -> Vec<DocxRun> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![DocxRun {
+            text: text.to_string(),
+            ..DocxRun::default()
+        }]
+    }
+}
+
+fn entry_runs(entry: &DocxEntry) -> Vec<DocxRun> {
+    if entry.runs.is_empty() {
+        plain_runs(&entry.body)
+    } else {
+        entry.runs.clone()
+    }
+}
+
+/// 把带格式的片段按 `\n` 拆成一段段正文；空行保留成空 Vec。
+fn split_runs_into_lines(runs: &[DocxRun]) -> Vec<Vec<DocxRun>> {
+    let mut lines: Vec<Vec<DocxRun>> = Vec::new();
+    let mut current: Vec<DocxRun> = Vec::new();
+
+    for run in runs {
+        let mut first = true;
+        for part in run.text.split('\n') {
+            if !first {
+                lines.push(std::mem::take(&mut current));
+            }
+            first = false;
+
+            if !part.is_empty() {
+                let mut piece = run.clone();
+                piece.text = part.to_string();
+                current.push(piece);
+            }
+        }
+    }
+
+    lines.push(current);
+    lines
+}
+
+/// 一段正文（对应原 `\n` 之间的一行）；`\t` 写成 Word 的 tab。
+fn body_paragraph(line: &[DocxRun]) -> Paragraph {
+    let mut paragraph = Paragraph::new()
         .style("Normal")
-        .line_spacing(LineSpacing::new().after(160).line(278));
-    if line.is_empty() {
+        .line_spacing(normal_line_spacing());
+    let mut has_content = false;
+
+    for item in line {
+        let mut first = true;
+        for part in item.text.split('\t') {
+            if !first {
+                paragraph = paragraph.add_run(styled_run(Run::new().add_tab(), item));
+                has_content = true;
+            }
+            first = false;
+
+            if !part.is_empty() {
+                paragraph =
+                    paragraph.add_run(styled_run(Run::new().add_text(part.to_string()), item));
+                has_content = true;
+            }
+        }
+    }
+
+    if has_content {
         paragraph
     } else {
-        paragraph.add_run(body_run(line))
+        blank_paragraph()
     }
 }
 
@@ -211,7 +304,7 @@ fn heading_paragraph(title: &str) -> Paragraph {
 fn blank_paragraph() -> Paragraph {
     Paragraph::new()
         .style("Normal")
-        .line_spacing(LineSpacing::new().after(160).line(278))
+        .line_spacing(normal_line_spacing())
 }
 
 pub fn write_content(path: &str, content: &DocxExport) -> Result<(), String> {
@@ -229,19 +322,27 @@ pub fn write_content(path: &str, content: &DocxExport) -> Result<(), String> {
 
     let preface = content.preface.trim_end();
     if !preface.is_empty() {
-        for line in preface.split('\n') {
-            doc = doc.add_paragraph(normal_paragraph(line));
+        let runs = if content.preface_runs.is_empty() {
+            plain_runs(preface)
+        } else {
+            content.preface_runs.clone()
+        };
+        for line in split_runs_into_lines(&runs) {
+            doc = doc.add_paragraph(body_paragraph(&line));
         }
         doc = doc.add_paragraph(blank_paragraph());
     }
 
     for (index, entry) in content.entries.iter().enumerate() {
         doc = doc.add_paragraph(heading_paragraph(&entry.title));
-        if !entry.body.is_empty() {
-            for line in entry.body.split('\n') {
-                doc = doc.add_paragraph(normal_paragraph(line));
+
+        let runs = entry_runs(entry);
+        if !runs.is_empty() {
+            for line in split_runs_into_lines(&runs) {
+                doc = doc.add_paragraph(body_paragraph(&line));
             }
         }
+
         if index + 1 < content.entries.len() {
             doc = doc.add_paragraph(blank_paragraph());
         }
@@ -308,14 +409,17 @@ mod tests {
 
         let content = DocxExport {
             preface: "前言第一行\t缩进行".to_string(),
+            preface_runs: Vec::new(),
             entries: vec![
                 DocxEntry {
                     title: "标题一".to_string(),
                     body: "正文一\n\t缩进正文".to_string(),
+                    runs: Vec::new(),
                 },
                 DocxEntry {
                     title: String::new(),
                     body: String::new(),
+                    runs: Vec::new(),
                 },
             ],
         };
@@ -332,5 +436,138 @@ mod tests {
         assert!(read.has_heading);
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn deserializes_camel_case_runs_payload() {
+        let json = r#"{
+            "preface": "前言",
+            "prefaceRuns": [{ "text": "前言", "bold": true }],
+            "entries": [{
+                "title": "标题",
+                "body": "正文",
+                "runs": [{ "text": "正文", "italic": true, "underline": true }]
+            }]
+        }"#;
+
+        let content: DocxExport = serde_json::from_str(json).expect("解析 runs payload");
+        assert!(content.preface_runs[0].bold);
+        assert!(content.entries[0].runs[0].italic);
+        assert!(content.entries[0].runs[0].underline);
+    }
+
+    #[test]
+    fn splits_runs_into_lines_and_keeps_styles() {        let runs = vec![
+            DocxRun {
+                text: "a\nb".to_string(),
+                bold: true,
+                ..DocxRun::default()
+            },
+            DocxRun {
+                text: "\tc".to_string(),
+                italic: true,
+                ..DocxRun::default()
+            },
+        ];
+
+        let lines = split_runs_into_lines(&runs);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0][0].text, "a");
+        assert!(lines[0][0].bold);
+        assert_eq!(lines[1][0].text, "b");
+        assert!(lines[1][0].bold);
+        assert_eq!(lines[1][1].text, "\tc");
+        assert!(lines[1][1].italic);
+    }
+
+    #[test]
+    fn export_styled_runs_keeps_text_and_layout() {
+        let path = std::env::temp_dir().join(format!(
+            "starry-docx-style-test-{}-{}.docx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let path_text = path.to_string_lossy().to_string();
+
+        let content = DocxExport {
+            preface: String::new(),
+            preface_runs: Vec::new(),
+            entries: vec![DocxEntry {
+                title: "格式".to_string(),
+                body: "粗体\n斜体\t下划线删除线".to_string(),
+                runs: vec![
+                    DocxRun {
+                        text: "粗体".to_string(),
+                        bold: true,
+                        ..DocxRun::default()
+                    },
+                    DocxRun {
+                        text: "\n斜体".to_string(),
+                        italic: true,
+                        ..DocxRun::default()
+                    },
+                    DocxRun {
+                        text: "\t下划线".to_string(),
+                        underline: true,
+                        ..DocxRun::default()
+                    },
+                    DocxRun {
+                        text: "删除线".to_string(),
+                        strike: true,
+                        ..DocxRun::default()
+                    },
+                ],
+            }],
+        };
+
+        write_content(&path_text, &content).expect("写出带格式 Word");
+        let read = read_content(&path_text).expect("读回带格式 Word");
+        assert_eq!(read.entries[0].body, "粗体\n斜体\t下划线删除线");
+
+        let parsed = read_docx(&fs::read(&path).expect("读取导出文件")).expect("解析导出文件");
+        let paragraphs: Vec<&Paragraph> = parsed
+            .document
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                DocumentChild::Paragraph(paragraph) => Some(paragraph.as_ref()),
+                _ => None,
+            })
+            .collect();
+
+        let bold_runs = paragraph_runs(paragraphs[1]);
+        assert!(bold_runs[0].run_property.bold.is_some());
+
+        let spacing = serde_json::to_value(
+            paragraphs[1]
+                .property
+                .line_spacing
+                .as_ref()
+                .expect("正文段落应有行距设置"),
+        )
+        .expect("序列化行距");
+        assert_eq!(spacing["before"], 0);
+        assert_eq!(spacing["after"], 0);
+
+        let mixed_runs = paragraph_runs(paragraphs[2]);
+        assert!(mixed_runs[0].run_property.italic.is_some());
+        assert!(mixed_runs[2].run_property.underline.is_some());
+        assert!(mixed_runs[3].run_property.strike.is_some());
+
+        let _ = fs::remove_file(path);
+    }
+
+    fn paragraph_runs(paragraph: &Paragraph) -> Vec<&Run> {
+        paragraph
+            .children
+            .iter()
+            .filter_map(|child| match child {
+                ParagraphChild::Run(run) => Some(run.as_ref()),
+                _ => None,
+            })
+            .collect()
     }
 }

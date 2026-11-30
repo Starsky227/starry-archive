@@ -1,0 +1,1218 @@
+/**
+ * 富文本编辑端：把原来的 textarea 换成 contenteditable，并负责
+ * 文本 ↔ 行内格式片段（TextSpan）的来回转换。
+ *
+ * 这一层只认识纯文本 + TextSpan，不认识链接/标签/函数；
+ * 以后要加内联对象时，在 TextSpan 上扩展字段即可。
+ *
+ * 编辑器内部尽量用标准标签（strong/em/u/s）承载格式，
+ * 这样浏览器原生的 Ctrl+B/I/U、撤销、剪贴板都能继续工作；
+ * 序列化时再把 DOM 归一成不重叠的 TextSpan。
+ */
+
+import { normalizeSpans } from "../domain/marks.ts";
+import { compareStamps, stampKey } from "../domain/time.ts";
+import type { InlineTagKind, Stamp, TextSpan } from "../domain/types.ts";
+
+export interface RichTextValue {
+  text: string;
+  spans: TextSpan[];
+}
+
+export interface RichTextEditorOptions {
+  className?: string;
+  placeholder: string;
+  ariaLabel: string;
+  rows: number;
+  value: RichTextValue;
+  /** 当前时间点；有它才允许插入标签，也决定标签显示「临时」还是「待更新」。 */
+  tagCursor?: Stamp;
+  onChange: (value: RichTextValue) => void;
+  onCommit?: (value: RichTextValue) => void;
+}
+
+type FormatCommand = "bold" | "italic" | "underline" | "strike";
+
+interface Style {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  /** 链接目标板块 id；普通文字为空。 */
+  sectionId?: string;
+}
+
+interface TextRun {
+  text: string;
+  style: Style;
+}
+
+const BLOCK_TAGS = new Set([
+  "ADDRESS",
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "DD",
+  "DIV",
+  "DL",
+  "DT",
+  "FIELDSET",
+  "FIGCAPTION",
+  "FIGURE",
+  "FOOTER",
+  "FORM",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "HR",
+  "LI",
+  "MAIN",
+  "NAV",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "TABLE",
+  "UL",
+]);
+
+const editors = new WeakMap<HTMLElement, RichTextEditor>();
+
+/* ---------- 格式片段 ↔ 样式 ---------- */
+
+function emptyStyle(): Style {
+  return { bold: false, italic: false, underline: false, strike: false };
+}
+
+function sameStyle(a: Style, b: Style): boolean {
+  return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.strike === b.strike &&
+    a.sectionId === b.sectionId
+  );
+}
+
+function hasStyle(style: Style): boolean {
+  return style.bold || style.italic || style.underline || style.strike || Boolean(style.sectionId);
+}
+
+function styleFromElement(element: Element, inherited: Style): Style {
+  const next: Style = { ...inherited };
+  const tag = element.tagName;
+
+  if (tag === "B" || tag === "STRONG") next.bold = true;
+  if (tag === "I" || tag === "EM") next.italic = true;
+  if (tag === "U") next.underline = true;
+  if (tag === "S" || tag === "STRIKE" || tag === "DEL") next.strike = true;
+
+  const sectionId = (element as HTMLElement).dataset.sectionId;
+  if (sectionId) next.sectionId = sectionId;
+
+  const style = (element as HTMLElement).style;
+  if (style) {
+    const weight = style.fontWeight.trim();
+    if (weight === "bold" || weight === "bolder" || Number(weight) >= 600) {
+      next.bold = true;
+    }
+
+    const fontStyle = style.fontStyle.trim();
+    if (fontStyle === "italic" || fontStyle === "oblique") next.italic = true;
+
+    const decoration = `${style.textDecoration} ${style.textDecorationLine}`;
+    if (decoration.includes("underline")) next.underline = true;
+    if (decoration.includes("line-through")) next.strike = true;
+  }
+
+  return next;
+}
+
+function normalizeText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
+}
+
+interface TextPoint {
+  node: Node;
+  offset: number;
+}
+
+function countTextOutsideTags(node: Node): number {
+  let total = 0;
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+
+  for (let current = walker.nextNode(); current !== null; current = walker.nextNode()) {
+    const text = current as Text;
+    if (text.parentElement?.closest(".inline-tag")) continue;
+    total += text.data.length;
+  }
+
+  return total;
+}
+
+function offsetOfPoint(root: HTMLElement, container: Node, offset: number): number | null {
+  if (container !== root && !root.contains(container)) return null;
+
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    range.setEnd(container, offset);
+    return countTextOutsideTags(range.cloneContents());
+  } catch {
+    return null;
+  }
+}
+
+function pointAtOffset(root: HTMLElement, offset: number): TextPoint | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let used = 0;
+  let last: TextPoint | null = null;
+
+  for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+    const text = node as Text;
+    if (text.parentElement?.closest(".inline-tag")) continue;
+
+    last = { node: text, offset: text.data.length };
+    if (offset <= used + text.data.length) {
+      return { node: text, offset: Math.max(0, offset - used) };
+    }
+    used += text.data.length;
+  }
+
+  if (last === null && offset <= 0) {
+    return { node: root, offset: 0 };
+  }
+  return last;
+}
+
+function rangeFromOffsets(
+  root: HTMLElement,
+  start: number,
+  end: number,
+): Range | null {
+  const startPoint = pointAtOffset(root, start);
+  const endPoint = pointAtOffset(root, end);
+
+  if (!startPoint || !endPoint) return null;
+
+  const range = document.createRange();
+  range.setStart(startPoint.node, startPoint.offset);
+  range.setEnd(endPoint.node, endPoint.offset);
+  return range;
+}
+
+const FORMAT_TAGS = new Set(["B", "STRONG", "I", "EM", "U", "S", "STRIKE", "DEL", "FONT", "SPAN"]);
+
+/** 清除选区里的粗体/斜体等格式，但保留 .ref 链接外壳。 */
+function stripFormattingNode(node: Node): Node | null {
+  if (node.nodeType === Node.TEXT_NODE) return node;
+  if (node.nodeType !== Node.ELEMENT_NODE) return node;
+
+  const element = node as HTMLElement;
+
+  if (
+    element.classList.contains("ref") ||
+    element.classList.contains("inline-tag") ||
+    element.dataset.sectionId
+  ) {
+    for (const child of [...element.childNodes]) {
+      const cleaned = stripFormattingNode(child);
+      if (!cleaned) child.remove();
+      else if (cleaned !== child) element.replaceChild(cleaned, child);
+    }
+    return element;
+  }
+
+  if (element.tagName === "BR") return element;
+
+  if (FORMAT_TAGS.has(element.tagName)) {
+    const fragment = document.createDocumentFragment();
+    for (const child of [...element.childNodes]) {
+      const cleaned = stripFormattingNode(child);
+      if (cleaned) fragment.append(cleaned);
+    }
+    return fragment;
+  }
+
+  element.removeAttribute("style");
+  for (const child of [...element.childNodes]) {
+    const cleaned = stripFormattingNode(child);
+    if (!cleaned) child.remove();
+    else if (cleaned !== child) element.replaceChild(cleaned, child);
+  }
+  return element;
+}
+
+/* ---------- 编辑器 ---------- */
+
+export class RichTextEditor {
+  readonly element: HTMLDivElement;
+
+  private readonly options: RichTextEditorOptions;
+  private lastKey = "";
+  private composing = false;
+  private destroyed = false;
+
+  constructor(options: RichTextEditorOptions) {
+    this.options = options;
+
+    const element = document.createElement("div");
+    element.className = `rich-editor inline-input inline-textarea ${
+      options.className ?? ""
+    }`.trim();
+    element.contentEditable = "true";
+    element.spellcheck = false;
+    element.setAttribute("role", "textbox");
+    element.setAttribute("aria-multiline", "true");
+    element.setAttribute("aria-label", options.ariaLabel);
+    element.dataset.placeholder = options.placeholder;
+    element.style.minHeight = `${Math.max(1, options.rows) * 1.7}em`;
+
+    element.addEventListener("input", () => {
+      if (this.destroyed) return;
+      this.emitChange();
+      this.grow();
+    });
+    element.addEventListener("blur", () => {
+      if (this.destroyed) return;
+      this.emitChange();
+      this.options.onCommit?.(this.getValue());
+    });
+    element.addEventListener("keydown", (event) => this.handleKeyDown(event));
+    element.addEventListener("beforeinput", (event) => this.handleBeforeInput(event));
+    element.addEventListener("paste", (event) => this.handlePaste(event));
+    element.addEventListener("copy", (event) => this.handleCopy(event));
+    element.addEventListener("drop", (event) => event.preventDefault());
+    element.addEventListener("compositionstart", () => {
+      this.composing = true;
+    });
+    element.addEventListener("compositionend", () => {
+      this.composing = false;
+      this.emitChange();
+      this.grow();
+    });
+    element.addEventListener("focus", () => scheduleToolbarUpdate());
+    element.addEventListener("mouseup", () => scheduleToolbarUpdate());
+    element.addEventListener("keyup", () => scheduleToolbarUpdate());
+
+    this.element = element;
+    editors.set(element, this);
+    this.setValue(options.value);
+  }
+
+  getValue(): RichTextValue {
+    return serialize(this.element);
+  }
+
+  setValue(value: RichTextValue): void {
+    const spans = normalizeSpans(value.text.length, value.spans);
+    renderValue(this.element, value.text, spans, this.options.tagCursor);
+    this.lastKey = valueKey(value.text, spans);
+    this.updateEmpty(value.text, spans);
+  }
+
+  focus(): void {
+    this.element.focus();
+  }
+
+  refresh(): void {
+    this.grow();
+  }
+
+  /** 当前选区在正文里的 UTF-16 偏移；选区不在本编辑器内时返回 null。 */
+  getSelection(): { start: number; end: number } | null {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+
+    const range = selection.getRangeAt(0);
+    if (range.commonAncestorContainer !== this.element) {
+      if (!this.element.contains(range.commonAncestorContainer)) return null;
+    }
+
+    const start = offsetOfPoint(this.element, range.startContainer, range.startOffset);
+    const end = offsetOfPoint(this.element, range.endContainer, range.endOffset);
+    if (start === null || end === null) return null;
+    return { start, end };
+  }
+
+  /** 按偏移恢复选区（右键菜单/选择板块弹窗夺走焦点后使用）。 */
+  setSelection(start: number, end: number): void {
+    this.element.focus();
+    const range = rangeFromOffsets(this.element, Math.min(start, end), Math.max(start, end));
+    if (!range) return;
+
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  /**
+   * 用当前选区创建链接。有选区时把选区文字整体包成链接；光标为空时插入 label。
+   * 跨行、与已有链接相交、或 label 为空时返回 false。
+   */
+  insertLink(targetSectionId: string, label?: string): boolean {
+    if (this.destroyed) return false;
+
+    const offsets = this.getSelection();
+    let range: Range | null = null;
+    if (offsets) {
+      range = rangeFromOffsets(this.element, offsets.start, offsets.end);
+    }
+    if (!range) {
+      this.element.focus();
+      range = document.createRange();
+      range.selectNodeContents(this.element);
+      range.collapse(false);
+    }
+
+    const selectedText = range.toString();
+    if (selectedText.includes("\n")) return false;
+
+    const startElement =
+      range.startContainer.nodeType === Node.TEXT_NODE
+        ? range.startContainer.parentElement
+        : range.startContainer instanceof Element
+          ? range.startContainer
+          : null;
+    if (startElement?.closest(".ref, .inline-tag")) return false;
+
+    const link = document.createElement("span");
+    link.className = "ref";
+    link.dataset.sectionId = targetSectionId;
+    link.setAttribute("role", "link");
+
+    if (range.collapsed) {
+      const text = label?.trim();
+      if (!text) return false;
+      link.append(document.createTextNode(text));
+    } else {
+      if (range.cloneContents().querySelector(".ref, .inline-tag")) return false;
+      const fragment = range.extractContents();
+      link.append(fragment);
+    }
+
+    range.insertNode(link);
+    range.setStartAfter(link);
+    range.collapse(true);
+
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    this.emitChange();
+    this.grow();
+    return true;
+  }
+
+  canInsertTag(): boolean {
+    return !this.destroyed && this.options.tagCursor !== undefined;
+  }
+
+  insertTag(kind: InlineTagKind): boolean {
+    const tagCursor = this.options.tagCursor;
+    if (this.destroyed || !tagCursor) return false;
+
+    const selection = window.getSelection();
+    let range: Range | null = null;
+    if (selection && selection.rangeCount > 0) {
+      const current = selection.getRangeAt(0);
+      if (current.commonAncestorContainer === this.element) {
+        range = current;
+      } else if (this.element.contains(current.commonAncestorContainer)) {
+        range = current;
+      }
+    }
+
+    if (!range) {
+      this.element.focus();
+      range = document.createRange();
+      range.selectNodeContents(this.element);
+      range.collapse(false);
+    }
+
+    const startElement =
+      range.startContainer.nodeType === Node.TEXT_NODE
+        ? range.startContainer.parentElement
+        : range.startContainer instanceof Element
+          ? range.startContainer
+          : null;
+    if (startElement?.closest(".ref, .inline-tag")) return false;
+    if (range.cloneContents().querySelector(".ref, .inline-tag")) return false;
+
+    // 空正文末尾有一个占位 br；标签要插在它前面，否则会先多出一个空行。
+    if (range.startContainer === this.element && range.startOffset > 0) {
+      const before = this.element.childNodes[range.startOffset - 1];
+      if (before instanceof HTMLElement && before.dataset.sentinel === "1") {
+        range.setStartBefore(before);
+        range.collapse(true);
+      }
+    }
+
+    range.collapse(true);
+    const chip = createTagChip(kind, tagCursor, tagCursor);
+    range.insertNode(chip);
+    range.setStartAfter(chip);
+    range.collapse(true);
+
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    this.emitChange();
+    this.grow();
+    return true;
+  }
+
+  removeTag(chip: HTMLElement): void {
+    if (this.destroyed || !this.element.contains(chip)) return;
+    chip.remove();
+    this.emitChange();
+    this.grow();
+  }
+
+  updateLinkTarget(link: HTMLElement, targetSectionId: string): void {
+    if (this.destroyed || !this.element.contains(link)) return;
+    link.dataset.sectionId = targetSectionId;
+    this.emitChange();
+  }  removeLink(link: HTMLElement, keepText: boolean): void {
+    if (this.destroyed || !this.element.contains(link)) return;
+
+    if (keepText) {
+      const parent = link.parentNode;
+      if (parent) {
+        while (link.firstChild) parent.insertBefore(link.firstChild, link);
+      }
+    }
+    link.remove();
+    this.emitChange();
+    this.grow();
+  }
+
+  selectLink(link: HTMLElement): void {
+    if (this.destroyed || !this.element.contains(link)) return;
+    this.element.focus();
+
+    const range = document.createRange();
+    range.selectNodeContents(link);
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  /** 右键菜单的粘贴入口；保留编辑器自己的换行/tab 处理。 */
+  insertPlainText(text: string): void {
+    if (this.destroyed || !text) return;
+    this.insertText(normalizeText(text));
+  }
+
+  selectAll(): void {
+    if (this.destroyed) return;
+    this.element.focus();
+
+    const range = document.createRange();
+    range.selectNodeContents(this.element);
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    editors.delete(this.element);
+    if (activeEditor === this) hideFormatToolbar();
+  }
+
+  format(command: FormatCommand): void {
+    if (this.destroyed) return;
+    this.element.focus();
+    if (!this.hasSelection()) this.placeCaretAtEnd();
+
+    try {
+      document.execCommand("styleWithCSS", false, "false");
+      document.execCommand(command === "strike" ? "strikeThrough" : command, false);
+    } catch {
+      // execCommand 在极少数 WebView 上可能不可用；此时至少不抛到界面层。
+    }
+
+    this.emitChange();
+    this.grow();
+    scheduleToolbarUpdate();
+  }
+
+  clearFormat(): void {
+    if (this.destroyed) return;
+
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+
+    const range = selection.getRangeAt(0);
+    if (range.collapsed) return;
+    if (!this.element.contains(range.commonAncestorContainer)) return;
+
+    const fragment = range.extractContents();
+    const cleaned = document.createDocumentFragment();
+    for (const child of [...fragment.childNodes]) {
+      const next = stripFormattingNode(child);
+      if (next) cleaned.append(next);
+    }
+
+    const last = cleaned.lastChild;
+    range.insertNode(cleaned);
+    if (last) {
+      range.setStartAfter(last);
+      range.collapse(true);
+    } else {
+      range.collapse(true);
+    }
+
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    this.emitChange();
+    this.grow();
+    scheduleToolbarUpdate();
+  }
+
+  private hasSelection(): boolean {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    return this.element.contains(selection.getRangeAt(0).commonAncestorContainer);
+  }
+
+  private placeCaretAtEnd(): void {
+    const selection = window.getSelection();
+    if (!selection) return;
+
+    const range = document.createRange();
+    range.selectNodeContents(this.element);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  private emitChange(): void {
+    const value = this.getValue();
+    this.updateEmpty(value.text, value.spans);
+
+    const key = valueKey(value.text, value.spans);
+    if (key === this.lastKey) return;
+
+    this.lastKey = key;
+    this.options.onChange(value);
+  }
+
+  private updateEmpty(text: string, spans: TextSpan[] = []): void {
+    const empty = text.length === 0 && !spans.some((span) => span.tag);
+    this.element.dataset.empty = empty ? "true" : "false";
+  }
+
+  private grow(): void {
+    const next = this.element.scrollHeight;
+    if (next > this.element.clientHeight) {
+      this.element.style.height = `${next}px`;
+    }
+  }
+
+  private insertText(text: string): void {
+    if (this.destroyed || text.length === 0) return;
+    this.element.focus();
+
+    if (!this.hasSelection()) this.placeCaretAtEnd();
+
+    // 换行/制表符用 Range 直接插文本节点：配合 white-space: pre-wrap 最稳，
+    // 也避免浏览器生成 <div>/<br> 后序列化时把空行数算错。
+    // 单行文本仍走 execCommand，保留浏览器的原生撤销。
+    let inserted = false;
+    if (!text.includes("\n") && !text.includes("\t")) {
+      try {
+        inserted = document.execCommand("insertText", false, text);
+      } catch {
+        inserted = false;
+      }
+    }
+    if (!inserted) this.insertTextWithRange(text);
+
+    this.emitChange();
+    this.grow();
+  }
+
+  private insertTextWithRange(text: string): void {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+
+    const range = selection.getRangeAt(0);
+    range.deleteContents();
+
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  private outdent(): void {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+
+    const range = selection.getRangeAt(0);
+    if (!range.collapsed) return;
+
+    const node = range.startContainer;
+    if (node.nodeType !== Node.TEXT_NODE) return;
+
+    const text = (node as Text).data;
+    const before = text.slice(0, range.startOffset);
+    const matched = before.match(/(\t| {1,4}|\u3000{1,4})$/);
+    if (!matched) return;
+
+    const from = range.startOffset - matched[0].length;
+    range.setStart(node, from);
+    range.setEnd(node, range.startOffset);
+    range.deleteContents();
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    this.emitChange();
+    this.grow();
+  }
+
+  private handleKeyDown(event: KeyboardEvent): void {
+    if (this.destroyed || event.isComposing) return;
+
+    const mod = event.ctrlKey || event.metaKey;
+    if (mod && !event.altKey) {
+      const key = event.key.toLowerCase();
+      const plain = !event.shiftKey;
+
+      if (plain && key === "b") {
+        event.preventDefault();
+        this.format("bold");
+        return;
+      }
+      if (plain && key === "i") {
+        event.preventDefault();
+        this.format("italic");
+        return;
+      }
+      if (plain && key === "u") {
+        event.preventDefault();
+        this.format("underline");
+        return;
+      }
+      if (event.shiftKey && key === "x") {
+        event.preventDefault();
+        this.format("strike");
+        return;
+      }
+    }
+
+    if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      if (event.shiftKey) this.outdent();
+      else this.insertText("\t");
+      return;
+    }
+
+    if (event.key === "Enter" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      this.insertText("\n");
+    }
+  }
+
+  private handleBeforeInput(event: InputEvent): void {
+    if (this.destroyed || this.composing) return;
+    if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
+      event.preventDefault();
+      this.insertText("\n");
+    }
+  }
+
+  private handleCopy(event: ClipboardEvent): void {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+
+    const range = selection.getRangeAt(0);
+    if (!this.element.contains(range.commonAncestorContainer)) return;
+
+    const fragment = range.cloneContents();
+    if (!fragment.querySelector(".inline-tag")) return;
+
+    for (const tag of fragment.querySelectorAll(".inline-tag")) {
+      tag.replaceWith(document.createTextNode(tag.textContent ?? ""));
+    }
+    for (const br of fragment.querySelectorAll("br")) {
+      if ((br as HTMLElement).dataset.sentinel === "1") br.remove();
+      else br.replaceWith(document.createTextNode("\n"));
+    }
+
+    const container = document.createElement("div");
+    container.append(fragment);
+    const text = container.textContent ?? "";
+    if (!text || !event.clipboardData) return;
+
+    event.clipboardData.setData("text/plain", text);
+    event.preventDefault();
+  }
+
+  private handlePaste(event: ClipboardEvent): void {
+    event.preventDefault();
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (!text) return;
+    this.insertText(normalizeText(text));
+  }
+}
+
+export function createRichTextEditor(options: RichTextEditorOptions): RichTextEditor {
+  return new RichTextEditor(options);
+}
+
+/* ---------- 渲染 ---------- */
+
+function createTagChip(
+  kind: InlineTagKind,
+  tagAt: Stamp | undefined,
+  cursor: Stamp | undefined,
+): HTMLSpanElement {
+  const pending =
+    kind === "pending" ||
+    (tagAt !== undefined && cursor !== undefined && compareStamps(cursor, tagAt) > 0);
+  const chip = document.createElement("span");
+  chip.className = `inline-tag ${
+    pending ? "inline-tag--pending" : "inline-tag--temporary"
+  }`;
+  chip.contentEditable = "false";
+  chip.spellcheck = false;
+  chip.draggable = false;
+  chip.dataset.tag = kind;
+  if (tagAt) chip.dataset.tagAt = stampKey(tagAt);
+  chip.dataset.tagState = pending ? "pending" : "temporary";
+  chip.setAttribute("role", "note");
+  chip.setAttribute("aria-label", pending ? "待更新标签" : "临时标签");
+  chip.title = pending
+    ? "待更新标签"
+    : "临时标签：下一个时间点及之后变为待更新";
+  chip.textContent = pending ? "待更新" : "临时";
+  return chip;
+}
+
+function parseTagAt(value: string | undefined): Stamp | undefined {
+  if (!value) return undefined;
+  const parts = value.split("-").map(Number);
+  if (parts.length === 0 || parts.some((part) => !Number.isFinite(part))) {
+    return undefined;
+  }
+  return parts;
+}
+
+function renderValue(
+  root: HTMLElement,
+  text: string,
+  spans: TextSpan[],
+  tagCursor?: Stamp,
+): void {
+  root.replaceChildren();
+
+  let cursor = 0;
+  let index = 0;
+
+  while (index < spans.length) {
+    const span = spans[index];
+
+    if (span.start > cursor) {
+      root.append(document.createTextNode(text.slice(cursor, span.start)));
+      cursor = span.start;
+    }
+
+    if (span.tag) {
+      if (span.start === cursor) {
+        root.append(createTagChip(span.tag, span.tagAt, tagCursor));
+      }
+      index += 1;
+      continue;
+    }
+
+    if (!span.sectionId) {
+      const segment = text.slice(span.start, span.end);
+      if (segment) root.append(styledNode(segment, span));
+      cursor = span.end;
+      index += 1;
+      continue;
+    }
+
+    // 同一个目标的相邻片段合并成一个 .ref，双击时能选中整个链接文字。
+    const sectionId = span.sectionId;
+    const link = document.createElement("span");
+    link.className = "ref";
+    link.dataset.sectionId = sectionId;
+    link.setAttribute("role", "link");
+
+    let linkCursor = span.start;
+    while (
+      index < spans.length &&
+      spans[index].sectionId === sectionId &&
+      spans[index].start === linkCursor
+    ) {
+      const current = spans[index];
+      const segment = text.slice(current.start, current.end);
+      if (segment) link.append(styledNode(segment, current));
+      linkCursor = current.end;
+      index += 1;
+    }
+
+    if (link.childNodes.length > 0) root.append(link);
+    cursor = linkCursor;
+  }
+
+  if (cursor < text.length) {
+    root.append(document.createTextNode(text.slice(cursor)));
+  }
+
+  // 空内容或末行换行时，contenteditable 需要一个占位 br 才能把光标放进去；
+  // 序列化时按 data-sentinel 跳过它，不把它算成正文换行。
+  if (text.length === 0 || text.endsWith("\n")) {
+    const sentinel = document.createElement("br");
+    sentinel.dataset.sentinel = "1";
+    root.append(sentinel);
+  }
+}
+
+function styledNode(text: string, span: TextSpan): Node {
+  let node: Node = document.createTextNode(text);
+
+  if (span.strike) {
+    const element = document.createElement("s");
+    element.append(node);
+    node = element;
+  }
+  if (span.underline) {
+    const element = document.createElement("u");
+    element.append(node);
+    node = element;
+  }
+  if (span.italic) {
+    const element = document.createElement("em");
+    element.append(node);
+    node = element;
+  }
+  if (span.bold) {
+    const element = document.createElement("strong");
+    element.append(node);
+    node = element;
+  }
+
+  return node;
+}
+
+/* ---------- 序列化 ---------- */
+
+function serialize(root: HTMLElement): RichTextValue {
+  const runs: TextRun[] = [];
+  const tags: { at: number; kind: InlineTagKind; tagAt?: Stamp }[] = [];
+  let textLength = 0;
+  let pendingBlockBreak = false;
+
+  const append = (text: string, style: Style): void => {
+    if (!text) return;
+    const previous = runs[runs.length - 1];
+    if (previous && sameStyle(previous.style, style)) previous.text += text;
+    else runs.push({ text, style: { ...style } });
+    textLength += text.length;
+  };
+
+  const appendNewline = (): void => {
+    append("\n", emptyStyle());
+  };
+
+  const endsWithNewline = (): boolean => {
+    const last = runs[runs.length - 1];
+    return last !== undefined && last.text.endsWith("\n");
+  };
+
+  const ensureBreak = (): void => {
+    if (runs.length > 0 && !endsWithNewline()) appendNewline();
+  };
+
+  const walk = (node: Node, inherited: Style): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (pendingBlockBreak) {
+        ensureBreak();
+        pendingBlockBreak = false;
+      }
+      append(normalizeText((node as Text).data), inherited);
+      return;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as Element;
+
+    if ((element as HTMLElement).classList.contains("inline-tag")) {
+      if (pendingBlockBreak) {
+        ensureBreak();
+        pendingBlockBreak = false;
+      }
+      tags.push({
+        at: textLength,
+        kind:
+          (element as HTMLElement).dataset.tag === "pending"
+            ? "pending"
+            : "temporary",
+        tagAt: parseTagAt((element as HTMLElement).dataset.tagAt),
+      });
+      return;
+    }
+
+    if (element.tagName === "BR") {
+      if ((element as HTMLElement).dataset.sentinel === "1") return;
+      pendingBlockBreak = false;
+      appendNewline();
+      return;
+    }
+
+    if (element.tagName === "SCRIPT" || element.tagName === "STYLE") return;
+
+    const style = styleFromElement(element, inherited);
+
+    if (BLOCK_TAGS.has(element.tagName)) {
+      ensureBreak();
+      pendingBlockBreak = false;
+
+      for (const child of element.childNodes) walk(child, style);
+      pendingBlockBreak = true;
+      return;
+    }
+
+    if (pendingBlockBreak) {
+      ensureBreak();
+      pendingBlockBreak = false;
+    }
+
+    for (const child of element.childNodes) walk(child, style);
+  };
+
+  for (const child of root.childNodes) walk(child, emptyStyle());
+
+  let text = "";
+  const spans: TextSpan[] = [];
+
+  for (const run of runs) {
+    const start = text.length;
+    text += run.text;
+    if (!hasStyle(run.style) || run.text.length === 0) continue;
+
+    const span: TextSpan = { start, end: text.length };
+    if (run.style.bold) span.bold = true;
+    if (run.style.italic) span.italic = true;
+    if (run.style.underline) span.underline = true;
+    if (run.style.strike) span.strike = true;
+    if (run.style.sectionId) span.sectionId = run.style.sectionId;
+    spans.push(span);
+  }
+
+  for (const tag of tags) {
+    const span: TextSpan = {
+      start: tag.at,
+      end: tag.at,
+      tag: tag.kind,
+    };
+    if (tag.tagAt) span.tagAt = tag.tagAt;
+    spans.push(span);
+  }
+
+  return { text, spans: normalizeSpans(text.length, spans) };
+}
+
+/* ---------- 工具栏 ---------- */
+
+let toolbarElement: HTMLElement | null | undefined;
+let toolbarButtons: HTMLButtonElement[] = [];
+let activeEditor: RichTextEditor | null = null;
+let toolbarFrame = 0;
+let resizeFrame = 0;
+
+function ensureToolbar(): HTMLElement | null {
+  if (toolbarElement !== undefined) return toolbarElement;
+
+  const element = document.querySelector<HTMLElement>("#format-toolbar");
+  toolbarElement = element;
+  if (!element) return null;
+
+  toolbarButtons = [...element.querySelectorAll<HTMLButtonElement>("[data-format]")];
+
+  // 在工具栏上按下鼠标时不要抢走正文选区。
+  element.addEventListener("mousedown", (event) => event.preventDefault());
+  element.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-format]");
+    if (!button || !activeEditor) return;
+
+    const format = button.dataset.format;
+    if (format === "clear") activeEditor.clearFormat();
+    else if (
+      format === "bold" ||
+      format === "italic" ||
+      format === "underline" ||
+      format === "strike"
+    ) {
+      activeEditor.format(format);
+    }
+
+    scheduleToolbarUpdate();
+  });
+
+  return element;
+}
+
+function editorOfNode(node: Node): RichTextEditor | null {
+  const element =
+    node.nodeType === Node.TEXT_NODE
+      ? node.parentElement
+      : node instanceof Element
+        ? node
+        : null;
+  const root = element?.closest<HTMLElement>(".rich-editor");
+  return root ? editors.get(root) ?? null : null;
+}
+
+/** 从任意 DOM 节点找回它所在的富文本编辑器；右键/悬停委托用。 */
+export function editorFromNode(node: Node): RichTextEditor | null {
+  return editorOfNode(node);
+}
+
+function editorFromSelection(): RichTextEditor | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+
+  const anchorEditor = editorOfNode(selection.anchorNode ?? document.body);
+  const focusEditor = editorOfNode(selection.focusNode ?? document.body);
+  if (!anchorEditor || anchorEditor !== focusEditor) return null;
+
+  // 焦点已经移到标题/菜单等地方时，不要因为旧选区还在就继续显示工具栏。
+  const active = document.activeElement;
+  const focusInEditor = active !== null && anchorEditor.element.contains(active);
+  const focusInToolbar =
+    active instanceof Element && active.closest("#format-toolbar") !== null;
+  if (!focusInEditor && !focusInToolbar) return null;
+
+  return anchorEditor;
+}
+
+function syncToolbarState(): void {
+  for (const button of toolbarButtons) {
+    const format = button.dataset.format;
+    if (!format || format === "clear") continue;
+
+    const command = format === "strike" ? "strikeThrough" : format;
+    let active = false;
+    try {
+      active = document.queryCommandState(command);
+    } catch {
+      active = false;
+    }
+
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+function updateToolbar(): void {
+  const editor = editorFromSelection();
+  const element = ensureToolbar();
+  if (!editor || !element) {
+    hideFormatToolbar();
+    return;
+  }
+
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    hideFormatToolbar();
+    return;
+  }
+
+  const range = selection.getRangeAt(0);
+  let rect = range.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    const rects = range.getClientRects();
+    if (rects.length > 0) rect = rects[0];
+  }
+  if (rect.width === 0 && rect.height === 0) {
+    hideFormatToolbar();
+    return;
+  }
+
+  activeEditor = editor;
+  element.hidden = false;
+
+  const toolbarRect = element.getBoundingClientRect();
+  const margin = 8;
+
+  let top = rect.top - toolbarRect.height - margin;
+  if (top < margin) top = rect.bottom + margin;
+
+  let left = rect.left + rect.width / 2 - toolbarRect.width / 2;
+  left = Math.max(margin, Math.min(window.innerWidth - toolbarRect.width - margin, left));
+
+  element.style.left = `${Math.round(left)}px`;
+  element.style.top = `${Math.round(top)}px`;
+
+  syncToolbarState();
+}
+
+function scheduleToolbarUpdate(): void {
+  if (toolbarFrame !== 0) return;
+  toolbarFrame = window.requestAnimationFrame(() => {
+    toolbarFrame = 0;
+    updateToolbar();
+  });
+}
+
+export function hideFormatToolbar(): void {
+  if (toolbarFrame !== 0) {
+    window.cancelAnimationFrame(toolbarFrame);
+    toolbarFrame = 0;
+  }
+  if (toolbarElement) toolbarElement.hidden = true;
+  activeEditor = null;
+}
+
+export function refreshRichEditors(root: ParentNode): void {
+  for (const element of root.querySelectorAll<HTMLElement>(".rich-editor")) {
+    editors.get(element)?.refresh();
+  }
+}
+
+function valueKey(text: string, spans: TextSpan[]): string {
+  return JSON.stringify({ text, spans });
+}
+
+/* ---------- 全局监听 ---------- */
+
+if (typeof document !== "undefined") {
+  document.addEventListener("selectionchange", scheduleToolbarUpdate);
+  document.addEventListener("focusin", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest(".rich-editor") || target.closest("#format-toolbar")) return;
+    hideFormatToolbar();
+  });
+  window.addEventListener("scroll", hideFormatToolbar, true);
+  window.addEventListener("resize", () => {
+    hideFormatToolbar();
+    if (resizeFrame !== 0) return;
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = 0;
+      // 窗宽变化会让文字重新折行；只增不减的高度需要重新量一次，避免内容被裁掉。
+      refreshRichEditors(document);
+    });
+  });
+}

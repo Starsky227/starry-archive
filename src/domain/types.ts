@@ -12,6 +12,30 @@ export interface TimeUnit {
   max: number | null;
 }
 
+/**
+ * 行内格式片段。`start`/`end` 是正文里的 UTF-16 区间 `[start, end)`，
+ * 同一段文字可以同时有加粗、斜体等属性；多个片段之间不重叠。
+ */
+export type InlineTagKind = "temporary" | "pending";
+
+export interface TextSpan {
+  start: number;
+  end: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  /** 行内链接目标（目前只支持板块）；显示文字就是正文里的这一段。 */
+  sectionId?: string;
+  /**
+   * 原子行内标签。标签不占正文文字：`start === end`，显示为编辑器里的一个 chip。
+   * `temporary` 过 `tagAt` 之后派生为「待更新」；`pending` 一直显示「待更新」。
+   */
+  tag?: InlineTagKind;
+  /** 标签写入时的时间点；`temporary` 用它派生待更新，`pending` 不依赖它。 */
+  tagAt?: Stamp;
+}
+
 export interface ArchiveMeta {
   id: string;
   name: string;
@@ -34,6 +58,8 @@ export interface Section {
   name: string;
   tags: string[];
   note: string;
+  /** 板块备注里的行内格式；为空时省略。 */
+  noteSpans?: TextSpan[];
 }
 
 /** 条目的一次写入，在时间轴的某个点上生效。 */
@@ -44,6 +70,8 @@ export interface Revision {
   at: number;
   title: string;
   body: string;
+  /** 正文里的行内格式；为空时省略。 */
+  spans?: TextSpan[];
   /** 该时间点起条目被移除。 */
   removed: boolean;
 }
@@ -56,7 +84,7 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  version: 2;
+  version: 3;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];

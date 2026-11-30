@@ -17,11 +17,12 @@ import {
 } from "./mutations.ts";
 import {
   collectTags,
-  hiddenEntriesAt,
+  entryHasPendingTag,
   idleTags,
   keyframeStamps,
   knownTags,
   projectSections,
+  recoverableEntriesAt,
   sectionMatchesTags,
 } from "./project.ts";
 
@@ -180,6 +181,45 @@ test("移出板块的标签留在标签池里，清理闲置标签才真正删�
   assert.deepEqual(idleTags(doc), []);
 });
 
+test("板块备注格式跟着备注一起更新，改文本会清掉旧区间", () => {
+  let doc = newArchive("格式档案", units);
+  doc = addSection(doc, {
+    name: "头条",
+    tags: [],
+    note: "备注正文",
+    noteSpans: [{ start: 0, end: 2, bold: true }],
+  });
+  const sectionId = doc.sections[0].id;
+  assert.deepEqual(doc.sections[0].noteSpans, [{ start: 0, end: 2, bold: true }]);
+
+  doc = updateSection(doc, sectionId, { note: "新备注" });
+  assert.equal(doc.sections[0].noteSpans, undefined);
+
+  doc = updateSection(doc, sectionId, {
+    note: "新备注",
+    noteSpans: [{ start: 0, end: 1, italic: true }],
+  });
+  assert.deepEqual(doc.sections[0].noteSpans, [{ start: 0, end: 1, italic: true }]);
+});
+
+test("隐藏与找回条目时保留正文格式", () => {
+  let doc = newArchive("格式档案", units);
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "带格式",
+    body: "粗体正文",
+    spans: [{ start: 0, end: 2, bold: true }],
+  });
+  doc = built.doc;
+
+  doc = removeEntryAt(doc, built.entryId, NOV3);
+  doc = restoreEntryAt(doc, built.entryId, NOV3);
+
+  const projected = projectSections(doc, NOV3);
+  assert.deepEqual(projected[0].entries[0].spans, [{ start: 0, end: 2, bold: true }]);
+});
+
 test("清理闲置标签会同时取消它的置顶", () => {
   let doc = newArchive("置顶清理", units);
   doc = addSection(doc, { name: "A", tags: ["人物"] });
@@ -233,15 +273,79 @@ test("隐藏条目保留内容，并可在同一时间点找回", () => {
   doc = removeEntryAt(doc, built.entryId, NOV1);
   assert.equal(visible(doc, NOV1)[0].entries.length, 0);
   assert.deepEqual(
-    hiddenEntriesAt(doc, section, NOV1).map((entry) => entry.title),
-    ["条目1"],
+    recoverableEntriesAt(doc, section, NOV1).map((entry) => ({
+      title: entry.title,
+      status: entry.status,
+    })),
+    [{ title: "条目1", status: "hidden" }],
   );
 
   doc = restoreEntryAt(doc, built.entryId, NOV1);
   const restored = visible(doc, NOV1)[0].entries[0];
   assert.equal(restored.title, "条目1");
   assert.equal(restored.body, "隐藏前内容");
-  assert.equal(hiddenEntriesAt(doc, section, NOV1).length, 0);
+  assert.equal(recoverableEntriesAt(doc, section, NOV1).length, 0);
+});
+
+test("在更晚时间创建的条目，可以在更早时间找回", () => {
+  let doc = newArchive("未来创建", units);
+  doc = addSection(doc, { name: "A", tags: [] });
+  const section = doc.sections[0].id;
+  const built = addEntry(doc, section, NOV3, { title: "未来条目", body: "未来正文" });
+  doc = built.doc;
+
+  // 创建时只写一个 NOV3 的可见版本，NOV1/NOV2 还没有任何 revision
+  assert.equal(doc.entries[0].revisions.length, 1);
+  assert.deepEqual(doc.entries[0].revisions[0].stamp, NOV3);
+  assert.equal(doc.entries[0].revisions[0].removed, false);
+  assert.equal(visible(doc, NOV1)[0].entries.length, 0);
+  assert.deepEqual(keyframeStamps(doc), [NOV3]);
+
+  assert.deepEqual(
+    recoverableEntriesAt(doc, section, NOV1).map((entry) => ({
+      title: entry.title,
+      status: entry.status,
+    })),
+    [{ title: "未来条目", status: "future" }],
+  );
+
+  doc = restoreEntryAt(doc, built.entryId, NOV1);
+  const restored = visible(doc, NOV1)[0].entries[0];
+  assert.equal(restored.title, "未来条目");
+  assert.equal(restored.body, "未来正文");
+  assert.deepEqual(keyframeStamps(doc), [NOV1, NOV3]);
+});
+
+test("临时标签在写入时间点之后视为待更新", () => {
+  let doc = newArchive("标签档案", units);
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标签",
+    body: "正文",
+    spans: [{ start: 1, end: 1, tag: "temporary", tagAt: NOV1 }],
+  });
+  doc = built.doc;
+
+  const atWrite = projectSections(doc, NOV1)[0].entries[0];
+  const atLater = projectSections(doc, NOV3)[0].entries[0];
+  assert.equal(entryHasPendingTag(atWrite, NOV1), false);
+  assert.equal(entryHasPendingTag(atLater, NOV3), true);
+});
+
+test("直接待更新标签在写入时间点也视为待更新", () => {
+  let doc = newArchive("标签档案", units);
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标签",
+    body: "正文",
+    spans: [{ start: 1, end: 1, tag: "pending", tagAt: NOV1 }],
+  });
+  doc = built.doc;
+
+  const entry = projectSections(doc, NOV1)[0].entries[0];
+  assert.equal(entryHasPendingTag(entry, NOV1), true);
 });
 
 test("隐藏后可以只删除某时间点的关键帧", () => {

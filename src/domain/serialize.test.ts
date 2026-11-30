@@ -96,6 +96,105 @@ test("损坏或来路不明的存档一律拒绝", () => {
   assert.equal(parseArchive(JSON.stringify({ version: 2, meta: {} })), null);
 });
 
+test("行内格式随正文一起存取，投影里也能拿到", () => {
+  let doc = newArchive("格式档案", defaultUnits());
+  doc = addSection(doc, { name: "头条", tags: [], note: "板块备注" });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "带格式",
+    body: "粗体正文",
+    spans: [{ start: 0, end: 2, bold: true }],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const projected = projectSections(restored, NOV1);
+  assert.deepEqual(projected[0].entries[0].spans, [
+    { start: 0, end: 2, bold: true },
+  ]);
+});
+
+test("行内引用目标随正文一起存取", () => {
+  let doc = newArchive("引用档案", defaultUnits());
+  doc = addSection(doc, { name: "目标", tags: [] });
+  const targetId = doc.sections[0].id;
+  doc = addSection(doc, { name: "来源", tags: [] });
+  const sourceId = doc.sections[1].id;
+  const built = addEntry(doc, sourceId, NOV1, {
+    title: "引用",
+    body: "看目标板块",
+    spans: [{ start: 0, end: 3, sectionId: targetId }],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const projected = projectSections(restored, NOV1);
+  assert.deepEqual(projected[1].entries[0].spans, [
+    { start: 0, end: 3, sectionId: targetId },
+  ]);
+});
+
+test("零长度标签和 tagAt 随正文一起存取", () => {
+  let doc = newArchive("标签档案", defaultUnits());
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标签",
+    body: "前后",
+    spans: [{ start: 1, end: 1, tag: "temporary", tagAt: NOV1 }],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const projected = projectSections(restored, NOV1);
+  assert.deepEqual(projected[0].entries[0].spans, [
+    { start: 1, end: 1, tag: "temporary", tagAt: NOV1 },
+  ]);
+});
+
+test("直接待更新标签也能存取", () => {
+  let doc = newArchive("标签档案", defaultUnits());
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标签",
+    body: "前后",
+    spans: [{ start: 1, end: 1, tag: "pending", tagAt: NOV1 }],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const projected = projectSections(restored, NOV1);
+  assert.deepEqual(projected[0].entries[0].spans, [
+    { start: 1, end: 1, tag: "pending", tagAt: NOV1 },
+  ]);
+});
+
+test("旧 v2 存档读成 v3，格式区间为空", () => {
+  const legacy = {
+    version: 2,
+    meta: { id: "arc-v2" },
+    sections: [{ id: "sec-1", name: "头条", note: "旧备注" }],
+    entries: [
+      {
+        id: "ent-1",
+        sectionId: "sec-1",
+        revisions: [{ id: "rev-1", stamp: NOV1, title: "旧", body: "旧正文" }],
+      },
+    ],
+  };
+
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.equal(doc.version, 3);
+  assert.equal(doc.sections[0].noteSpans, undefined);
+  assert.equal(doc.entries[0].revisions[0].spans, undefined);
+});
+
 test("字段缺失时给默认值而不是整份崩掉", () => {
   const minimal = {
     version: 2,

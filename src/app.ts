@@ -34,17 +34,19 @@ import {
 } from "./domain/mutations.ts";
 import {
   collectTags,
+  entryHasPendingTag,
   entryHistory,
-  hiddenEntriesAt,
   idleTags,
   keyframeStamps,
   knownTags,
   projectSections,
+  recoverableEntriesAt,
   revisionAt,
   sectionMatchesTags,
   type ProjectedEntry,
   type ProjectedSection,
 } from "./domain/project.ts";
+import { spansEqual } from "./domain/marks.ts";
 import {
   UNIT_PRESETS,
   compareStamps,
@@ -53,10 +55,18 @@ import {
   formatStamp,
   sameStamp,
 } from "./domain/time.ts";
-import type { ArchiveDoc, Entry, Section, Stamp, TimeUnit } from "./domain/types.ts";
+import type { ArchiveDoc, Entry, Section, Stamp, TextSpan, TimeUnit } from "./domain/types.ts";
+import {
+  createRichTextEditor,
+  editorFromNode,
+  hideFormatToolbar,
+  refreshRichEditors,
+  type RichTextEditor,
+} from "./editor/rich-text.ts";
 import {
   exportDocxFile,
   importDocxFile,
+  textRuns,
   type DocxContent,
   type DocxExportContent,
 } from "./docx.ts";
@@ -95,7 +105,6 @@ const btnBack = must<HTMLButtonElement>("#btn-back");
 const archiveTitleEl = must<HTMLElement>("#archive-title");
 const archiveUnitsEl = must<HTMLElement>("#archive-units");
 const btnAddSection = must<HTMLButtonElement>("#btn-add-section");
-const btnImportSection = must<HTMLButtonElement>("#btn-import-section");
 const btnSaveArchive = must<HTMLButtonElement>("#btn-save-archive");
 
 const timelineCursorEl = must<HTMLElement>("#timeline-cursor");
@@ -144,11 +153,30 @@ const sectionTagCleanBtn = must<HTMLButtonElement>("#section-tag-clean");
 const sectionTagCloseBtn = must<HTMLButtonElement>("#section-tag-close");
 
 const sectionMenu = must<HTMLElement>("#section-menu");
+const newSectionMenu = must<HTMLElement>("#new-section-menu");
 const entryJump = must<HTMLElement>("#entry-jump");
 const entryJumpList = must<HTMLUListElement>("#entry-jump-list");
 const entryMenu = must<HTMLElement>("#entry-menu");
 const entryPicker = must<HTMLElement>("#entry-picker");
 const entryPickerList = must<HTMLUListElement>("#entry-picker-list");
+
+const contextMenu = must<HTMLElement>("#context-menu");
+const inlineTagPickerEl = must<HTMLElement>("#tag-picker");
+const pendingJumpBtn = must<HTMLButtonElement>("#pending-jump");
+const linkDialog = must<HTMLDialogElement>("#link-dialog");
+const linkDialogTitle = must<HTMLElement>("#link-dialog-title");
+const linkSearchEl = must<HTMLInputElement>("#link-search");
+const linkTagFilterEl = must<HTMLElement>("#link-tag-filter");
+const linkListEl = must<HTMLUListElement>("#link-list");
+const linkCountEl = must<HTMLElement>("#link-count");
+const linkCancelBtn = must<HTMLButtonElement>("#link-cancel");
+const linkPreview = must<HTMLElement>("#link-preview");
+const linkPreviewTitle = must<HTMLElement>("#link-preview-title");
+const linkPreviewTags = must<HTMLElement>("#link-preview-tags");
+const linkPreviewBody = must<HTMLElement>("#link-preview-body");
+const linkPinBtn = must<HTMLButtonElement>("#link-pin");
+const linkCloseBtn = must<HTMLButtonElement>("#link-close");
+const linkOpenBtn = must<HTMLButtonElement>("#link-open");
 
 /* ---------- 状态 ---------- */
 
@@ -169,6 +197,36 @@ interface EntryDraft {
   stamp: Stamp;
   title: string;
   body: string;
+  /** 正文的行内格式（粗体/斜体等），与 body 一起保存。 */
+  spans: TextSpan[];
+}
+
+/** 右键菜单里保存的文本选区；选完板块后要恢复它。 */
+interface LinkSelection {
+  editor: RichTextEditor;
+  start: number;
+  end: number;
+  /** 右键落在已有链接上时，指向那个 .ref。 */
+  link: HTMLElement | null;
+  /** 右键落在行内标签上时，指向那个 .inline-tag。 */
+  tag: HTMLElement | null;
+}
+
+interface LinkPickerState extends LinkSelection {
+  mode: "insert" | "change";
+  currentSectionId: string | null;
+}
+
+interface LinkPreviewState {
+  sectionId: string;
+  pinned: boolean;
+  anchor: HTMLElement;
+}
+
+interface TagPickerState {
+  editor: RichTextEditor;
+  start: number;
+  end: number;
 }
 
 interface State {
@@ -185,6 +243,8 @@ interface State {
   drafts: EntryDraft[];
   /** 正在给哪个板块挑标签；trigger 用于给浮层定位。 */
   tagPicker: { sectionId: string; trigger: HTMLElement } | null;
+  /** 顶栏「＋ 板块」的菜单。 */
+  newSectionMenu: { trigger: HTMLElement } | null;
   /** 正在打开哪个板块的三点菜单；trigger 用于定位。 */
   sectionMenu: { sectionId: string; trigger: HTMLElement } | null;
   /** 板块内快速跳转/排序浮层。 */
@@ -193,6 +253,16 @@ interface State {
   entryMenu: { entryId: string; sectionId: string; trigger: HTMLElement } | null;
   /** (+条目 ▾) 的找回条目浮层。 */
   entryPicker: { sectionId: string; trigger: HTMLElement } | null;
+  /** 正在等待选择板块的引用操作。 */
+  linkPicker: LinkPickerState | null;
+  /** 引用板块弹窗里的标签筛选（局部状态，不改侧栏筛选）。 */
+  linkPickerTags: string[];
+  /** 当前悬停/固定的板块浮窗。 */
+  linkPreview: LinkPreviewState | null;
+  /** 当前打开的文本右键菜单对应的选区。 */
+  textMenu: LinkSelection | null;
+  /** 当前打开的「插入标签」浮窗。 */
+  inlineTagPicker: TagPickerState | null;
 }
 
 const state: State = {
@@ -206,9 +276,15 @@ const state: State = {
   drafts: [],
   tagPicker: null,
   sectionMenu: null,
+  newSectionMenu: null,
   entryJump: null,
   entryMenu: null,
   entryPicker: null,
+  linkPicker: null,
+  linkPickerTags: [],
+  linkPreview: null,
+  textMenu: null,
+  inlineTagPicker: null,
 };
 
 const timeline = new Timeline(
@@ -280,17 +356,6 @@ function unitsLabel(units: readonly TimeUnit[]): string {
   return units.map((unit) => unit.label).join("-");
 }
 
-/**
- * 让 textarea 跟着内容长高，不出现内部滚动条。
- * 只增不减：每次输入都先 `height:auto` 会把长文本瞬间折回 rows 行，
- * 浏览器为了把光标/滚动锚点拉回来，会让版面在靠近底部时突然跳一段。
- * 缩短留到下次重建 textarea（切板块/切时间点）时按新内容重新算。
- */
-function autoGrow(area: HTMLTextAreaElement): void {
-  const next = area.scrollHeight;
-  if (next > area.clientHeight) area.style.height = `${next}px`;
-}
-
 function inlineInput(className: string, value: string, placeholder: string): HTMLInputElement {
   const input = document.createElement("input");
   input.type = "text";
@@ -301,49 +366,20 @@ function inlineInput(className: string, value: string, placeholder: string): HTM
   return input;
 }
 
-function inlineTextarea(
-  className: string,
-  value: string,
-  placeholder: string,
-  rows: number,
-): HTMLTextAreaElement {
-  const area = document.createElement("textarea");
-  area.className = `inline-input inline-textarea ${className}`;
-  area.value = value;
-  area.placeholder = placeholder;
-  area.rows = rows;
-  area.spellcheck = false;
-
-  // 多行正文里 Tab 是缩进，不再把焦点跳到下一个控件；Shift+Tab 反缩进。
-  area.addEventListener("keydown", (event) => {
-    if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
-    event.preventDefault();
-
-    const start = area.selectionStart;
-    if (event.shiftKey) {
-      const before = area.value.slice(0, start);
-      const matched = before.match(/(\t| {1,4})$/);
-      if (matched) {
-        const from = start - matched[0].length;
-        area.setRangeText("", from, start, "preserve");
-      }
-    } else {
-      area.setRangeText("\t", start, area.selectionEnd, "end");
-    }
-
-    area.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-
-  return area;
-}
-
 function formatWallTime(ms: number): string {
   if (!ms) return "—";
   return new Date(ms).toLocaleString("zh-CN", { hour12: false });
 }
 
-function showToast(text: string): void {
-  const toast = document.createElement("div");
+function pendingDot(): HTMLElement {
+  const dot = document.createElement("span");
+  dot.className = "pending-dot";
+  dot.title = "有待更新标签";
+  dot.setAttribute("aria-label", "有待更新标签");
+  return dot;
+}
+
+function showToast(text: string): void {  const toast = document.createElement("div");
   toast.className = "toast";
   toast.textContent = text;
   document.body.append(toast);
@@ -557,8 +593,19 @@ async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promi
   state.entryJump = null;
   state.entryMenu = null;
   state.entryPicker = null;
+  state.newSectionMenu = null;
+  state.linkPicker = null;
+  state.linkPickerTags = [];
+  state.linkPreview = null;
+  state.textMenu = null;
   state.cursor = initialCursor(doc);
 
+  closeLinkDialog(false);
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  hidePendingJump();
+  hideFormatToolbar();
   setScreen("archive");
   timeline.reset(timelineDocument(doc), state.cursor);
   renderView();
@@ -614,8 +661,14 @@ function renderView(): void {
   const doc = state.doc;
   if (!doc) return;
 
+  hideFormatToolbar();
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  closeLinkDialog(false);
   closeSectionTagPicker();
   closeSectionMenu();
+  closeNewSectionMenu();
   closeEntryJump();
   closeEntryMenu();
   closeEntryPicker();
@@ -627,12 +680,12 @@ function renderView(): void {
   renderHeader(doc);
   renderSidebar(doc, projected);
   renderBoard(doc, projected);
+  markBrokenLinks();
   refreshArchiveSaveButton();
 
-  // autoGrow 会再改一次高度，等它跑完才恢复滚动位置
-  for (const area of boardEl.querySelectorAll<HTMLTextAreaElement>("textarea.inline-input")) {
-    autoGrow(area);
-  }
+  // 富文本编辑器会按内容再长一次高度，等它跑完才恢复滚动位置
+  refreshRichEditors(boardEl);
+  refreshPendingJump();
 
   boardEl.scrollTop = scrollTop;
 }
@@ -751,7 +804,13 @@ function renderSidebar(doc: ArchiveDoc, projected: ProjectedSection[]): void {
     count.className = "section-link__count";
     count.textContent = String(item.entries.length);
 
-    li.append(name, count);
+    const hasPending = item.entries.some((entry) => entryHasPendingTag(entry, state.cursor));
+    const label = document.createElement("span");
+    label.className = "section-link__label";
+    label.append(name);
+    if (hasPending) label.append(pendingDot());
+
+    li.append(label, count);
     li.addEventListener("click", () => selectSection(item.section.id));
     sectionListEl.append(li);
   }
@@ -884,6 +943,809 @@ function renderSectionTagChips(container: HTMLElement, section: Section): void {
   container.append(add);
 }
 
+/* ---------- 新建板块菜单 ---------- */
+
+function openNewSectionMenu(trigger: HTMLElement): void {
+  if (!state.doc) return;
+
+  if (newSectionMenu.matches(":popover-open")) {
+    closeNewSectionMenu();
+    return;
+  }
+
+  state.newSectionMenu = { trigger };
+  newSectionMenu.showPopover();
+}
+
+function closeNewSectionMenu(): void {
+  if (newSectionMenu.matches(":popover-open")) newSectionMenu.hidePopover();
+}
+
+function positionNewSectionMenu(): void {
+  const context = state.newSectionMenu;
+  if (!context || !context.trigger.isConnected) {
+    closeNewSectionMenu();
+    return;
+  }
+
+  const trigger = context.trigger.getBoundingClientRect();
+  const width = 238;
+  const margin = 8;
+  const height = newSectionMenu.getBoundingClientRect().height || 90;
+  const below = window.innerHeight - trigger.bottom - margin;
+  const top =
+    below >= height + 6 || trigger.top < height + margin
+      ? trigger.bottom + 6
+      : trigger.top - height - 6;
+
+  newSectionMenu.style.width = `${width}px`;
+  newSectionMenu.style.left = `${Math.round(
+    Math.min(Math.max(margin, trigger.right - width), window.innerWidth - width - margin),
+  )}px`;
+  newSectionMenu.style.top = `${Math.round(top)}px`;
+}
+
+/* ---------- 行内引用 ---------- */
+
+let linkPreviewTimer: number | undefined;
+let textMenuPoint = { x: 0, y: 0 };
+let pendingJumpTarget: HTMLElement | null = null;
+let pendingJumpFrame = 0;
+let linkPreviewDrag: {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  left: number;
+  top: number;
+} | null = null;
+
+function stopLinkPreviewDrag(): void {
+  linkPreviewDrag = null;
+  linkPreview.classList.remove("is-dragging");
+  window.removeEventListener("pointermove", moveLinkPreviewDrag);
+  window.removeEventListener("pointerup", endLinkPreviewDrag);
+  window.removeEventListener("pointercancel", endLinkPreviewDrag);
+}
+
+function moveLinkPreviewDrag(event: PointerEvent): void {
+  if (!linkPreviewDrag || event.pointerId !== linkPreviewDrag.pointerId) return;
+
+  const margin = 8;
+  const width = linkPreview.offsetWidth;
+  const height = linkPreview.offsetHeight;
+  const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+  const maxTop = Math.max(margin, window.innerHeight - height - margin);
+
+  const left = Math.max(
+    margin,
+    Math.min(
+      maxLeft,
+      linkPreviewDrag.left + event.clientX - linkPreviewDrag.startX,
+    ),
+  );
+  const top = Math.max(
+    margin,
+    Math.min(
+      maxTop,
+      linkPreviewDrag.top + event.clientY - linkPreviewDrag.startY,
+    ),
+  );
+
+  linkPreview.style.left = `${Math.round(left)}px`;
+  linkPreview.style.top = `${Math.round(top)}px`;
+}
+
+function endLinkPreviewDrag(event?: PointerEvent): void {
+  if (
+    event &&
+    linkPreviewDrag &&
+    event.pointerId !== linkPreviewDrag.pointerId
+  ) {
+    return;
+  }
+  stopLinkPreviewDrag();
+}
+
+function clearLinkPreviewTimer(): void {
+  if (linkPreviewTimer !== undefined) {
+    window.clearTimeout(linkPreviewTimer);
+    linkPreviewTimer = undefined;
+  }
+}
+
+function closeLinkPreview(): void {
+  clearLinkPreviewTimer();
+  stopLinkPreviewDrag();
+  linkPreview.hidden = true;
+  linkPreview.classList.remove("is-pinned", "is-broken");
+  linkPreview.removeAttribute("data-section-id");
+  linkPinBtn.setAttribute("aria-pressed", "false");
+  linkPinBtn.classList.remove("is-pinned");
+  linkPinBtn.title = "固定浮窗";
+  linkPreviewTitle.title = "";
+  state.linkPreview = null;
+}
+
+function scheduleLinkPreviewClose(): void {
+  clearLinkPreviewTimer();
+  if (state.linkPreview?.pinned) return;
+  linkPreviewTimer = window.setTimeout(() => {
+    linkPreviewTimer = undefined;
+    if (!state.linkPreview?.pinned) closeLinkPreview();
+  }, 180);
+}
+
+function jumpToSection(sectionId: string): void {
+  const doc = state.doc;
+  if (!doc) return;
+
+  const section = doc.sections.find((item) => item.id === sectionId);
+  if (!section) {
+    showToast("目标板块已不存在");
+    closeLinkPreview();
+    return;
+  }
+
+  state.tagFilter = [];
+  state.activeSectionId = section.id;
+  closeTagsPopover();
+  closeLinkPreview();
+  closeTextContextMenu();
+  closeTagPicker();
+  renderView();
+  boardEl.scrollTop = 0;
+}
+
+/** 目标板块被删掉的引用标成虚线；Word 导出仍然只输出显示文字。 */
+function markBrokenLinks(): void {
+  const doc = state.doc;
+  if (!doc) return;
+
+  const ids = new Set(doc.sections.map((section) => section.id));
+  for (const link of boardEl.querySelectorAll<HTMLElement>(".ref[data-section-id]")) {
+    const broken = !ids.has(link.dataset.sectionId ?? "");
+    link.classList.toggle("ref--broken", broken);
+    if (broken) link.setAttribute("aria-label", "引用目标板块已删除");
+    else link.removeAttribute("aria-label");
+  }
+}
+
+function hidePendingJump(): void {
+  pendingJumpTarget = null;
+  pendingJumpBtn.hidden = true;
+  pendingJumpBtn.classList.remove("is-top");
+}
+
+function updatePendingJump(): void {
+  const doc = state.doc;
+  if (!doc || !state.activeSectionId) {
+    hidePendingJump();
+    return;
+  }
+
+  const tags = [...boardEl.querySelectorAll<HTMLElement>(".inline-tag--pending")];
+  if (tags.length === 0) {
+    hidePendingJump();
+    return;
+  }
+
+  const boardRect = boardEl.getBoundingClientRect();
+  const sticky = boardEl.querySelector<HTMLElement>(".section-card__sticky");
+  const top = Math.max(
+    boardRect.top,
+    sticky ? sticky.getBoundingClientRect().bottom : boardRect.top,
+  ) + 2;
+  const bottom = boardRect.bottom - 2;
+
+  for (const tag of tags) {
+    const rect = tag.getBoundingClientRect();
+    if (rect.top >= top && rect.bottom <= bottom) continue;
+
+    pendingJumpTarget = tag;
+    const above = rect.top < top;
+    pendingJumpBtn.hidden = false;
+    pendingJumpBtn.classList.toggle("is-top", above);
+    pendingJumpBtn.textContent = above ? "待更新 ↑" : "待更新 ↓";
+    pendingJumpBtn.title = above
+      ? "有待更新标签在视窗上方"
+      : "有待更新标签在视窗下方";
+    return;
+  }
+
+  hidePendingJump();
+}
+
+function refreshPendingJump(): void {
+  if (pendingJumpFrame !== 0) return;
+  pendingJumpFrame = window.requestAnimationFrame(() => {
+    pendingJumpFrame = 0;
+    updatePendingJump();
+  });
+}
+
+function positionLinkPreview(anchor: HTMLElement): void {
+  if (linkPreview.hidden) return;
+
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0 && !document.body.contains(anchor)) {
+    closeLinkPreview();
+    return;
+  }
+
+  const margin = 8;
+  const gap = 10;
+  const width = linkPreview.offsetWidth;
+  const height = linkPreview.offsetHeight;
+  const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+  const maxTop = Math.max(margin, window.innerHeight - height - margin);
+
+  // 优先放在链接右侧；右侧放不下就翻到左侧。
+  const rightSpace = window.innerWidth - rect.right - gap - margin;
+  const leftSpace = rect.left - gap - margin;
+
+  let left: number;
+  let top = rect.top;
+  let placedSide = true;
+
+  if (rightSpace >= width) {
+    left = rect.right + gap;
+  } else if (leftSpace >= width) {
+    left = rect.left - width - gap;
+  } else {
+    // 两边都放不下：退到上/下方，至少不要盖住链接文字。
+    placedSide = false;
+    left = rect.left;
+    top = rect.bottom + gap;
+    if (top + height > window.innerHeight - margin) {
+      top = rect.top - height - gap;
+    }
+  }
+
+  left = Math.max(margin, Math.min(maxLeft, left));
+  top = Math.max(margin, Math.min(maxTop, top));
+
+  linkPreview.style.left = `${Math.round(left)}px`;
+  linkPreview.style.top = `${Math.round(top)}px`;
+
+  if (!placedSide) linkPreview.dataset.placement = "fallback";
+  else delete linkPreview.dataset.placement;
+}
+
+function renderLinkPreview(): void {
+  const preview = state.linkPreview;
+  const doc = state.doc;
+  linkPreviewTitle.textContent = "";
+  linkPreviewTags.replaceChildren();
+  linkPreviewBody.replaceChildren();
+  linkPreviewBody.scrollTop = 0;
+  linkOpenBtn.disabled = true;
+
+  if (!preview || !doc) {
+    linkPreview.hidden = true;
+    return;
+  }
+
+  const section = doc.sections.find((item) => item.id === preview.sectionId);
+  if (!section) {
+    linkPreview.classList.add("is-broken");
+    linkPreview.classList.toggle("is-pinned", preview.pinned);
+    linkPinBtn.setAttribute("aria-pressed", String(preview.pinned));
+    linkPinBtn.classList.toggle("is-pinned", preview.pinned);
+    linkPreviewTitle.title = preview.pinned ? "拖动标题栏移动浮窗" : "";
+    linkPreviewTitle.textContent = "板块已不存在";
+    const text = document.createElement("p");
+    text.className = "link-preview__empty";
+    text.textContent = "这个引用指向的板块已被删除。";
+    linkPreviewBody.append(text);
+    return;
+  }
+
+  linkPreview.classList.remove("is-broken");
+  linkPreviewTitle.textContent = section.name || "未命名板块";
+
+  for (const tag of section.tags) {
+    const chip = document.createElement("span");
+    chip.className = "link-preview__tag";
+    chip.textContent = tag;
+    linkPreviewTags.append(chip);
+  }
+
+  const projected = projectSections(doc, state.cursor).find(
+    (item) => item.section.id === section.id,
+  );
+  const entries = projected?.entries ?? [];
+
+  const note = section.note.trim();
+  const hasNote = Boolean(note) && note !== NEW_SECTION_NOTE;
+  if (hasNote) {
+    const block = document.createElement("div");
+    block.className = "link-preview__note";
+    block.textContent = section.note.replace(/\s+$/, "");
+    linkPreviewBody.append(block);
+  }
+
+  for (const entry of entries) {
+    const block = document.createElement("article");
+    block.className = "link-preview__entry";
+
+    const title = document.createElement("h4");
+    title.className = "link-preview__entry-title";
+    title.textContent = entry.title.trim() || "（空标题）";
+    block.append(title);
+
+    if (entry.body.trim()) {
+      const body = document.createElement("p");
+      body.className = "link-preview__entry-body";
+      body.textContent = entry.body.replace(/\s+$/, "");
+      block.append(body);
+    }
+
+    linkPreviewBody.append(block);
+  }
+
+  if (!hasNote && entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "link-preview__empty";
+    empty.textContent = "这个时间点还没有内容。";
+    linkPreviewBody.append(empty);
+  }
+
+  linkPreview.classList.toggle("is-pinned", preview.pinned);
+  linkPinBtn.setAttribute("aria-pressed", String(preview.pinned));
+  linkPinBtn.classList.toggle("is-pinned", preview.pinned);
+  linkPreviewTitle.title = preview.pinned ? "拖动标题栏移动浮窗" : "";
+  linkOpenBtn.disabled = false;
+}
+
+function showLinkPreview(sectionId: string, anchor: HTMLElement): void {
+  if (!state.doc) return;
+  if (state.linkPreview?.pinned) return;
+
+  state.linkPreview = { sectionId, pinned: false, anchor };
+  linkPreview.dataset.sectionId = sectionId;
+  linkPreview.classList.remove("is-pinned");
+  linkPinBtn.setAttribute("aria-pressed", "false");
+  linkPinBtn.classList.remove("is-pinned");
+  linkPinBtn.title = "固定浮窗";
+  linkPreview.hidden = false;
+  renderLinkPreview();
+  positionLinkPreview(anchor);
+}
+
+function closeTextContextMenu(): void {
+  contextMenu.hidden = true;
+  contextMenu.replaceChildren();
+  state.textMenu = null;
+}
+
+function closeTagPicker(): void {
+  inlineTagPickerEl.hidden = true;
+  state.inlineTagPicker = null;
+}
+
+function positionTagPicker(x: number, y: number): void {
+  const margin = 8;
+  const gap = 4;
+  const width = inlineTagPickerEl.offsetWidth;
+  const height = inlineTagPickerEl.offsetHeight;
+
+  let left = x;
+  let top = y + gap;
+  if (top + height > window.innerHeight - margin) {
+    top = y - height - gap;
+  }
+
+  left = Math.max(margin, Math.min(window.innerWidth - width - margin, left));
+  top = Math.max(margin, Math.min(window.innerHeight - height - margin, top));
+
+  inlineTagPickerEl.style.left = `${Math.round(left)}px`;
+  inlineTagPickerEl.style.top = `${Math.round(top)}px`;
+}
+
+function openTagPicker(selection: LinkSelection, x: number, y: number): void {
+  closeTextContextMenu();
+  closeTagPicker();
+  state.inlineTagPicker = {
+    editor: selection.editor,
+    start: selection.start,
+    end: selection.end,
+  };
+  inlineTagPickerEl.hidden = false;
+  positionTagPicker(x, y);
+}
+
+function chooseTag(kind: string): void {
+  const picker = state.inlineTagPicker;
+  if (!picker) return;
+  if (kind !== "temporary" && kind !== "pending") return;
+
+  closeTagPicker();
+  picker.editor.focus();
+  picker.editor.setSelection(picker.start, picker.end);
+  if (!picker.editor.insertTag(kind)) {
+    showToast("无法在这里插入标签：请避开引用和已有标签。");
+  }
+}
+
+function selectedTextOf(selection: LinkSelection): string {
+  const value = selection.editor.getValue();
+  const start = Math.max(0, Math.min(value.text.length, Math.min(selection.start, selection.end)));
+  const end = Math.max(0, Math.min(value.text.length, Math.max(selection.start, selection.end)));
+  return value.text.slice(start, end);
+}
+
+function addContextMenuItem(
+  label: string,
+  action: string,
+  options: { danger?: boolean; disabled?: boolean; title?: string } = {},
+): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.setAttribute("role", "menuitem");
+  button.dataset.contextAction = action;
+  button.textContent = label;
+  if (options.danger) button.classList.add("is-danger");
+  if (options.disabled) button.disabled = true;
+  if (options.title) button.title = options.title;
+  contextMenu.append(button);
+  return button;
+}
+
+function addContextMenuSeparator(): void {
+  const sep = document.createElement("div");
+  sep.className = "context-menu__sep";
+  contextMenu.append(sep);
+}
+
+function openTextContextMenu(x: number, y: number, selection: LinkSelection): void {
+  closeTextContextMenu();
+  closeTagPicker();
+  textMenuPoint = { x, y };
+  state.textMenu = selection;
+  contextMenu.replaceChildren();
+
+  const doc = state.doc;
+  const link = selection.link;
+  const tag = selection.tag;
+  const linkTarget = link?.dataset.sectionId ?? "";
+  const linkExists = doc?.sections.some((section) => section.id === linkTarget) ?? false;
+
+  if (tag) {
+    const stateLabel = tag.dataset.tagState === "pending" ? "待更新" : "临时";
+    addContextMenuItem(`标签：${stateLabel}`, "noop", { disabled: true });
+    addContextMenuSeparator();
+    addContextMenuItem("删除标签", "delete-tag", { danger: true });
+  } else if (link) {
+    addContextMenuItem("打开板块", "open", { disabled: !linkExists });
+    addContextMenuItem("更改引用目标…", "change", { disabled: !doc });
+    addContextMenuItem("重命名引用", "rename");
+    addContextMenuSeparator();
+    addContextMenuItem("解除引用（保留文字）", "unlink");
+    addContextMenuItem("删除引用及文字", "delete", { danger: true });
+  } else {
+    const selected = selectedTextOf(selection);
+    addContextMenuItem("引用…", "reference", {
+      disabled: selected.includes("\n"),
+      title: selected.includes("\n") ? "跨行文字不能做成一个引用" : "选择一个板块作为引用目标",
+    });
+    addContextMenuItem("插入标签", "insert-tag", {
+      disabled: !selection.editor.canInsertTag(),
+      title: selection.editor.canInsertTag()
+        ? "选择要插入的标签"
+        : "标签只能插入条目正文",
+    });
+    addContextMenuSeparator();
+    addContextMenuItem("剪切", "cut");
+    addContextMenuItem("复制", "copy");
+    addContextMenuItem("粘贴", "paste");
+    addContextMenuItem("全选", "select-all");
+  }
+
+  contextMenu.hidden = false;
+  const rect = contextMenu.getBoundingClientRect();
+  const margin = 8;
+  let left = x;
+  let top = y;
+
+  if (left + rect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - rect.width - margin);
+  }
+  if (top + rect.height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - rect.height - margin);
+  }
+
+  contextMenu.style.left = `${Math.round(left)}px`;
+  contextMenu.style.top = `${Math.round(top)}px`;
+}
+
+function closeLinkDialog(restoreSelection = true): void {
+  const picker = state.linkPicker;
+  state.linkPicker = null;
+  state.linkPickerTags = [];
+  if (linkDialog.open) linkDialog.close();
+
+  if (restoreSelection && picker) {
+    picker.editor.focus();
+    picker.editor.setSelection(picker.start, picker.end);
+  }
+}
+
+function openLinkDialog(
+  mode: "insert" | "change",
+  selection: LinkSelection,
+  currentSectionId: string | null,
+): void {
+  if (!state.doc) return;
+
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  if (linkDialog.open) linkDialog.close();
+
+  state.linkPicker = { ...selection, mode, currentSectionId };
+  state.linkPickerTags = [];
+  linkSearchEl.value = "";
+  linkListEl.scrollTop = 0;
+  linkDialogTitle.textContent = mode === "change" ? "更改引用目标" : "引用板块";
+  renderLinkPicker();
+  linkDialog.showModal();
+  linkSearchEl.focus();
+}
+
+function linkSectionScore(section: Section, tokens: string[]): number | null {
+  if (tokens.length === 0) return 0;
+
+  let total = 0;
+  for (const token of tokens) {
+    let best: number | null = null;
+    for (const candidate of [section.name, ...section.tags]) {
+      const score = fuzzyScore(candidate, token);
+      if (score === null) continue;
+      best = best === null ? score : Math.min(best, score);
+    }
+    if (best === null) return null;
+    total += best;
+  }
+  return total;
+}
+
+function renderLinkPicker(): void {
+  const doc = state.doc;
+  const picker = state.linkPicker;
+  if (!doc || !picker) return;
+
+  const query = linkSearchEl.value.trim();
+  const tokens = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const selectedTags = state.linkPickerTags;
+  const counts = new Map(
+    projectSections(doc, state.cursor).map((item) => [item.section.id, item.entries.length]),
+  );
+
+  linkTagFilterEl.replaceChildren();
+  const tags = collectTags(doc)
+    .map((item) => item.tag)
+    .sort((a, b) => tagCollator.compare(a, b));
+
+  for (const tag of tags) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip link-tag-filter__chip";
+    if (selectedTags.includes(tag)) chip.classList.add("chip--active");
+    chip.textContent = tag;
+    chip.addEventListener("click", () => {
+      state.linkPickerTags = selectedTags.includes(tag)
+        ? selectedTags.filter((item) => item !== tag)
+        : [...selectedTags, tag];
+      const scroll = linkListEl.scrollTop;
+      renderLinkPicker();
+      linkListEl.scrollTop = scroll;
+      linkSearchEl.focus();
+    });
+    linkTagFilterEl.append(chip);
+  }
+
+  const candidates = doc.sections
+    .map((section, index) => ({ section, index }))
+    .filter(({ section }) => selectedTags.every((tag) => section.tags.includes(tag)))
+    .map(({ section, index }) => ({
+      section,
+      index,
+      score: linkSectionScore(section, tokens),
+    }))
+    .filter((item): item is { section: Section; index: number; score: number } => item.score !== null);
+
+  if (tokens.length > 0) {
+    candidates.sort((a, b) => a.score - b.score || a.index - b.index);
+  }
+
+  linkListEl.replaceChildren();
+
+  if (doc.sections.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "link-list__empty";
+    empty.textContent = "还没有板块，先新建一个板块再引用。";
+    linkListEl.append(empty);
+  } else if (candidates.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "link-list__empty";
+    empty.textContent = "没有匹配的板块。";
+    linkListEl.append(empty);
+  }
+
+  for (const { section } of candidates) {
+    const li = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "link-row";
+    button.dataset.sectionId = section.id;
+
+    const main = document.createElement("span");
+    main.className = "link-row__main";
+
+    const name = document.createElement("span");
+    name.className = "link-row__name";
+    name.textContent = section.name;
+
+    const meta = document.createElement("span");
+    meta.className = "link-row__meta";
+
+    for (const tag of section.tags) {
+      const chip = document.createElement("span");
+      chip.className = "link-row__tag";
+      chip.textContent = tag;
+      meta.append(chip);
+    }
+
+    const count = document.createElement("span");
+    count.className = "link-row__count";
+    count.textContent = `${counts.get(section.id) ?? 0} 条`;
+    meta.append(count);
+
+    main.append(name, meta);
+
+    if (picker.mode === "change" && section.id === picker.currentSectionId) {
+      const badge = document.createElement("span");
+      badge.className = "badge badge--warn";
+      badge.textContent = "当前引用";
+      main.append(badge);
+    } else if (section.id === state.activeSectionId) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = "当前板块";
+      main.append(badge);
+    }
+
+    button.append(main);
+    button.addEventListener("click", () => chooseLinkTarget(section.id));
+    li.append(button);
+    linkListEl.append(li);
+  }
+
+  linkCountEl.textContent =
+    tokens.length > 0 || selectedTags.length > 0
+      ? `匹配 ${candidates.length} / ${doc.sections.length}`
+      : `共 ${doc.sections.length} 个`;
+}
+
+function chooseLinkTarget(sectionId: string): void {
+  const picker = state.linkPicker;
+  const doc = state.doc;
+  if (!picker || !doc) return;
+
+  const section = doc.sections.find((item) => item.id === sectionId);
+  if (!section) return;
+
+  state.linkPicker = null;
+  state.linkPickerTags = [];
+  if (linkDialog.open) linkDialog.close();
+
+  picker.editor.focus();
+  picker.editor.setSelection(picker.start, picker.end);
+
+  if (picker.mode === "change") {
+    if (picker.link) picker.editor.updateLinkTarget(picker.link, section.id);
+  } else {
+    const ok = picker.editor.insertLink(section.id, section.name);
+    if (!ok) showToast("无法在这里插入引用：请选中单行文字，或避开已有引用。");
+  }
+
+  closeLinkPreview();
+}
+
+async function pasteIntoEditor(editor: RichTextEditor): Promise<void> {
+  try {
+    if (navigator.clipboard?.readText) {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        editor.insertPlainText(text);
+        return;
+      }
+    }
+  } catch {
+    // 剪贴板权限不可用时退回 execCommand。
+  }
+
+  try {
+    if (!document.execCommand("paste")) showToast("无法读取剪贴板，请用 Ctrl+V 粘贴");
+  } catch {
+    showToast("无法读取剪贴板，请用 Ctrl+V 粘贴");
+  }
+}
+
+async function runTextContextAction(action: string): Promise<void> {
+  const selection = state.textMenu;
+  if (!selection) return;
+
+  const editor = selection.editor;
+  const link = selection.link;
+  closeTextContextMenu();
+
+  switch (action) {
+    case "open": {
+      const sectionId = link?.dataset.sectionId;
+      if (sectionId) jumpToSection(sectionId);
+      break;
+    }
+    case "change": {
+      if (!link) break;
+      const current = link.dataset.sectionId ?? null;
+      openLinkDialog("change", selection, current);
+      break;
+    }
+    case "rename":
+      if (link) {
+        closeLinkPreview();
+        editor.selectLink(link);
+      }
+      break;
+    case "unlink":
+      if (link) editor.removeLink(link, true);
+      break;
+    case "delete":
+      if (link) editor.removeLink(link, false);
+      break;
+    case "reference":
+      openLinkDialog("insert", selection, null);
+      break;
+    case "insert-tag":
+      openTagPicker(selection, textMenuPoint.x, textMenuPoint.y);
+      break;
+    case "delete-tag":
+      if (selection.tag) editor.removeTag(selection.tag);
+      break;
+    case "noop":
+      break;
+    case "cut":
+      editor.focus();
+      editor.setSelection(selection.start, selection.end);
+      try {
+        document.execCommand("cut");
+      } catch {
+        showToast("剪切失败，请用 Ctrl+X");
+      }
+      break;
+    case "copy":
+      editor.focus();
+      editor.setSelection(selection.start, selection.end);
+      try {
+        document.execCommand("copy");
+      } catch {
+        showToast("复制失败，请用 Ctrl+C");
+      }
+      break;
+    case "paste":
+      editor.focus();
+      editor.setSelection(selection.start, selection.end);
+      await pasteIntoEditor(editor);
+      break;
+    case "select-all":
+      editor.selectAll();
+      break;
+    default:
+      break;
+  }
+}
+
 /* ---------- 板块三点菜单 ---------- */
 
 function openSectionMenu(sectionId: string, trigger: HTMLElement): void {
@@ -915,9 +1777,9 @@ function positionSectionMenu(): void {
   }
 
   const trigger = menu.trigger.getBoundingClientRect();
-  const width = 168;
+  const width = 224;
   const margin = 8;
-  const height = sectionMenu.getBoundingClientRect().height || 130;
+  const height = sectionMenu.getBoundingClientRect().height || 168;
   const left = Math.min(
     Math.max(margin, trigger.right - width),
     window.innerWidth - width - margin,
@@ -1040,7 +1902,8 @@ function renderEntryJump(): void {
     stamp.className = "entry-jump__stamp";
     stamp.textContent = formatStamp(entry.stamp, doc.meta.units, " ");
 
-    item.append(grip, label, stamp);
+    if (entryHasPendingTag(entry, state.cursor)) item.append(grip, label, pendingDot(), stamp);
+    else item.append(grip, label, stamp);
 
     // 用 Pointer Events 自己排序：HTML5 drag 在 WebView2 的原生 popover 里会显示禁止符号
     grip.addEventListener("pointerdown", (event) => {
@@ -1365,18 +2228,18 @@ function renderEntryPicker(): void {
   const context = state.entryPicker;
   if (!doc || !context) return;
 
-  const hidden = hiddenEntriesAt(doc, context.sectionId, state.cursor);
+  const recoverable = recoverableEntriesAt(doc, context.sectionId, state.cursor);
   entryPickerList.replaceChildren();
 
-  if (hidden.length === 0) {
+  if (recoverable.length === 0) {
     const empty = document.createElement("li");
     empty.className = "entry-picker__empty";
-    empty.textContent = "当前时间点没有被隐藏的条目";
+    empty.textContent = "当前时间点没有可找回的条目";
     entryPickerList.append(empty);
     return;
   }
 
-  for (const item of hidden) {
+  for (const item of recoverable) {
     const row = document.createElement("li");
     row.className = "entry-picker__item";
 
@@ -1386,12 +2249,15 @@ function renderEntryPicker(): void {
     restore.textContent = item.title;
     restore.title = "在当前时间点找回这条";
     restore.addEventListener("click", () => {
-      void restoreHiddenEntry(item.entryId, item.title);
+      void restoreRecoverableEntry(item.entryId, item.title);
     });
 
     const meta = document.createElement("span");
     meta.className = "entry-picker__meta";
-    meta.textContent = `隐藏于 ${formatStamp(item.hiddenStamp, doc.meta.units, " ")}`;
+    meta.textContent =
+      item.status === "hidden"
+        ? `隐藏于 ${formatStamp(item.stamp, doc.meta.units, " ")}`
+        : `尚未出现 · 最早 ${formatStamp(item.stamp, doc.meta.units, " ")}`;
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -1399,7 +2265,7 @@ function renderEntryPicker(): void {
     remove.textContent = "删除";
     remove.title = "彻底删除这条的所有版本";
     remove.addEventListener("click", () => {
-      void deleteHiddenEntry(item.entryId, item.title);
+      void deleteRecoverableEntry(item.entryId, item.title);
     });
 
     row.append(restore, meta, remove);
@@ -1407,7 +2273,7 @@ function renderEntryPicker(): void {
   }
 }
 
-async function restoreHiddenEntry(entryId: string, title: string): Promise<void> {
+async function restoreRecoverableEntry(entryId: string, title: string): Promise<void> {
   const doc = state.doc;
   if (!doc) return;
 
@@ -1425,12 +2291,12 @@ async function restoreHiddenEntry(entryId: string, title: string): Promise<void>
   showToast(`已找回《${title}》`);
 }
 
-async function deleteHiddenEntry(entryId: string, title: string): Promise<void> {
+async function deleteRecoverableEntry(entryId: string, title: string): Promise<void> {
   const doc = state.doc;
   if (!doc) return;
 
   const ok = await askConfirm(
-    `彻底删除隐藏条目《${title}》？\n它在整个时间线的所有版本都会被删除，无法找回。`,
+    `彻底删除条目《${title}》？\n它在整个时间线的所有版本都会被删除，无法找回。`,
     "彻底删除",
   );
   if (!ok) return;
@@ -1827,25 +2693,20 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
 
   card.append(sticky);
 
-  const note = inlineTextarea(
-    "section-card__note",
-    section.note,
-    "板块内容（不随时间线变化）",
-    1,
-  );
-  note.setAttribute("aria-label", "板块内容（不随时间线变化）");
-  note.addEventListener("input", () => {
-    patchSection(section.id, { note: note.value });
-    autoGrow(note);
-  });
-  note.addEventListener("change", () => {
-    // 不 trim：这里可能保存带 tab 缩进的多行板块内容
-    autoGrow(note);
-  });
-
   const body = document.createElement("div");
   body.className = "section-card__body";
-  body.append(note);
+
+  const note = createRichTextEditor({
+    className: "section-card__note",
+    value: { text: section.note, spans: section.noteSpans ?? [] },
+    placeholder: "板块内容（不随时间线变化）",
+    ariaLabel: "板块内容（不随时间线变化）",
+    rows: 1,
+    onChange: (value) => {
+      patchSection(section.id, { note: value.text, noteSpans: value.spans });
+    },
+  });
+  body.append(note.element);
 
   const list = document.createElement("ul");
   list.className = "entry-list";
@@ -1935,16 +2796,27 @@ function entryCard(entry: ProjectedEntry): HTMLElement {
 
   li.append(head);
 
-  const body = inlineTextarea("entry-card__body", draft?.body ?? entry.body, "正文", 2);
-  body.setAttribute("aria-label", "条目正文");
-  body.addEventListener("input", () => {
-    ensureDraftForEntry(entry).body = body.value;
-    li.classList.add("is-dirty");
-    autoGrow(body);
-    refreshArchiveSaveButton();
+  const body = createRichTextEditor({
+    className: "entry-card__body",
+    value: {
+      text: draft?.body ?? entry.body,
+      spans: draft?.spans ?? entry.spans,
+    },
+    placeholder: "正文",
+    ariaLabel: "条目正文",
+    rows: 2,
+    tagCursor: [...state.cursor],
+    onChange: (value) => {
+      const target = ensureDraftForEntry(entry);
+      target.body = value.text;
+      target.spans = value.spans;
+      li.classList.add("is-dirty");
+      refreshArchiveSaveButton();
+      refreshPendingJump();
+    },
+    onCommit: () => pruneDraftIfUnchanged(entry, li),
   });
-  body.addEventListener("change", () => pruneDraftIfUnchanged(entry, li));
-  li.append(body);
+  li.append(body.element);
 
   const foot = document.createElement("div");
   foot.className = "entry-card__foot";
@@ -2011,14 +2883,21 @@ function draftCard(draft: EntryDraft): HTMLElement {
 
   li.append(head);
 
-  const body = inlineTextarea("entry-card__body", draft.body, "正文", 2);
-  body.setAttribute("aria-label", "条目正文");
-  body.addEventListener("input", () => {
-    draft.body = body.value;
-    autoGrow(body);
-    refreshArchiveSaveButton();
+  const body = createRichTextEditor({
+    className: "entry-card__body",
+    value: { text: draft.body, spans: draft.spans },
+    placeholder: "正文",
+    ariaLabel: "条目正文",
+    rows: 2,
+    tagCursor: [...state.cursor],
+    onChange: (value) => {
+      draft.body = value.text;
+      draft.spans = value.spans;
+      refreshArchiveSaveButton();
+      refreshPendingJump();
+    },
   });
-  li.append(body);
+  li.append(body.element);
 
   return li;
 }
@@ -2068,6 +2947,7 @@ function toggleEntryHistory(card: HTMLElement, entry: ProjectedEntry): void {
       const draft = ensureDraftForEntry(entry);
       draft.title = revision.title;
       draft.body = revision.body;
+      draft.spans = revision.spans ?? [];
       renderView();
     });
 
@@ -2222,7 +3102,7 @@ async function submitArchiveForm(): Promise<void> {
 /** 板块不参与时间旅行：名称、标签、备注改了就写进文档。 */
 function patchSection(
   sectionId: string,
-  patch: Partial<Pick<Section, "name" | "tags" | "note">>,
+  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans">>,
 ): void {
   const doc = state.doc;
   if (!doc) return;
@@ -2295,6 +3175,7 @@ function ensureDraftForEntry(entry: ProjectedEntry): EntryDraft {
       stamp: [...state.cursor],
       title: entry.title,
       body: entry.body,
+      spans: [...entry.spans],
     };
     state.drafts.push(draft);
   }
@@ -2304,7 +3185,11 @@ function ensureDraftForEntry(entry: ProjectedEntry): EntryDraft {
 /** 草稿和「它绑定的那个时间点显示的版本」相比是否真的有变化。 */
 function entryDraftDiffers(entry: Entry, draft: EntryDraft, at: Stamp = draft.stamp): boolean {
   const revision = revisionAt(entry, at);
-  return draft.title !== (revision?.title ?? "") || draft.body !== (revision?.body ?? "");
+  return (
+    draft.title !== (revision?.title ?? "") ||
+    draft.body !== (revision?.body ?? "") ||
+    !spansEqual(draft.spans, revision?.spans ?? [])
+  );
 }
 
 /** 全档案的待保存条数（草稿可能来自多个时间点）。 */
@@ -2365,6 +3250,7 @@ function commitAllDrafts(): number {
       next = addEntry(next, draft.sectionId, draft.stamp, {
         title: draft.title,
         body: draft.body,
+        spans: draft.spans,
       }).doc;
       written += 1;
       continue;
@@ -2376,6 +3262,7 @@ function commitAllDrafts(): number {
     next = saveRevision(next, entry.id, draft.stamp, {
       title: draft.title,
       body: draft.body,
+      spans: draft.spans,
     });
     written += 1;
   }
@@ -2419,6 +3306,63 @@ async function deleteSection(section: Section): Promise<void> {
   persist();
   renderArchive();
   refreshArchiveSaveButton();
+}
+
+/** 一次性删除该板块所有条目在当前时间点的关键帧。 */
+async function clearSectionKeyframes(section: Section): Promise<void> {
+  const doc = state.doc;
+  if (!doc) return;
+
+  const stamp = state.cursor;
+  const affected = doc.entries.filter(
+    (entry) =>
+      entry.sectionId === section.id &&
+      entry.revisions.some((revision) => sameStamp(revision.stamp, stamp)),
+  );
+
+  if (affected.length === 0) {
+    showToast("当前时间点没有该板块的关键帧");
+    return;
+  }
+
+  const only = affected.filter((entry) => entry.revisions.length === 1).length;
+  const affectedIds = new Set(affected.map((entry) => entry.id));
+  const draftCount = state.drafts.filter(
+    (draft) =>
+      draft.entryId !== null &&
+      affectedIds.has(draft.entryId) &&
+      sameStamp(draft.stamp, stamp),
+  ).length;
+  const stampText = formatStamp(stamp, doc.meta.units, " ");
+  const ok = await askConfirm(
+    `清除《${section.name}》在 ${stampText} 的 ${affected.length} 个关键帧？` +
+      (only > 0
+        ? `\n其中 ${only} 个条目只有这一个版本，清除后条目会从档案中消失。`
+        : "") +
+      (draftCount > 0
+        ? `\n当前时间点还有 ${draftCount} 条未保存草稿，会一起丢弃。`
+        : "") +
+      "\n此操作无法一键撤销。",
+    "清除关键帧",
+  );
+  if (!ok) return;
+
+  let next = doc;
+  for (const entry of affected) next = deleteRevisionAt(next, entry.id, stamp);
+
+  // 这些条目在当前时间点的草稿会覆盖掉刚刚删除的关键帧，一并丢弃；
+  // 条目本身被删空的，连其它时间点的草稿也没有意义了。
+  state.drafts = state.drafts.filter((draft) => {
+    if (draft.entryId === null || !affectedIds.has(draft.entryId)) return true;
+    if (!findEntry(next, draft.entryId)) return false;
+    return !sameStamp(draft.stamp, stamp);
+  });
+
+  state.doc = next;
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast(`已清除 ${affected.length} 个关键帧`);
 }
 
 /* ---------- Word 导入导出 ---------- */
@@ -2680,7 +3624,12 @@ async function exportSection(section: Section): Promise<void> {
   const path = target.toLowerCase().endsWith(".docx") ? target : `${target}.docx`;
   const content: DocxExportContent = {
     preface,
-    entries: entries.map((entry) => ({ title: entry.title, body: entry.body })),
+    prefaceRuns: textRuns(preface, section.noteSpans),
+    entries: entries.map((entry) => ({
+      title: entry.title,
+      body: entry.body,
+      runs: textRuns(entry.body, entry.spans),
+    })),
   };
 
   try {
@@ -2705,6 +3654,7 @@ function addDraftEntry(sectionId: string): void {
     stamp: [...state.cursor],
     title: "新条目",
     body: "条目内容",
+    spans: [],
   };
   state.drafts.push(draft);
   renderView();
@@ -2847,6 +3797,17 @@ async function backToPicker(): Promise<void> {
   state.entryJump = null;
   state.entryMenu = null;
   state.entryPicker = null;
+  state.newSectionMenu = null;
+  state.linkPicker = null;
+  state.linkPickerTags = [];
+  state.linkPreview = null;
+  state.textMenu = null;
+  closeLinkDialog(false);
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  hidePendingJump();
+  hideFormatToolbar();
   setScreen("picker");
   await refreshPicker();
 }
@@ -2970,8 +3931,10 @@ function bindEvents(): void {
     void backToPicker();
   });
 
-  btnAddSection.addEventListener("click", () => createBlankSection());
-  btnImportSection.addEventListener("click", () => void importNewSection());
+  btnAddSection.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openNewSectionMenu(btnAddSection);
+  });
   btnSaveArchive.addEventListener("click", () => void saveEverything());
 
   btnZoomIn.addEventListener("click", () => timeline.zoom(1));
@@ -3089,6 +4052,26 @@ function bindEvents(): void {
     if (!sectionMenu.matches(":popover-open")) state.sectionMenu = null;
   });
 
+  newSectionMenu.addEventListener("toggle", (event) => {
+    if (event.newState === "open") {
+      positionNewSectionMenu();
+      return;
+    }
+    if (!newSectionMenu.matches(":popover-open")) state.newSectionMenu = null;
+  });
+
+  newSectionMenu.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      "[data-new-section-action]",
+    );
+    if (!button) return;
+
+    const action = button.dataset.newSectionAction;
+    closeNewSectionMenu();
+    if (action === "blank") createBlankSection();
+    else if (action === "import") void importNewSection();
+  });
+
   entryJump.addEventListener("toggle", (event) => {
     if (event.newState === "open") {
       positionEntryJump();
@@ -3147,6 +4130,9 @@ function bindEvents(): void {
       case "export":
         void exportSection(section);
         break;
+      case "clear-keyframes":
+        void clearSectionKeyframes(section);
+        break;
       case "delete":
         void deleteSection(section);
         break;
@@ -3159,25 +4145,264 @@ function bindEvents(): void {
     "scroll",
     () => {
       if (sectionMenu.matches(":popover-open")) closeSectionMenu();
+      if (newSectionMenu.matches(":popover-open")) closeNewSectionMenu();
       if (entryJump.matches(":popover-open")) closeEntryJump();
       if (entryMenu.matches(":popover-open")) closeEntryMenu();
       if (entryPicker.matches(":popover-open")) closeEntryPicker();
+      if (state.textMenu) closeTextContextMenu();
+      if (state.inlineTagPicker) closeTagPicker();
+      if (state.linkPreview && !state.linkPreview.pinned) closeLinkPreview();
+      refreshPendingJump();
     },
     { passive: true },
   );
 
   window.addEventListener("resize", () => {
     if (sectionMenu.matches(":popover-open")) closeSectionMenu();
+    if (newSectionMenu.matches(":popover-open")) closeNewSectionMenu();
     if (entryJump.matches(":popover-open")) closeEntryJump();
     if (entryMenu.matches(":popover-open")) closeEntryMenu();
     if (entryPicker.matches(":popover-open")) closeEntryPicker();
+    closeTextContextMenu();
+    closeTagPicker();
+    closeLinkPreview();
+    refreshPendingJump();
+  });
+
+  linkSearchEl.addEventListener("input", renderLinkPicker);
+  linkSearchEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      const first = linkListEl.querySelector<HTMLButtonElement>(".link-row");
+      if (first) {
+        event.preventDefault();
+        first.click();
+      }
+      return;
+    }
+
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const rows = [...linkListEl.querySelectorAll<HTMLButtonElement>(".link-row")];
+      if (rows.length === 0) return;
+      event.preventDefault();
+      (event.key === "ArrowDown" ? rows[0] : rows[rows.length - 1]).focus();
+    }
+  });
+
+  linkCancelBtn.addEventListener("click", () => closeLinkDialog());
+  linkDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeLinkDialog();
+  });
+
+  linkPinBtn.addEventListener("click", () => {
+    const preview = state.linkPreview;
+    if (!preview) return;
+
+    preview.pinned = !preview.pinned;
+    linkPreview.classList.toggle("is-pinned", preview.pinned);
+    linkPinBtn.classList.toggle("is-pinned", preview.pinned);
+    linkPinBtn.setAttribute("aria-pressed", String(preview.pinned));
+    linkPinBtn.title = preview.pinned ? "取消固定" : "固定浮窗";
+    linkPreviewTitle.title = preview.pinned ? "拖动标题栏移动浮窗" : "";
+  });
+  linkPreview.addEventListener("pointerdown", (event) => {
+    const preview = state.linkPreview;
+    if (!preview?.pinned) return;
+
+    const target = event.target as Element | null;
+    if (!target?.closest(".link-preview__head")) return;
+    if (target.closest("button")) return;
+
+    const rect = linkPreview.getBoundingClientRect();
+    stopLinkPreviewDrag();
+    linkPreviewDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      left: rect.left,
+      top: rect.top,
+    };
+    linkPreview.classList.add("is-dragging");
+    event.preventDefault();
+    window.addEventListener("pointermove", moveLinkPreviewDrag);
+    window.addEventListener("pointerup", endLinkPreviewDrag);
+    window.addEventListener("pointercancel", endLinkPreviewDrag);
+  });
+  window.addEventListener("blur", stopLinkPreviewDrag);
+  linkCloseBtn.addEventListener("click", closeLinkPreview);
+  linkOpenBtn.addEventListener("click", () => {
+    const preview = state.linkPreview;
+    if (preview) jumpToSection(preview.sectionId);
+  });
+  linkPreview.addEventListener("mouseenter", clearLinkPreviewTimer);
+  linkPreview.addEventListener("mouseleave", scheduleLinkPreviewClose);
+
+  pendingJumpBtn.addEventListener("click", () => {
+    const target = pendingJumpTarget;
+    if (!target || !target.isConnected) {
+      refreshPendingJump();
+      return;
+    }
+
+    target.scrollIntoView({ block: "center", behavior: "smooth" });
+    target.classList.add("inline-tag--flash");
+    window.setTimeout(() => target.classList.remove("inline-tag--flash"), 1200);
+    refreshPendingJump();
+  });
+
+  inlineTagPickerEl.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-tag]");
+    if (!button) return;
+    const kind = button.dataset.tag;
+    if (kind) chooseTag(kind);
+  });
+
+  contextMenu.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      "[data-context-action]",
+    );
+    if (!button || button.disabled) return;
+    const action = button.dataset.contextAction;
+    if (!action) return;
+    void runTextContextAction(action);
+  });
+
+  boardEl.addEventListener("contextmenu", (event) => {
+    const target = event.target as Element | null;
+    const editorRoot = target?.closest<HTMLElement>(".rich-editor");
+    if (!editorRoot) return;
+
+    const editor = editorFromNode(editorRoot);
+    if (!editor) return;
+
+    event.preventDefault();
+    closeLinkPreview();
+
+    const selection = editor.getSelection();
+    const length = editor.getValue().text.length;
+    const link = target?.closest<HTMLElement>(".ref") ?? null;
+    const tag = target?.closest<HTMLElement>(".inline-tag") ?? null;
+
+    openTextContextMenu(event.clientX, event.clientY, {
+      editor,
+      start: selection?.start ?? length,
+      end: selection?.end ?? length,
+      link: link && editor.element.contains(link) ? link : null,
+      tag: tag && editor.element.contains(tag) ? tag : null,
+    });
+  });
+
+  boardEl.addEventListener("mouseover", (event) => {
+    if (!contextMenu.hidden || linkDialog.open) return;
+
+    const target = event.target as Element | null;
+    const link = target?.closest<HTMLElement>(".ref");
+    if (!link || !boardEl.contains(link)) return;
+
+    const sectionId = link.dataset.sectionId;
+    if (!sectionId) return;
+
+    clearLinkPreviewTimer();
+    if (state.linkPreview?.pinned) return;
+
+    if (state.linkPreview?.sectionId === sectionId) {
+      state.linkPreview.anchor = link;
+      positionLinkPreview(link);
+      return;
+    }
+
+    linkPreviewTimer = window.setTimeout(() => {
+      linkPreviewTimer = undefined;
+      showLinkPreview(sectionId, link);
+    }, 250);
+  });
+
+  boardEl.addEventListener("mouseout", (event) => {
+    const target = event.target as Element | null;
+    const link = target?.closest<HTMLElement>(".ref");
+    if (!link) return;
+
+    const related = event.relatedTarget as Node | null;
+    if (related && (link.contains(related) || linkPreview.contains(related))) return;
+    scheduleLinkPreviewClose();
+  });
+
+  boardEl.addEventListener("mousedown", (event) => {
+    const target = event.target as Element | null;
+    const link = target?.closest<HTMLElement>(".ref");
+    if (!link) return;
+
+    clearLinkPreviewTimer();
+    if (!state.linkPreview?.pinned) closeLinkPreview();
+  });
+
+  boardEl.addEventListener("input", () => {
+    if (state.linkPreview) closeLinkPreview();
+    refreshPendingJump();
+  });
+
+  boardEl.addEventListener("click", (event) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+
+    const target = event.target as Element | null;
+    const link = target?.closest<HTMLElement>(".ref");
+    if (!link) return;
+
+    const sectionId = link.dataset.sectionId;
+    if (!sectionId) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    jumpToSection(sectionId);
+  });
+
+  boardEl.addEventListener("dblclick", (event) => {
+    const target = event.target as Element | null;
+    const link = target?.closest<HTMLElement>(".ref");
+    if (!link) return;
+
+    const editor = editorFromNode(link);
+    if (!editor) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    clearLinkPreviewTimer();
+    closeLinkPreview();
+    editor.selectLink(link);
+  });
+
+  document.addEventListener("mousedown", (event) => {
+    const target = event.target as Node | null;
+    if (!target) return;
+
+    if (!contextMenu.hidden && !contextMenu.contains(target)) closeTextContextMenu();
+    if (!inlineTagPickerEl.hidden && !inlineTagPickerEl.contains(target)) closeTagPicker();
+
+    if (state.linkPreview && !linkPreview.contains(target)) {
+      const link = target instanceof Element ? target.closest<HTMLElement>(".ref") : null;
+      if (!link || link.dataset.sectionId !== state.linkPreview.sectionId) {
+        closeLinkPreview();
+      }
+    }
   });
 
   window.addEventListener("keydown", (event) => {
     if (screenArchive.hidden || !state.doc) return;
+    if (event.isComposing) return;
+
+    if (event.key === "Escape") {
+      closeTextContextMenu();
+      closeTagPicker();
+      closeLinkPreview();
+      return;
+    }
 
     const target = event.target as HTMLElement | null;
-    const typing = target !== null && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName);
+    const typing =
+      target !== null &&
+      (target.isContentEditable ||
+        target.closest("#format-toolbar") !== null ||
+        /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
     if (event.ctrlKey && (event.key === "o" || event.key === "O")) {
       event.preventDefault();
@@ -3303,7 +4528,7 @@ async function boot(): Promise<void> {
     void openStartupFile();
   }
 
-  aboutVersions.textContent = "存档格式 v2 · Tauri 2 · Vite 8 · TypeScript";
+  aboutVersions.textContent = "0.2.0 · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript";
 }
 
 void boot();

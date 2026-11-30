@@ -5,7 +5,7 @@
  * 每个条目取其中最新的一个；一条都还没出现的条目不出现在版面上。
  */
 
-import type { ArchiveDoc, Entry, Revision, Section, Stamp } from "./types.ts";
+import type { ArchiveDoc, Entry, Revision, Section, Stamp, TextSpan } from "./types.ts";
 import { compareStamps } from "./time.ts";
 
 export interface ProjectedEntry {
@@ -13,6 +13,8 @@ export interface ProjectedEntry {
   sectionId: string;
   title: string;
   body: string;
+  /** 当前版本正文的行内格式。 */
+  spans: TextSpan[];
   revisionId: string;
   /** 当前生效版本的 stamp。 */
   stamp: Stamp;
@@ -26,6 +28,20 @@ export interface ProjectedEntry {
 export interface ProjectedSection {
   section: Section;
   entries: ProjectedEntry[];
+}
+
+/** 标签写入时间点之后的任意时间点都显示为「待更新」。 */
+export function tagIsPending(tagAt: Stamp | undefined, at: Stamp): boolean {
+  return tagAt !== undefined && compareStamps(at, tagAt) > 0;
+}
+
+/** 当前时间点这条内容里是否有「待更新」标签。 */
+export function entryHasPendingTag(entry: ProjectedEntry, at: Stamp): boolean {
+  return entry.spans.some(
+    (span) =>
+      span.tag === "pending" ||
+      (span.tag === "temporary" && tagIsPending(span.tagAt, at)),
+  );
 }
 
 /** 取 stamp ≤ at 的最新版本；at 为 null 时取全链最新。 */
@@ -61,6 +77,7 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
       sectionId: entry.sectionId,
       title: revision.title,
       body: revision.body,
+      spans: revision.spans ?? [],
       revisionId: revision.id,
       stamp: revision.stamp,
       firstStamp: first ? first.stamp : revision.stamp,
@@ -95,11 +112,13 @@ export function entryHistory(entry: Entry): Revision[] {
   return [...entry.revisions].sort((a, b) => compareStamps(b.stamp, a.stamp));
 }
 
-/** 当前时间点被隐藏、但档案里仍然存在的条目（供「找回条目」列表）。 */
-export interface HiddenEntry {
+/** 当前时间点看不到、但档案里仍然存在的条目（供「找回条目」列表）。 */
+export interface RecoverableEntry {
   entryId: string;
   title: string;
-  hiddenStamp: Stamp;
+  /** hidden = 已经被隐藏版本盖住；future = 只是还没到首次出现的节点。 */
+  status: "hidden" | "future";
+  stamp: Stamp;
 }
 
 /** 最后一个可见版本（stamp ≤ at）。 */
@@ -115,30 +134,49 @@ function latestVisibleRevision(entry: Entry, at: Stamp | null): Revision | null 
 
 /**
  * 当前板块里「现在看不到，但整个时间线上存在」的条目。
- * 只列出在当前时间点已经被隐藏版本盖住的条目；还没出现的未来条目不在此列。
+ * 两种来源：
+ *  - hidden：当前时间点被隐藏版本盖住；
+ *  - future：条目首次出现在更晚的时间点（创建在未来的条目，之前视为隐藏/未出现）。
  */
-export function hiddenEntriesAt(
+export function recoverableEntriesAt(
   doc: ArchiveDoc,
   sectionId: string,
   at: Stamp,
-): HiddenEntry[] {
+): RecoverableEntry[] {
   const order = new Map<string, number>();
   doc.entries.forEach((entry, index) => order.set(entry.id, index));
 
-  const result: HiddenEntry[] = [];
+  const result: RecoverableEntry[] = [];
   for (const entry of doc.entries) {
     if (entry.sectionId !== sectionId) continue;
 
     const revision = revisionAt(entry, at);
-    if (!revision?.removed) continue;
 
+    if (!revision) {
+      // 还没到首次出现：同样视为当前时间点不可见，可以提前找回。
+      const source =
+        entry.revisions.find((item) => !item.removed) ?? entry.revisions[0];
+      if (!source) continue;
+      result.push({
+        entryId: entry.id,
+        title: source.title.trim() || "（空标题）",
+        status: "future",
+        stamp: entry.revisions[0].stamp,
+      });
+      continue;
+    }
+
+    if (!revision.removed) continue;
+
+    // 已经被隐藏：优先用隐藏时保留下来的内容，老存档没有内容就退回可见版本。
     let source = revision.title || revision.body ? revision : latestVisibleRevision(entry, at);
     source ??= entry.revisions.find((item) => !item.removed) ?? revision;
 
     result.push({
       entryId: entry.id,
       title: (source?.title ?? "").trim() || "（空标题）",
-      hiddenStamp: revision.stamp,
+      status: "hidden",
+      stamp: revision.stamp,
     });
   }
 

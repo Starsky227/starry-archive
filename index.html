@@ -83,8 +83,7 @@
         <h1 id="archive-title" class="topbar__title"></h1>
         <span id="archive-units" class="badge"></span>
         <div class="topbar__spacer"></div>
-        <button id="btn-add-section" class="btn btn--primary" type="button" title="新建一个空白板块">＋ 板块</button>
-        <button id="btn-import-section" class="btn" type="button" title="从 Word 导入为新板块">导入</button>
+        <button id="btn-add-section" class="btn btn--primary" type="button" title="新建板块：空白或从 Word 导入">＋ 板块</button>
         <button id="btn-save-archive" class="btn" type="button" title="保存整个档案库">保存</button>
       </header>
 
@@ -189,10 +188,87 @@
         <button id="about-close" class="btn btn--primary" type="button">知道了</button>
       </div>
     </dialog>
+    <!-- ========== 文字格式工具栏 ========== -->
+    <div id="format-toolbar" class="format-toolbar" role="toolbar" aria-label="文字格式" hidden>
+      <button type="button" data-format="bold" title="加粗（Ctrl+B）" aria-label="加粗">B</button>
+      <button type="button" data-format="italic" title="斜体（Ctrl+I）" aria-label="斜体"><i>I</i></button>
+      <button type="button" data-format="underline" title="下划线（Ctrl+U）" aria-label="下划线"><u>U</u></button>
+      <button type="button" data-format="strike" title="删除线（Ctrl+Shift+X）" aria-label="删除线"><s>S</s></button>
+      <span class="format-toolbar__sep" aria-hidden="true"></span>
+      <button type="button" data-format="clear" title="清除格式" aria-label="清除格式">清除</button>
+    </div>
+
+    <!-- ========== 插入标签浮窗 ========== -->
+    <div id="tag-picker" class="tag-picker" hidden>
+      <div class="tag-picker__title">插入标签</div>
+      <button class="tag-picker__item" type="button" data-tag="temporary">
+        <span class="inline-tag inline-tag--temporary">临时</span>
+        <span class="tag-picker__hint">下一个时间点及之后显示为待更新</span>
+      </button>
+      <button class="tag-picker__item" type="button" data-tag="pending">
+        <span class="inline-tag inline-tag--pending">待更新</span>
+        <span class="tag-picker__hint">插入后一直显示为待更新</span>
+      </button>
+    </div>
+
+    <!-- ========== 待更新快速跳转 ========== -->
+    <button id="pending-jump" class="pending-jump" type="button" hidden>待更新 ↓</button>
+
+    <!-- ========== 右键菜单 ========== -->
+    <div id="context-menu" class="context-menu" role="menu" aria-label="文本操作" hidden></div>
+
+    <!-- ========== 引用板块选择 ========== -->
+    <dialog id="link-dialog" class="dialog dialog--wide">
+      <div class="form">
+        <h2 id="link-dialog-title" class="dialog__title">引用板块</h2>
+        <input
+          id="link-search"
+          class="input"
+          type="search"
+          placeholder="搜索板块名或标签"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="搜索板块"
+        />
+        <div id="link-tag-filter" class="link-tag-filter" aria-label="按标签筛选"></div>
+        <ul id="link-list" class="link-list"></ul>
+        <div class="dialog__actions">
+          <span id="link-count" class="muted"></span>
+          <div class="spacer"></div>
+          <button id="link-cancel" class="btn" type="button">取消</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- ========== 板块浮窗 ========== -->
+    <div id="link-preview" class="link-preview" role="dialog" aria-label="板块预览" hidden>
+      <div class="link-preview__head">
+        <span class="link-preview__grip" aria-hidden="true">⠿</span>
+        <h3 id="link-preview-title" class="link-preview__title"></h3>
+        <div class="link-preview__actions">
+          <button id="link-pin" class="icon-btn link-preview__pin" type="button" title="固定浮窗" aria-label="固定浮窗" aria-pressed="false">📌</button>
+          <button id="link-close" class="icon-btn" type="button" title="关闭" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div id="link-preview-tags" class="link-preview__tags"></div>
+      <div id="link-preview-body" class="link-preview__body"></div>
+      <div class="link-preview__foot">
+        <button id="link-open" class="btn btn--primary" type="button">打开板块</button>
+      </div>
+    </div>
+
     <!-- ========== 板块操作菜单 ========== -->
+    <!-- ========== 新建板块菜单 ========== -->
+    <div id="new-section-menu" class="section-menu new-section-menu" popover role="menu" aria-label="新建板块">
+      <button type="button" data-new-section-action="blank">新建空白板块</button>
+      <button type="button" data-new-section-action="import">从 Word 导入为新板块…</button>
+    </div>
+
+    <!-- ========== 板块三点菜单 ========== -->
     <div id="section-menu" class="section-menu" popover role="menu" aria-label="板块操作">
-      <button type="button" data-section-action="import">导入 Word…</button>
+      <button type="button" data-section-action="import">导入 Word 到当前板块…</button>
       <button type="button" data-section-action="export">导出 Word…</button>
+      <button type="button" data-section-action="clear-keyframes">清除板块当前关键帧…</button>
       <div class="section-menu__sep"></div>
       <button type="button" data-section-action="delete" class="is-danger">删除板块</button>
     </div>
@@ -213,7 +289,7 @@
 
     <!-- ========== 找回隐藏条目 ========== -->
     <div id="entry-picker" class="entry-picker" popover role="dialog" aria-label="找回条目">
-      <p class="entry-picker__hint">找回当前时间点隐藏的条目</p>
+      <p class="entry-picker__hint">找回当前时间点没有、但时间线上存在的条目</p>
       <ul id="entry-picker-list" class="entry-picker__list"></ul>
     </div>
 

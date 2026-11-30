@@ -1,7 +1,8 @@
 /** 改档案：全部是纯函数，返回新的 doc，方便以后接撤销/重做。 */
 
-import type { ArchiveDoc, Entry, Revision, Section, Stamp, TimeUnit } from "./types.ts";
+import type { ArchiveDoc, Entry, Revision, Section, Stamp, TextSpan, TimeUnit } from "./types.ts";
 import { compareStamps, sameStamp } from "./time.ts";
+import { normalizeSpans } from "./marks.ts";
 
 /** 新建板块的默认名与默认备注（板块不随时间线变化）。 */
 export const NEW_SECTION_NAME = "新板块";
@@ -30,7 +31,7 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
 export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 2,
+    version: 3,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
@@ -63,14 +64,17 @@ export function renameArchive(doc: ArchiveDoc, name: string): ArchiveDoc {
 
 export function addSection(
   doc: ArchiveDoc,
-  input: { name: string; tags: string[]; note?: string },
+  input: { name: string; tags: string[]; note?: string; noteSpans?: TextSpan[] },
 ): ArchiveDoc {
+  const note = input.note ?? NEW_SECTION_NOTE;
   const section: Section = {
     id: newId("sec"),
     name: input.name.trim() || NEW_SECTION_NAME,
     tags: input.tags,
-    note: input.note ?? NEW_SECTION_NOTE,
+    note,
   };
+  const noteSpans = normalizeSpans(note.length, input.noteSpans);
+  if (noteSpans.length > 0) section.noteSpans = noteSpans;
   return touch({
     ...doc,
     meta: { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, section.tags) },
@@ -81,7 +85,7 @@ export function addSection(
 export function updateSection(
   doc: ArchiveDoc,
   sectionId: string,
-  patch: Partial<Pick<Section, "name" | "tags" | "note">>,
+  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans">>,
 ): ArchiveDoc {
   const meta = patch.tags
     ? { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, patch.tags) }
@@ -89,9 +93,21 @@ export function updateSection(
   return touch({
     ...doc,
     meta,
-    sections: doc.sections.map((section) =>
-      section.id === sectionId ? { ...section, ...patch } : section,
-    ),
+    sections: doc.sections.map((section) => {
+      if (section.id !== sectionId) return section;
+
+      const next: Section = { ...section, ...patch };
+      // 备注文本变了但没带新的格式：旧区间已经失效，必须清掉，不能让它错位。
+      if (patch.note !== undefined || patch.noteSpans !== undefined) {
+        const spans = normalizeSpans(
+          next.note.length,
+          patch.noteSpans ?? (patch.note !== undefined ? [] : next.noteSpans),
+        );
+        if (spans.length > 0) next.noteSpans = spans;
+        else delete next.noteSpans;
+      }
+      return next;
+    }),
   });
 }
 
@@ -175,6 +191,8 @@ export function reorderSectionEntries(
 export interface RevisionInput {
   title: string;
   body: string;
+  /** 正文行内格式；缺省视为纯文本。 */
+  spans?: TextSpan[];
 }
 
 /** 新建条目，并在指定时间点写入第一个版本。 */
@@ -184,19 +202,21 @@ export function addEntry(
   stamp: Stamp,
   input: RevisionInput,
 ): { doc: ArchiveDoc; entryId: string } {
+  const revision: Revision = {
+    id: newId("rev"),
+    stamp: [...stamp],
+    at: Date.now(),
+    title: input.title,
+    body: input.body,
+    removed: false,
+  };
+  const spans = normalizeSpans(input.body.length, input.spans);
+  if (spans.length > 0) revision.spans = spans;
+
   const entry: Entry = {
     id: newId("ent"),
     sectionId,
-    revisions: [
-      {
-        id: newId("rev"),
-        stamp: [...stamp],
-        at: Date.now(),
-        title: input.title,
-        body: input.body,
-        removed: false,
-      },
-    ],
+    revisions: [revision],
   };
   return { doc: touch({ ...doc, entries: [...doc.entries, entry] }), entryId: entry.id };
 }
@@ -226,6 +246,8 @@ export function saveRevision(
         body: input.body,
         removed: false,
       };
+      const spans = normalizeSpans(input.body.length, input.spans);
+      if (spans.length > 0) next.spans = spans;
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -270,6 +292,9 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
         body: source?.body ?? "",
         removed: true,
       };
+      if (source?.spans && source.spans.length > 0) {
+        next.spans = normalizeSpans(next.body.length, source.spans);
+      }
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -340,6 +365,7 @@ export function restoreEntryAt(
   return saveRevision(doc, entryId, stamp, {
     title: source.title,
     body: source.body,
+    spans: source.spans,
   });
 }
 
