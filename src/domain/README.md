@@ -20,18 +20,16 @@
 | `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
 | `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
 | `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
-| `Section` | `{ id, name, tags, note, folderId?, noteSpans? }` | 板块只有一种，没有 `kind`；`folderId` 缺省表示未分组；**不参与时间旅行**；`noteSpans` 为空时省略 |
-| `SectionFolder` | `{ id, name }` | 侧栏文件夹（单层）；不参与时间旅行 |
+| `Section` | `{ id, name, tags, note, updatedAt?, noteSpans? }` | 板块只有一种，没有 `kind`；`updatedAt` 是最后编辑的现实时间，用于侧栏倒序（旧存档可缺省）；**不参与时间旅行**；`noteSpans` 为空时省略 |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
 | `Revision` | `{ id, stamp, at, title, body, spans?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容；`spans` 为空时省略 |
-| `ArchiveDoc` | `{ version: 3, meta, folders, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级 |
+| `ArchiveDoc` | `{ version: 3, meta, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
 
 `ArchiveSummary` 是档案库列表用的轻量摘要，不属于存档内容。
 
 模型里有两个**有序数组**，语义不同，改动时别混：
 
-- `doc.folders` 的顺序 = 侧栏文件夹的显示顺序；
-- `doc.sections` 的顺序 = 侧栏「板块列表」里各分组内的顺序（文件夹内/未分组内各自保持）；
+- `doc.sections` 的数组顺序是原始/创建顺序；侧栏和版面显示时按 `Section.updatedAt` 倒序（缺省 0 的旧存档保持原顺序）；
 - `doc.entries` 的顺序 = 板块内条目的显示顺序（拖动排序改的就是它，不写进版本/时间点）。
 
 ## marks.ts —— 行内格式区间
@@ -104,12 +102,12 @@
 | 函数 | 作用 |
 | --- | --- |
 | `revisionAt(entry, at)` | 取 `stamp <= at` 的最新版本；`at = null` 取全链最新 |
-| `projectSections(doc, at)` | 版面数据：按板块分组，附带 `hasNewer`、`revisionCount`、`firstStamp` |
+| `projectSections(doc, at)` | 版面数据：按 `Section.updatedAt` 倒序排列板块，附带 `hasNewer`、`revisionCount`、`firstStamp` |
 | `keyframeStamps(doc)` | 时间轴上所有关键帧（有写入的时间点），升序去重 |
 | `tagIsPending(tagAt, at)` | 游标严格晚于标签写入时间点时视为「待更新」 |
 | `entryHasPendingTag(entry, at)` | 条目在当前时间点是否有待更新标签（侧栏圆点/跳转按钮用） |
 | `entryHistory(entry)` | 某条目的完整版本历史，新的在前 |
-| `hiddenEntriesAt(doc, sectionId, at)` | 当前时间点被隐藏、但档案里仍存在的条目（供「找回条目」） |
+| `recoverableEntriesAt(doc, sectionId, at)` | 当前时间点看不到、但整个时间线上存在的条目（隐藏/尚未出现，供「找回条目」） |
 | `sectionMatchesTags(section, tags)` | 多选标签是**与**：必须同时命中全部标签；空筛选全通过 |
 | `collectTags(doc)` | 正在被板块使用的标签 + 使用次数（侧栏「全部标签」用） |
 | `knownTags(doc)` | 标签池 ∪ 置顶 ∪ 板块标签（**含闲置标签**，标签选择浮层用） |
@@ -133,23 +131,11 @@
 | 函数 | 语义 |
 | --- | --- |
 | `addSection(doc, {name, tags, note, noteSpans?})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池；`noteSpans` 会按备注长度归一 |
-| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
+| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式，并更新 `Section.updatedAt`；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
-| `moveSection(doc, id, delta)` | 侧栏顺序上下移动 |
-| `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位 |
+| `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位；同时更新板块 `updatedAt` |
 
 `addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
-
-### 文件夹
-
-| 函数 | 语义 |
-| --- | --- |
-| `addFolder(doc, name)` | 追加文件夹；空名字用「新文件夹」 |
-| `renameFolder(doc, folderId, name)` | 改名；空名字用「新文件夹」 |
-| `removeFolder(doc, folderId)` | 删文件夹；成员板块只清掉 `folderId`，回到未分组，不会被删 |
-| `moveSectionToFolder(doc, sectionId, folderId \| null)` | 把板块放进文件夹；`null`/无效 id 都视为移出到未分组；已在目标里则原样返回 |
-
-文件夹是单层的，不参与时间旅行；侧栏在筛选时只改变显示顺序和高亮，不改变 `doc` 里的顺序或归属。
 
 ### 条目与版本
 
@@ -171,7 +157,7 @@
 - `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
   - 必须是 JSON 对象且 `version` 是 2 或 3、`meta.id` 是字符串，否则返回 `null`；v2 读入后统一升级为 v3；
   - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
-  - `folders` 缺 `id` 的项丢弃、重复 id 只留第一个、空名字补「新文件夹」；`section.folderId` 指向不存在的文件夹时降级为未分组；
+  - 旧的 `folders`/`section.folderId` 字段直接忽略（文件夹功能已移除），不影响旧 v2/v3 存档读入；
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
   - `spans` / `noteSpans` 缺失或损坏时按 `normalizeSpans()` 裁剪；空数组不写回对象（保持旧存档的干净形状）；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
