@@ -6,6 +6,11 @@
 >
 > 设计目标见仓库里的 `星空档案馆软件规划.txt`。
 
+## 下载与安装
+
+- **只想用软件**：去 [GitHub Releases](https://github.com/Starsky227/starry-archive/releases/latest) 下载安装包，一步步的图文式说明见 [docs/install.md](docs/install.md)（安装版 / 便携版怎么选、怎么装、打不开怎么办）。
+- **想改代码**：全新 Windows 电脑从零配置的完整流程见 [docs/setup.md](docs/setup.md)（版本要求、VS Build Tools、Rust、常见故障）。
+
 ## 一分钟了解
 
 - **档案**：可以建很多份，每份有自己的时间格式（真实日期、页码、时长……）。
@@ -121,7 +126,7 @@
 | `scripts/` | 构建脚本 | 把编译产物放到工作区外再转调 Tauri CLI | [scripts/README.md](scripts/README.md) |
 | `index.html` | 页面结构 | 菜单栏、两个屏幕、4 个 dialog、7 个 popover，以及格式工具条、右键菜单、板块预览 | [src/README.md](src/README.md#界面组件清单) |
 
-项目说明：本 README（功能与使用）、[TODO.md](TODO.md)（进度与计划）、[CHANGELOG.md](CHANGELOG.md)（发布记录）、[NOTES.md](NOTES.md)（开发环境与踩坑）。
+项目说明：本 README（功能与使用）、[docs/install.md](docs/install.md)（下载安装）、[docs/setup.md](docs/setup.md)（开发环境搭建）、[TODO.md](TODO.md)（进度与计划）、[CHANGELOG.md](CHANGELOG.md)（发布记录）、[NOTES.md](NOTES.md)（开发环境与踩坑）。
 
 ## 界面组件一览
 
@@ -211,6 +216,8 @@ npm run app:build      # 打包；加 --bundles nsis 只出 Windows 安装包
 ```
 
 `app:dev` / `app:build` 会把 `CARGO_TARGET_DIR` 指到 `%LOCALAPPDATA%\StarryArchive\target`。这不是洁癖：放在工作区目录里的 exe 启动时 WebView2 会初始化失败（详见 `NOTES.md` 里的记录），所以必须走这两个包装脚本。
+
+**全新机器第一次配置**（装 Git / Node / Rust / VS Build Tools、版本对照、故障排查）见 [docs/setup.md](docs/setup.md)。
 
 ## 发布
 
