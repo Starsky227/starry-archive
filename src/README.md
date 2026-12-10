@@ -107,7 +107,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | --- | --- |
 | 置顶标签 `#pinned-tags` | 已选未置顶的标签临时排最前 + 真正置顶的标签；chip 点击切筛选，`Ctrl+点击` 切置顶；☆/★ 普通点击不动作 |
 | 全部标签 `#tags-popover` | 原生 popover，左上角对准按钮右上角、宽度=侧栏宽、向右展开；空查询按 `Intl.Collator("zh-Hans-CN")` 拼音排序，搜索为「包含 + 子序列」模糊匹配；点标签加入/移出筛选且不关浮层 |
-| 快速跳转 `#section-list` | 当前板块选择列表（含每个板块在当前时间点的条目数）；筛选时只列匹配板块 |
+| 板块列表 `#section-list` | 标题旁 `📁＋` 新建文件夹；文件夹在前、未分组在后。文件夹单击展开/收起（箭头即时切换）、双击改名、悬停 `×` 删除（成员回到未分组）；板块行可拖到文件夹头/「未分组」区。筛选时命中文件夹与板块置顶并高亮，未命中的仍显示、只是不高亮 |
 
 ### 对话框（`<dialog>`）
 
@@ -226,5 +226,5 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - 文档改写只调 `domain/mutations.ts`，本层不手改 `ArchiveDoc` 字段。
 - 富文本正文只读写 `{ text, spans }`：编辑器内部可以有 `<strong>/<em>/<u>/<s>`、`.ref` 链接壳和 `.inline-tag` 标签壳，但进入模型前必须先过 `normalizeSpans()`；不要把 HTML 写进 `Revision.body`。链接目标只存 `sectionId`，标签只存 `tagAt`，显示文字/标签文字都不进正文。
 - 行内标签是零长度 `TextSpan`（`start === end`），不要把它当文字插入 `body`；`tagAt` 用当前游标，`temporary` 的状态由游标比较派生，`pending` 一直显示待更新，不往存档写状态。
-- 结构变化（关键帧、板块列表）走 `renderArchive()`，纯内容/游标变化走 `renderView()`。
+- 结构变化（关键帧、板块列表）走 `renderArchive()`，纯内容/游标变化走 `renderView()`；只影响侧栏的文件夹展开/改名/拖拽走 `renderSidebarOnly()`（不重建版面，避免打断编辑焦点）。
 - 关窗流程必须 `preventDefault()` → 确认/落盘 → `destroy()`；`destroy()` 失败退回 `close()`。

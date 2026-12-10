@@ -5,7 +5,14 @@
  * 认不出结构就整份丢弃（返回 null），认得出但字段缺失就给默认值。
  */
 
-import type { ArchiveDoc, Entry, Revision, Section, TextSpan, TimeUnit } from "./types.ts";
+import type {
+  ArchiveDoc,
+  Entry,
+  Revision,
+  Section,
+  TextSpan,
+  TimeUnit,
+} from "./types.ts";
 import { defaultUnits } from "./time.ts";
 import { normalizeSpans } from "./marks.ts";
 
@@ -90,6 +97,9 @@ function toSections(raw: unknown): Section[] {
       tags: toStringArray(record.tags),
       note,
     };
+    if (typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)) {
+      section.updatedAt = record.updatedAt;
+    }
     if (noteSpans.length > 0) section.noteSpans = noteSpans;
     return [section];
   });

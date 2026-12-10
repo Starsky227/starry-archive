@@ -1,6 +1,14 @@
 /** 改档案：全部是纯函数，返回新的 doc，方便以后接撤销/重做。 */
 
-import type { ArchiveDoc, Entry, Revision, Section, Stamp, TextSpan, TimeUnit } from "./types.ts";
+import type {
+  ArchiveDoc,
+  Entry,
+  Revision,
+  Section,
+  Stamp,
+  TextSpan,
+  TimeUnit,
+} from "./types.ts";
 import { compareStamps, sameStamp } from "./time.ts";
 import { normalizeSpans } from "./marks.ts";
 
@@ -18,6 +26,17 @@ export function newId(prefix: string): string {
 
 function touch(doc: ArchiveDoc): ArchiveDoc {
   return { ...doc, meta: { ...doc.meta, updatedAt: Date.now() } };
+}
+
+/** 更新某个板块的「最后编辑」时间；侧栏按这个时间倒序排列。 */
+function withSectionUpdated(
+  sections: readonly Section[],
+  sectionId: string,
+  at: number,
+): Section[] {
+  return sections.map((section) =>
+    section.id === sectionId ? { ...section, updatedAt: at } : section,
+  );
 }
 
 /** 把标签并进标签池：去重，并保持标签第一次出现的顺序。 */
@@ -72,6 +91,7 @@ export function addSection(
     name: input.name.trim() || NEW_SECTION_NAME,
     tags: input.tags,
     note,
+    updatedAt: Date.now(),
   };
   const noteSpans = normalizeSpans(note.length, input.noteSpans);
   if (noteSpans.length > 0) section.noteSpans = noteSpans;
@@ -96,7 +116,7 @@ export function updateSection(
     sections: doc.sections.map((section) => {
       if (section.id !== sectionId) return section;
 
-      const next: Section = { ...section, ...patch };
+      const next: Section = { ...section, ...patch, updatedAt: Date.now() };
       // 备注文本变了但没带新的格式：旧区间已经失效，必须清掉，不能让它错位。
       if (patch.note !== undefined || patch.noteSpans !== undefined) {
         const spans = normalizeSpans(
@@ -139,17 +159,6 @@ export function pruneIdleTags(doc: ArchiveDoc): ArchiveDoc {
   });
 }
 
-export function moveSection(doc: ArchiveDoc, sectionId: string, delta: number): ArchiveDoc {
-  const index = doc.sections.findIndex((section) => section.id === sectionId);
-  const target = index + delta;
-  if (index < 0 || target < 0 || target >= doc.sections.length) return doc;
-
-  const next = [...doc.sections];
-  const [moved] = next.splice(index, 1);
-  next.splice(target, 0, moved);
-  return touch({ ...doc, sections: next });
-}
-
 /**
  * 手动调整板块内条目的顺序。
  *
@@ -183,7 +192,11 @@ export function reorderSectionEntries(
     entry.sectionId === sectionId ? nextSectionEntries[sectionIndex++] : entry,
   );
 
-  return touch({ ...doc, entries });
+  return touch({
+    ...doc,
+    sections: withSectionUpdated(doc.sections, sectionId, Date.now()),
+    entries,
+  });
 }
 
 /* ---------- 条目 ---------- */
@@ -218,7 +231,15 @@ export function addEntry(
     sectionId,
     revisions: [revision],
   };
-  return { doc: touch({ ...doc, entries: [...doc.entries, entry] }), entryId: entry.id };
+  const now = Date.now();
+  return {
+    doc: touch({
+      ...doc,
+      sections: withSectionUpdated(doc.sections, sectionId, now),
+      entries: [...doc.entries, entry],
+    }),
+    entryId: entry.id,
+  };
 }
 
 /**
@@ -231,8 +252,13 @@ export function saveRevision(
   stamp: Stamp,
   input: RevisionInput,
 ): ArchiveDoc {
+  const target = doc.entries.find((entry) => entry.id === entryId);
+  const now = Date.now();
   return touch({
     ...doc,
+    sections: target
+      ? withSectionUpdated(doc.sections, target.sectionId, now)
+      : doc.sections,
     entries: doc.entries.map((entry) => {
       if (entry.id !== entryId) return entry;
 
@@ -241,7 +267,7 @@ export function saveRevision(
       const next: Revision = {
         id: existing >= 0 ? revisions[existing].id : newId("rev"),
         stamp: [...stamp],
-        at: Date.now(),
+        at: now,
         title: input.title,
         body: input.body,
         removed: false,
@@ -261,8 +287,13 @@ export function saveRevision(
 
 /** 在某个时间点起隐藏条目（仍保留历史与内容，之后可以「找回」）。 */
 export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): ArchiveDoc {
+  const target = doc.entries.find((entry) => entry.id === entryId);
+  const now = Date.now();
   return touch({
     ...doc,
+    sections: target
+      ? withSectionUpdated(doc.sections, target.sectionId, now)
+      : doc.sections,
     entries: doc.entries.map((entry) => {
       if (entry.id !== entryId) return entry;
 
@@ -287,7 +318,7 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
       const next: Revision = {
         id: current?.id ?? newId("rev"),
         stamp: [...stamp],
-        at: Date.now(),
+        at: now,
         title: source?.title ?? "",
         body: source?.body ?? "",
         removed: true,
@@ -329,7 +360,11 @@ export function deleteRevisionAt(
     if (revisions.length > 0) entries.push({ ...item, revisions });
   }
 
-  return touch({ ...doc, entries });
+  return touch({
+    ...doc,
+    sections: withSectionUpdated(doc.sections, entry.sectionId, Date.now()),
+    entries,
+  });
 }
 
 /**
@@ -371,7 +406,13 @@ export function restoreEntryAt(
 
 /** 彻底删除条目（不保留历史，用于误建条目）。 */
 export function deleteEntryForever(doc: ArchiveDoc, entryId: string): ArchiveDoc {
-  return touch({ ...doc, entries: doc.entries.filter((entry) => entry.id !== entryId) });
+  const entry = doc.entries.find((item) => item.id === entryId);
+  if (!entry) return doc;
+  return touch({
+    ...doc,
+    sections: withSectionUpdated(doc.sections, entry.sectionId, Date.now()),
+    entries: doc.entries.filter((item) => item.id !== entryId),
+  });
 }
 
 export function findEntry(doc: ArchiveDoc, entryId: string): Entry | undefined {

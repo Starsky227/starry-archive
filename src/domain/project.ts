@@ -86,7 +86,14 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
     });
   }
 
-  return doc.sections.map((section) => ({
+  const orderedSections = doc.sections.map((section, index) => ({ section, index }));
+  // 默认按最后编辑时间倒序；旧存档没有 updatedAt，稳定地保持原数组顺序。
+  orderedSections.sort(
+    (a, b) =>
+      (b.section.updatedAt ?? 0) - (a.section.updatedAt ?? 0) || a.index - b.index,
+  );
+
+  return orderedSections.map(({ section }) => ({
     section,
     // 版面顺序 = doc.entries 里的顺序；拖动排序就是改这个数组
     entries: (buckets.get(section.id) ?? []).sort(

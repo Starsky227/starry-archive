@@ -58,6 +58,8 @@ export interface Section {
   name: string;
   tags: string[];
   note: string;
+  /** 最后一次编辑的现实时间（毫秒），用于侧栏默认按最近编辑排序；旧存档可缺省。 */
+  updatedAt?: number;
   /** 板块备注里的行内格式；为空时省略。 */
   noteSpans?: TextSpan[];
 }

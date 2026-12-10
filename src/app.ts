@@ -55,7 +55,14 @@ import {
   formatStamp,
   sameStamp,
 } from "./domain/time.ts";
-import type { ArchiveDoc, Entry, Section, Stamp, TextSpan, TimeUnit } from "./domain/types.ts";
+import type {
+  ArchiveDoc,
+  Entry,
+  Section,
+  Stamp,
+  TextSpan,
+  TimeUnit,
+} from "./domain/types.ts";
 import {
   createRichTextEditor,
   editorFromNode,
@@ -117,6 +124,7 @@ const btnFit = must<HTMLButtonElement>("#btn-fit");
 const pinnedTagsEl = must<HTMLElement>("#pinned-tags");
 const btnAllTags = must<HTMLButtonElement>("#btn-all-tags");
 const sectionListEl = must<HTMLUListElement>("#section-list");
+const sectionSearchEl = must<HTMLInputElement>("#section-search");
 const boardEl = must<HTMLElement>("#board");
 
 const archiveDialog = must<HTMLDialogElement>("#archive-dialog");
@@ -239,6 +247,8 @@ interface State {
   activeSectionId: string | null;
   /** 选中的标签（可多选）；板块必须同时具备全部选中标签才算命中。 */
   tagFilter: string[];
+  /** 板块搜索框内容。 */
+  sectionQuery: string;
   unitDraft: TimeUnit[];
   drafts: EntryDraft[];
   /** 正在给哪个板块挑标签；trigger 用于给浮层定位。 */
@@ -272,6 +282,7 @@ const state: State = {
   cursor: [1, 1, 1],
   activeSectionId: null,
   tagFilter: [],
+  sectionQuery: "",
   unitDraft: defaultUnits(),
   drafts: [],
   tagPicker: null,
@@ -286,6 +297,9 @@ const state: State = {
   textMenu: null,
   inlineTagPicker: null,
 };
+
+/** 正在拖拽的板块 id（HTML5 DnD 的 dragover 阶段读不到 dataTransfer）。 */
+let draggingSectionId: string | null = null;
 
 const timeline = new Timeline(
   {
@@ -589,6 +603,8 @@ async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promi
   state.externalPath = externalPath;
   state.activeSectionId = null;
   state.tagFilter = [];
+  state.sectionQuery = "";
+  sectionSearchEl.value = "";
   state.drafts = [];
   state.entryJump = null;
   state.entryMenu = null;
@@ -599,6 +615,10 @@ async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promi
   state.linkPreview = null;
   state.textMenu = null;
   state.cursor = initialCursor(doc);
+
+  draggingSectionId = null;
+  document.body.classList.remove("is-section-dragging");
+  boardEl.classList.remove("is-section-drop-target");
 
   closeLinkDialog(false);
   closeTextContextMenu();
@@ -709,7 +729,8 @@ function matchesFilter(section: Section): boolean {
 }
 
 function toggleTagFilter(tag: string): void {
-  state.tagFilter = state.tagFilter.includes(tag)
+  const selected = state.tagFilter.includes(tag);
+  state.tagFilter = selected
     ? state.tagFilter.filter((item) => item !== tag)
     : [...state.tagFilter, tag];
 }
@@ -775,47 +796,119 @@ function renderSidebar(doc: ArchiveDoc, projected: ProjectedSection[]): void {
     pinnedTagsEl.append(chip);
   }
 
+  renderSectionList(projected);
+}
+
+/* ---------- 板块列表 ---------- */
+
+function renderSidebarOnly(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  renderSidebar(doc, projectSections(doc, state.cursor));
+}
+
+function sectionMatchesQuery(section: Section, query: string): boolean {
+  if (!query) return true;
+  return (
+    section.name.toLocaleLowerCase().includes(query) ||
+    section.tags.some((tag) => tag.toLocaleLowerCase().includes(query))
+  );
+}
+
+function renderSectionList(projected: ProjectedSection[]): void {
   sectionListEl.replaceChildren();
-  const listed =
-    state.tagFilter.length > 0
-      ? projected.filter((item) => matchesFilter(item.section))
-      : projected;
+  const query = state.sectionQuery.trim().toLocaleLowerCase();
+  const filterActive = state.tagFilter.length > 0;
+
+  let listed = query
+    ? projected.filter((item) => sectionMatchesQuery(item.section, query))
+    : projected;
+
+  // 标签筛选只影响排序和高亮，不隐藏板块；同组内仍按最近编辑排序。
+  if (filterActive) {
+    listed = [...listed].sort(
+      (a, b) => Number(matchesFilter(b.section)) - Number(matchesFilter(a.section)),
+    );
+  }
+
+  if (projected.length === 0) {
+    const item = document.createElement("li");
+    item.className = "muted";
+    item.textContent = "还没有板块";
+    sectionListEl.append(item);
+    return;
+  }
 
   if (listed.length === 0) {
     const item = document.createElement("li");
     item.className = "muted";
-    item.textContent =
-      projected.length === 0 ? "还没有板块" : "当前筛选下没有板块";
+    item.textContent = query ? "没有匹配的板块" : "还没有板块";
     sectionListEl.append(item);
     return;
   }
 
   for (const item of listed) {
-    const li = document.createElement("li");
-    li.className = "section-link";
-    li.dataset.sectionId = item.section.id;
-    if (state.activeSectionId === item.section.id) li.classList.add("is-active");
-
-    const name = document.createElement("span");
-    name.className = "section-link__name";
-    name.textContent = item.section.name;
-
-    const count = document.createElement("span");
-    count.className = "section-link__count";
-    count.textContent = String(item.entries.length);
-
-    const hasPending = item.entries.some((entry) => entryHasPendingTag(entry, state.cursor));
-    const label = document.createElement("span");
-    label.className = "section-link__label";
-    label.append(name);
-    if (hasPending) label.append(pendingDot());
-
-    li.append(label, count);
-    li.addEventListener("click", () => selectSection(item.section.id));
-    sectionListEl.append(li);
+    sectionListEl.append(
+      sectionRow(item, filterActive && matchesFilter(item.section)),
+    );
   }
 }
 
+function sectionRow(item: ProjectedSection, highlighted: boolean): HTMLLIElement {
+  const li = document.createElement("li");
+  li.className = "section-link";
+  li.dataset.sectionId = item.section.id;
+  li.draggable = true;
+  li.tabIndex = 0;
+  li.setAttribute("role", "button");
+  li.title = "拖到右侧版面打开；Enter 打开";
+  if (state.activeSectionId === item.section.id) li.classList.add("is-active");
+  if (highlighted) li.classList.add("is-matched");
+
+  const name = document.createElement("span");
+  name.className = "section-link__name";
+  name.textContent = item.section.name;
+
+  const count = document.createElement("span");
+  count.className = "section-link__count";
+  count.textContent = String(item.entries.length);
+
+  const hasPending = item.entries.some((entry) => entryHasPendingTag(entry, state.cursor));
+  const label = document.createElement("span");
+  label.className = "section-link__label";
+  label.append(name);
+  if (hasPending) label.append(pendingDot());
+
+  li.append(label, count);
+  // 单击不再打开板块：只保留拖到版面打开；Enter 作为键盘替代。
+  li.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    selectSection(item.section.id);
+  });
+  li.addEventListener("dragstart", (event) => {
+    draggingSectionId = item.section.id;
+    li.classList.add("is-dragging");
+    document.body.classList.add("is-section-dragging");
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", item.section.id);
+    }
+  });
+  li.addEventListener("dragend", () => {
+    finishSectionDrag();
+  });
+  return li;
+}
+
+function finishSectionDrag(): void {
+  draggingSectionId = null;
+  document.body.classList.remove("is-section-dragging");
+  boardEl.classList.remove("is-section-drop-target");
+  for (const el of sectionListEl.querySelectorAll(".is-dragging")) {
+    el.classList.remove("is-dragging");
+  }
+}
 function selectSection(sectionId: string): void {
   if (!state.doc) return;
   state.activeSectionId = sectionId;
@@ -2572,17 +2665,7 @@ function renderBoard(doc: ArchiveDoc, projected: ProjectedSection[]): void {
   }
 
   if (!state.activeSectionId) {
-    if (state.tagFilter.length > 0 && !projected.some((item) => matchesFilter(item.section))) {
-      boardEl.append(
-        boardEmpty("当前筛选下没有板块。", "清除筛选", () => {
-          state.tagFilter = [];
-          renderView();
-          renderTagsPopover();
-        }),
-      );
-    } else {
-      boardEl.append(boardEmpty("从左侧「快速跳转」选择一个板块。"));
-    }
+    boardEl.append(boardEmpty("把左侧「板块列表」里的板块拖到这里打开。"));
     return;
   }
 
@@ -2590,17 +2673,6 @@ function renderBoard(doc: ArchiveDoc, projected: ProjectedSection[]): void {
   if (!active) {
     state.activeSectionId = null;
     boardEl.append(boardEmpty("这个板块已经不存在了，请重新选择。"));
-    return;
-  }
-
-  if (state.tagFilter.length > 0 && !matchesFilter(active.section)) {
-    boardEl.append(
-      boardEmpty("当前筛选下看不到这个板块。", "清除筛选", () => {
-        state.tagFilter = [];
-        renderView();
-        renderTagsPopover();
-      }),
-    );
     return;
   }
 
@@ -3915,6 +3987,11 @@ async function openStartupFile(): Promise<void> {
 
 /* ---------- 事件 ---------- */
 
+/** 拖进来的是文件？只拦文件拖入，别影响正文里拖文字/侧栏拖板块。 */
+function isFileDrag(event: DragEvent): boolean {
+  return event.dataTransfer !== null && Array.from(event.dataTransfer.types).includes("Files");
+}
+
 function bindEvents(): void {
   btnNewArchive.addEventListener("click", openArchiveDialog);
   archiveCancel.addEventListener("click", () => archiveDialog.close());
@@ -3929,6 +4006,46 @@ function bindEvents(): void {
 
   btnBack.addEventListener("click", () => {
     void backToPicker();
+  });
+
+  sectionSearchEl.addEventListener("input", () => {
+    state.sectionQuery = sectionSearchEl.value;
+    renderSidebarOnly();
+  });
+
+  // tauri.conf.json 关掉了 WebView2 原生拖放处理器，HTML5 拖拽才能用；
+  // 对文件拖入做兜底，避免 WebView 直接导航到文件。
+  document.addEventListener("dragover", (event) => {
+    if (isFileDrag(event)) event.preventDefault();
+  });
+  document.addEventListener("drop", (event) => {
+    if (isFileDrag(event)) event.preventDefault();
+  });
+
+  // 把侧栏里的板块拖进版面：松开即打开。
+  boardEl.addEventListener("dragenter", (event) => {
+    if (!draggingSectionId) return;
+    event.preventDefault();
+    boardEl.classList.add("is-section-drop-target");
+  });
+  boardEl.addEventListener("dragover", (event) => {
+    if (!draggingSectionId) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    boardEl.classList.add("is-section-drop-target");
+  });
+  boardEl.addEventListener("dragleave", (event) => {
+    if (!draggingSectionId) return;
+    if (event.relatedTarget instanceof Node && boardEl.contains(event.relatedTarget)) return;
+    boardEl.classList.remove("is-section-drop-target");
+  });
+  boardEl.addEventListener("drop", (event) => {
+    if (!draggingSectionId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const sectionId = draggingSectionId;
+    finishSectionDrag();
+    selectSection(sectionId);
   });
 
   btnAddSection.addEventListener("click", (event) => {

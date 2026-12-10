@@ -58,6 +58,54 @@ test("旧存档里板块的 kind 字段被忽略，其余内容照常读回", ()
   ]);
 });
 
+test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
+  const legacy = {
+    version: 3,
+    meta: {
+      id: "arc-old-folders",
+      name: "蛮荒纪年",
+      units: [
+        { label: "年", max: null },
+        { label: "季", max: 4 },
+      ],
+      pinnedTags: ["城市"],
+      tagPool: ["城市"],
+      createdAt: 1,
+      updatedAt: 2,
+    },
+    sections: [
+      { id: "sec-1", name: "朝歌", tags: ["城市"], note: "旧备注" },
+      { id: "sec-2", name: "红日堡", tags: ["城市"], note: "" },
+    ],
+    entries: [
+      {
+        id: "ent-1",
+        sectionId: "sec-1",
+        revisions: [
+          {
+            id: "rev-1",
+            stamp: [1, 1],
+            at: 3,
+            title: "旧条目",
+            body: "旧正文",
+            removed: false,
+          },
+        ],
+      },
+    ],
+  };
+
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.equal(doc.version, 3);
+  assert.equal(doc.sections.length, 2);
+  assert.deepEqual(doc.sections[0].tags, ["城市"]);
+  assert.equal(doc.sections[0].note, "旧备注");
+  assert.equal(doc.entries.length, 1);
+  assert.equal(doc.entries[0].revisions[0].title, "旧条目");
+  assert.equal("folders" in doc, false);
+});
+
 test("旧存档没有 tagPool 时从板块标签和置顶标签补齐", () => {
   const legacy = {
     version: 2,

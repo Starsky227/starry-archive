@@ -140,6 +140,31 @@ test("新建板块不传名称与备注时用默认值", () => {
   assert.equal(doc.sections[0].note, "板块下不随时间线变化的内容");
 });
 
+test("板块默认按最后编辑时间倒序；编辑会更新这个时间", () => {
+  let doc = newArchive("排序", units);
+  doc = addSection(doc, { name: "A", tags: [] });
+  doc = addSection(doc, { name: "B", tags: [] });
+  const [a, b] = doc.sections;
+  doc = {
+    ...doc,
+    sections: doc.sections.map((section) => {
+      if (section.id === a.id) return { ...section, updatedAt: 100 };
+      if (section.id === b.id) return { ...section, updatedAt: 200 };
+      return section;
+    }),
+  };
+
+  assert.deepEqual(
+    projectSections(doc, NOV1).map((item) => item.section.name),
+    ["B", "A"],
+  );
+
+  doc = updateSection(doc, a.id, { name: "A2" });
+  const updatedA = doc.sections.find((section) => section.id === a.id);
+  assert.ok((updatedA?.updatedAt ?? 0) > 200);
+  assert.equal(projectSections(doc, NOV1)[0].section.name, "A2");
+});
+
 function visible(doc: ReturnType<typeof sampleDoc>["doc"], at: number[]) {
   return projectSections(doc, at);
 }

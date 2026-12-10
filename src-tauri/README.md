@@ -57,7 +57,7 @@
 
 - `capabilities/default.json` 只开：`core:default`、`dialog:default`、`core:window:allow-close`、`core:window:allow-destroy`。
   - **`core:window:allow-close` / `allow-destroy` 不能省**：`core:window:default` 不含它们，缺了会让「点 X 关闭窗口」静默失败（关闭流程是先 `preventDefault()` 再落盘再 `destroy()`）。
-- `tauri.conf.json`：`productName` 保持 ASCII `StarryArchive`，窗口标题是中文；最小窗口 760×480；`bundle.fileAssociations` 注册 `.stararchive`（**只有安装版生效**，便携版没有注册表项）。
+- `tauri.conf.json`：`productName` 保持 ASCII `StarryArchive`，窗口标题是中文；最小窗口 760×480；`bundle.fileAssociations` 注册 `.stararchive`（**只有安装版生效**，便携版没有注册表项）。窗口设了 `dragDropEnabled: false`：Tauri 默认替换 WebView2 的拖放处理器，不关掉侧栏 HTML5 拖拽不工作；文件拖入由前端全局 `preventDefault` 兜底。
 - `Cargo.toml` 的 release 配置：`lto`、`codegen-units = 1`、`opt-level = 3`、`strip`、`panic = "abort"`。注意崩溃时只剩 `0xc0000409`，要堆栈得用 `--debug` 编。
 
 ## Word 导入导出（`docx.rs`）

@@ -20,16 +20,18 @@
 | `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
 | `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
 | `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
-| `Section` | `{ id, name, tags, note, noteSpans? }` | 板块只有一种，没有 `kind`；**不参与时间旅行**；`noteSpans` 为空时省略 |
+| `Section` | `{ id, name, tags, note, folderId?, noteSpans? }` | 板块只有一种，没有 `kind`；`folderId` 缺省表示未分组；**不参与时间旅行**；`noteSpans` 为空时省略 |
+| `SectionFolder` | `{ id, name }` | 侧栏文件夹（单层）；不参与时间旅行 |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
 | `Revision` | `{ id, stamp, at, title, body, spans?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容；`spans` 为空时省略 |
-| `ArchiveDoc` | `{ version: 3, meta, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级 |
+| `ArchiveDoc` | `{ version: 3, meta, folders, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级 |
 
 `ArchiveSummary` 是档案库列表用的轻量摘要，不属于存档内容。
 
 模型里有两个**有序数组**，语义不同，改动时别混：
 
-- `doc.sections` 的顺序 = 侧栏「快速跳转」的顺序；
+- `doc.folders` 的顺序 = 侧栏文件夹的显示顺序；
+- `doc.sections` 的顺序 = 侧栏「板块列表」里各分组内的顺序（文件夹内/未分组内各自保持）；
 - `doc.entries` 的顺序 = 板块内条目的显示顺序（拖动排序改的就是它，不写进版本/时间点）。
 
 ## marks.ts —— 行内格式区间
@@ -138,6 +140,17 @@
 
 `addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
 
+### 文件夹
+
+| 函数 | 语义 |
+| --- | --- |
+| `addFolder(doc, name)` | 追加文件夹；空名字用「新文件夹」 |
+| `renameFolder(doc, folderId, name)` | 改名；空名字用「新文件夹」 |
+| `removeFolder(doc, folderId)` | 删文件夹；成员板块只清掉 `folderId`，回到未分组，不会被删 |
+| `moveSectionToFolder(doc, sectionId, folderId \| null)` | 把板块放进文件夹；`null`/无效 id 都视为移出到未分组；已在目标里则原样返回 |
+
+文件夹是单层的，不参与时间旅行；侧栏在筛选时只改变显示顺序和高亮，不改变 `doc` 里的顺序或归属。
+
 ### 条目与版本
 
 | 函数 | 语义 |
@@ -158,6 +171,7 @@
 - `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
   - 必须是 JSON 对象且 `version` 是 2 或 3、`meta.id` 是字符串，否则返回 `null`；v2 读入后统一升级为 v3；
   - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
+  - `folders` 缺 `id` 的项丢弃、重复 id 只留第一个、空名字补「新文件夹」；`section.folderId` 指向不存在的文件夹时降级为未分组；
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
   - `spans` / `noteSpans` 缺失或损坏时按 `normalizeSpans()` 裁剪；空数组不写回对象（保持旧存档的干净形状）；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
