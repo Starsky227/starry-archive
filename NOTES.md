@@ -88,6 +88,7 @@
 ## 项目
 
 - 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.3.0**（单文件 `.stararchive` + 最近打开 + Word 匹配导入 + 分屏/冻结；沿用存档 v3）。0.2.0 是上一个发布包，0.3.0 起不再读写库内 `archives\*.json`。
+- **0.3.0 已于 2026-12-12 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.3.0>；资产 `StarryArchive_0.3.0_x64-setup.exe` + `StarryArchive-0.3.0-portable.exe`，tag `v0.3.0` 指向提交 `9644d90`。发布用 GitHub REST API 创建 release 后，用 `uploads.github.com/.../assets?name=...` 上传资产。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
