@@ -13,7 +13,8 @@
 | `main.ts` | 唯一入口，只有一行 `import "./app.ts"` |
 | `app.ts` | 主控：状态、渲染、事件、草稿、保存、对话框、浮层、Word 流程 |
 | `editor/rich-text.ts` | 富文本编辑端：`contenteditable`、行内格式（粗体/斜体/下划线/删除线）↔ `TextSpan`、板块行内链接/行内标签渲染、浮动格式工具栏 |
-| `storage.ts` | 存取桥：库内存档 / 外部 `.stararchive` / 浏览器预览降级 |
+| `storage.ts` | 存取桥：`.stararchive` 文件 / 最近打开列表（`recent.json`）/ 打开外部链接 / 浏览器预览降级 |
+| `update.ts` | 检查更新：`APP_VERSION`、GitHub 最新 release 的 `fetch`、版本比较 |
 | `docx.ts` | Word 桥：`import_docx` / `export_docx` 两个 `invoke` 的类型化包装 |
 | `styles.css` | 全部样式（菜单、版面、卡片、浮层、富文本、时间轴） |
 | `../index.html` | 菜单栏、两个屏幕、4 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
@@ -21,26 +22,27 @@
 依赖方向是单向的：
 
 ```
-index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui/ · storage.ts · docx.ts
+index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui/ · storage.ts · docx.ts · update.ts
                                   └──► Tauri 插件（dialog / event / window）
 ```
 
-`app.ts` 不直接 `import { invoke }`，后端调用全部经过 `storage.ts` 与 `docx.ts`；浏览器预览时 `storage.ts` 自动降级到 `localStorage`，文件对话框和 Word 功能被 `isTauri` 拦住并提示。
+`app.ts` 不直接 `import { invoke }`，后端调用全部经过 `storage.ts` 与 `docx.ts`；浏览器预览没有文件系统，最近列表为空、保存/打开/Word 都由 `isTauri` 拦住并提示改用桌面版（新建档案仍可在内存里编辑，用于调界面）。
 
 ## app.ts 的职责边界
 
-1. **启动与屏幕切换**：`boot()` → 绑事件、装菜单、加载档案库；`setScreen("picker" | "archive")` 只切两个 `<section>` 的 `hidden`，并刷新菜单可用性。
+1. **启动与屏幕切换**：`boot()` → 绑事件、装菜单、加载最近打开列表、打开启动参数里的存档；`setScreen("picker" | "archive")` 只切两个 `<section>` 的 `hidden`，并刷新菜单可用性。
 2. **菜单栏**：自实现下拉（`hidden` 属性 + 点外部/`Esc` 关闭），`data-action` → `runAction()`；档案库屏幕禁用「编辑/视图/存档相关」动作。
-3. **档案库**：卡片列表（点击/回车打开、🗑 删除带确认）、新建档案对话框。
-4. **文档生命周期**：`openDocument(doc, externalPath)` 统一重置状态并挂时间轴；`backToPicker()` 统一收尾；外部存档与启动参数各有一个入口。
+3. **档案库（最近打开）**：卡片列表（点击/回车打开、📂 在文件夹中显示、✕ 只移除记录、缺失文件「定位」）、打开存档、检查更新与新建档案对话框。
+4. **文档生命周期**：`openDocument(doc, docPath)` 统一重置状态并挂时间轴（`docPath = null` 表示未命名、还没选保存位置）；`backToPicker()` 统一收尾；打开对话框、启动参数、单实例 `open-file` 三个入口。
 5. **版面渲染**：`renderArchive()` / `renderView()` 及其子过程（见下）。
 6. **时间轴联动**：构造 `Timeline`，`onCursor` 回调里只做 `state.cursor = stamp; renderView()`；反向操作（跳转/缩放/适配/步进）调 `Timeline` 的方法。
-7. **草稿与整库保存**：见「草稿模型」。
+7. **草稿与保存**：见「草稿模型」和「落盘调度」。
 8. **对话框与浮层**：4 个 `<dialog>` 用 `showModal()` / `close()`；7 个 `popover` 用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
 9. **富文本编辑**：正文与板块备注使用 `editor/rich-text.ts`；每次输入把 DOM 序列化成 `{ text, spans }`，再交给草稿或 `updateSection`。格式工具栏是全局单例，按选区显示。行内引用由 `app.ts` 做事件委托：右键 `[引用]` 打开板块选择器，`Ctrl+点击` 跳转，双击选中链接文字改名，悬停显示整个板块内容并可图钉固定。
 10. **行内标签**：右键正文 → `插入标签` 打开小浮窗，可选「临时」或「待更新」；临时标签在游标晚于写入时间点时自动变待更新。`app.ts` 在侧栏板块行和板块内跳转列表上加橙色圆点，并在当前板块有看不到的待更新标签时显示顶部/底部快速跳转按钮。
-11. **Word 导入导出**：选文件 → 解析 → 确认 → 备份 → 写模型（或反向导出）。
-12. **落盘调度与关窗**：`persist()`（250ms 防抖）/ `flush()` / `onCloseRequested` 三选一。
+11. **Word 导入导出**：选文件 → 解析 → （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出）。
+12. **落盘调度与关窗**：`persist()`（250ms 防抖）/ `flush()` / 未命名档案的首次保存 / `onCloseRequested` 三选一。
+13. **检查更新**：`checkForUpdates()` 用 `update.ts` 拉 GitHub 最新 release，`compareVersions` 比较后只打开发布页；入口是档案库顶栏按钮 `#btn-check-update`。
 
 ## 状态模型
 
@@ -48,19 +50,24 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 字段 | 含义 |
 | --- | --- |
-| `archives` | 档案库列表摘要（只由 `refreshPicker()` 写） |
+| `recent` | 最近打开列表摘要（只由 `refreshPicker()` 写；含 `exists` 实时判断） |
 | `doc` | 当前 `ArchiveDoc`，`null` 表示没打开档案 |
-| `externalPath` | 非空表示编辑外部 `.stararchive`，落盘写回该路径 |
-| `cursor` | 当前时间点；打开档案时停在最新关键帧（年月日档案无关键帧则停在今天） |
-| `activeSectionId` | 当前显示的板块；`null` 时版面留空 |
+| `docPath` | 当前 `.stararchive` 的完整路径；`null` 表示新建后还没选保存位置 |
+| `savedSnapshot` | 上次打开/保存时的 `serializeArchive(doc)`，用来判断未命名档案有没有改动 |
+| `cursor` | 全局时间点；打开档案时停在最新关键帧（年月日档案无关键帧则停在今天） |
+| `panes` | 分屏数组：`{ id, sectionId, frozen, frozenCursor, scrollTop, scrollReset }` |
+| `paneLayout` | 递归分屏树：`leaf` 或带方向/比例的 `split` |
+| `activePaneId` | 当前活动分屏；新建板块、Ctrl+N 等操作落在这里 |
+| `selectedSectionId` | 侧栏选中的板块，只负责高亮和右键目标，和任何分屏展示的板块都独立 |
 | `tagFilter` | 选中的标签（多选为「与」） |
 | `unitDraft` | 新建档案对话框里的时间格式草稿 |
 | `drafts` | 未提交的条目改动（见下） |
-| `tagPicker` / `sectionMenu` / `entryJump` / `entryMenu` / `entryPicker` | 各浮层的 `{ 目标 id, trigger 元素 }` |
+| `tagPicker` / `sectionMenu` / `entryJump` / `entryMenu` / `entryPicker` | 各浮层的 `{ 目标 id, trigger 元素 }`；`entryJump` 还带 `at` / `paneId` / `readOnly`（冻结跳转） |
 | `linkPicker` / `linkPickerTags` | 引用板块弹窗的待插入选区、模式（新建/改目标）和局部标签筛选 |
 | `linkPreview` | 当前悬停/固定的板块浮窗：目标板块 id、是否图钉、锚点链接 |
 | `textMenu` | 当前文本右键菜单对应的编辑器选区 |
 | `inlineTagPicker` | 当前打开的「插入标签」浮窗对应的编辑器选区 |
+| `match` | Word 匹配窗口：左右槽位、`links`（左 key → 右 key）、选中项、自动匹配统计 |
 
 ### 草稿模型（`EntryDraft`）
 
@@ -70,6 +77,17 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - 只有 `stamp === 当前 cursor` 的草稿参与版面显示（新建草稿追加在列表末尾），其他时间点的草稿仍留在缓冲里、仍计入「保存 (N)」。
 - 改回原样（`input`/`blur` 时比较 `title + body + spans`）就自动丢弃该草稿。
 - 保存时 `commitAllDrafts()` 逐份写回**各自**的 `stamp`：新建走 `addEntry`，已有条目有差异才 `saveRevision`（同一 stamp 是覆盖）。
+
+### 分屏模型（`PaneState` / `PaneLayout`）
+
+- `panes` 是叶子状态，`paneLayout` 是递归树；`renderLayoutNode()` 递归生成 `.pane-split--row/column` + `.pane`，比例用 inline `flex`。
+- 每个分屏有自己的 `sectionId`、`frozen`/`frozenCursor`、`scrollTop`。未冻结用全局 `state.cursor`，冻结用 `frozenCursor`（`paneDisplayCursor()`）。
+- **分屏三角**：`.pane__split-handle` 用 Pointer Events；拖左/下超过 26px 分屏，拖右/上合并；拖动时 `#pane-split-preview` 显示落点，比例限制在 15%~85%。
+- **分屏**复制来源分屏的板块/冻结状态/滚动位置；**合并**去掉被拖动的那一块，保留相邻子树。
+- **冻结分屏只读**：`readOnlySectionCard()` 用 `renderRichText()` 渲染静态快照（保留格式/引用/标签），不创建编辑器；仍然按 `frozenCursor` 显示当时的草稿。取消冻结后回到可编辑的 `sectionCard()`。
+- **滚动**：`pane.scrollTop` 在滚动事件里持续记录，`renderView()` 后逐个恢复；刚打开板块的分屏用 `scrollReset` 跳过旧位置回到顶部。
+- **拖板块**：`boardEl` 的 drag/drop 用 `closest(".pane")` 找目标分屏，`openSectionInPane()` 只改那一个分屏。
+- **DOM id 带 pane 前缀**（`section-<pane>-<section>` / `entry-<pane>-<entry>`），同一板块开在两个分屏不会撞 id；查找一律限定在对应 `.pane` 内。
 
 ## 渲染管线
 
@@ -81,15 +99,15 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 `renderView()` 的顺序是刻意排的：
 
 1. 无条件关闭 11 个浮层/工具条（格式工具条、右键菜单、插入标签、板块预览、引用弹窗、板块标签、板块菜单、新建板块菜单、板块内跳转、条目菜单、找回条目），它们锚在即将被重建的 DOM 或旧选区上；
-2. 记下 `boardEl.scrollTop`；
-3. 一次 `projectSections(doc, cursor)` 得到版面数据；
-4. `renderHeader` → `renderSidebar` → `renderBoard` → 刷新保存按钮；
-5. 对版面里所有富文本编辑器跑一遍 `refreshRichEditors()`（按内容长高）；
-6. 回写 `boardEl.scrollTop`。
+2. `renderBoard()` 先 `capturePaneScrolls()` 记录各分屏滚动位置；
+3. 用全局 `state.cursor` 投影一次给侧栏；每个分屏用 `paneDisplayCursor()` 自己投影；
+4. `renderHeader` → `renderSidebar` → `renderBoard`（递归分屏树）→ 刷新保存按钮；
+5. 对版面里所有可编辑富文本编辑器跑一遍 `refreshRichEditors()`（按内容长高）；
+6. `restorePaneScrolls()` 逐个写回滚动位置。
 
-一次只显示一个板块，所以 `scrollTop` 正好等于「视窗距板块顶端」，不需要卡片锚点计算。CSS 里 `overflow-anchor: none` 明确关掉浏览器的滚动锚定，避免双重修正。切板块时显式把 `scrollTop` 置 0。
+分屏后不存在单一的 `boardEl.scrollTop`：每个 `.pane__scroll` 自己的滚动位置保存在 `PaneState.scrollTop`。CSS 里 `.pane__scroll { overflow-anchor: none }`，避免浏览器滚动锚定二次修正。
 
-`renderBoard()` 是一条分支树：没有板块 → 未选板块（筛选无命中时给「清除筛选」）→ 板块已失效 → 板块被筛选挡住 → 正常 `sectionCard()`。
+`renderBoard()` 现在递归 `PaneLayout`；每个 `renderPane()` 内部再分支：没有板块 → 未选板块 → 板块已失效 → 冻结只读卡 / 正常 `sectionCard()`。
 
 ## 界面组件清单
 
@@ -97,8 +115,8 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 组件 | 说明 |
 | --- | --- |
-| 菜单栏 `#menubar` | 文件（新建档案 / 打开存档 / 导出存档 / 立即保存 / 返回档案库 / 退出）、编辑（新建板块 / 新建条目）、视图（放大 / 缩小 / 适配 / 回到最新）、帮助（关于 / 打开存档目录）；右侧 `#menubar-path` 显示外部存档完整路径 |
-| 档案库 `#screen-picker` | 卡片网格（名称 + 最后修改时间 + 🗑）、空态提示、底部存档目录 |
+| 菜单栏 `#menubar` | 文件（新建档案 / 打开存档 / 另存为 / 立即保存 / 在文件夹中显示 / 返回档案库 / 退出）、编辑（新建板块 / 新建条目）、视图（放大 / 缩小 / 适配 / 回到最新）、帮助（关于）；右侧 `#menubar-path` 显示当前档案完整路径或「未命名（尚未保存）」 |
+| 档案库 `#screen-picker` | 最近打开卡片（名称 + 路径 + 最后修改 + 📂/定位/✕）、打开存档 / 检查更新 / 新建档案、空态提示、底部说明 |
 | 档案主页 `#screen-archive` | 顶栏（← 档案库 / 标题 / 时间格式徽标 / ＋板块 / 保存）、侧栏、版面、时间轴 |
 
 ### 侧栏
@@ -107,7 +125,11 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | --- | --- |
 | 置顶标签 `#pinned-tags` | 已选未置顶的标签临时排最前 + 真正置顶的标签；chip 点击切筛选，`Ctrl+点击` 切置顶；☆/★ 普通点击不动作 |
 | 全部标签 `#tags-popover` | 原生 popover，左上角对准按钮右上角、宽度=侧栏宽、向右展开；空查询按 `Intl.Collator("zh-Hans-CN")` 拼音排序，搜索为「包含 + 子序列」模糊匹配；点标签加入/移出筛选且不关浮层 |
-| 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。板块拖到右侧版面打开（单击不打开，Enter 可打开）；标签筛选只影响排序和高亮 |
+| 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。单击只选（和右侧展示解耦），拖到任意分屏或 Enter 打开；标签筛选只影响排序和高亮；`.is-active` = 任一分屏已打开，`.is-active-pane` = 活动分屏正在显示 |
+| 板块右键 `#section-context-menu` | 打开板块 / 复制板块（复制全部版本，选中副本但不切换版面）；点外部、`Esc`、侧栏滚动、resize、重绘时关闭；右键同时屏蔽 WebView2 原生菜单 |
+| 分屏 `#board .pane` / `.pane-split` | 递归分屏树；`.pane__scroll` 各自滚动；`.pane__split-handle` 是右上角三角；`.pane.is-frozen` 是只读快照 + 浅蓝光晕 |
+| 分屏三角 `.pane__split-handle` | Pointer Events：拖左/下超过 26px 分屏，拖右/上合并；`#pane-split-preview` 预览落点 |
+| 冻结按钮 `.section-card__freeze` | 板块头「跳转」右边的 ❄；冻结把 `frozenCursor` 锁在当前 `state.cursor`，取消冻结立即回到全局游标 |
 
 ### 对话框（`<dialog>`）
 
@@ -116,14 +138,15 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 新建档案 `#archive-dialog` | 档案名 + 可增删的时间格式行（`[上限](单位)`，上限空=∞）+ 四个预设 + 实时预览；提交前校验名称与至少一级单位 |
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 末尾硬编码，当前是「0.2.0 · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript」） |
+| Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.3.0 · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
 | 组件 | 用途 | 关闭条件 |
 | --- | --- | --- |
 | `#new-section-menu` | ＋ 板块：新建空白板块 / 从 Word 导入为新板块 | 点外部、`Esc`、重绘版面 |
-| `#section-menu` | 板块 ⋮：导入 Word 到当前板块… / 导出 Word… / 清除板块当前关键帧… / 删除板块 | 点外部、`Esc`、重绘版面、板块滚动、窗口 resize |
+| `#section-menu` | 板块 ⋮：用 Word 匹配导入… / 导出 Word… / 清除板块当前关键帧… / 删除板块 | 点外部、`Esc`、重绘版面、板块滚动、窗口 resize |
 | `#entry-jump` | 板块内快速跳转 + 拖动排序（Pointer Events，4px 阈值，边缘自动滚动） | 点条目、点外部、`Esc`、重绘版面、滚动、resize |
 | `#entry-menu` | 条目 ⋮：在此时间隐藏 / 删除关键帧 / 删除条目 | 同上 |
 | `#entry-picker` | 「找回条目」：列出当前时间点被隐藏和「尚未出现」的条目，可找回或彻底删除 | 同上 |
@@ -180,14 +203,17 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 关窗前落盘上限 | 1.5s |
 | 新建板块后 | 聚焦并全选板块名 |
 
-保存有 `saving` 闸门：正在写盘时又触发保存，不会并发写，而是重新排一次 250ms 后的落盘；`flush()` 开头抓 `doc` 快照，写盘期间的新改动由下一次覆盖。
+写盘用 `saveChain` 串行化：正在写盘时又触发保存会排队，后一次写的是触发时的最新文档，不会出现旧内容覆盖新内容；`flush()` 开头抓 `doc` 快照，如果写盘期间文档被改/被替换，就不更新 `savedSnapshot`，避免把新改动误标成已保存。
+
+`docPath === null`（未命名）时 `persist()` 直接跳过、`flush()` 返回 `false`：改动只在内存里。第一次 `saveEverything()` 先弹保存对话框，选好位置后才提交草稿并写盘；`hasUnsavedChanges()` = 有草稿，或未命名且 `serializeArchive(doc) !== savedSnapshot`。关窗、返回档案库、打开别的档案都按它判断，`saveEverything()` 返回 `false`（取消选位置 / 写盘失败）时关窗流程会中止。
 
 ## 键盘
 
 | 快捷键 | 行为 |
 | --- | --- |
-| `Ctrl+O` | 打开外部存档… |
-| `Ctrl+S` | 立即保存整个档案库 |
+| `Ctrl+O` | 打开存档… |
+| `Ctrl+S` | 立即保存当前档案（未命名时先弹保存位置） |
+| `Ctrl+Shift+S` | 另存为… |
 | `Ctrl+=` / `Ctrl+-` | 放大 / 缩小时间轴 |
 | `Ctrl+N` | 在**第一个板块**新建条目（注意不是当前板块） |
 | `End` | 回到最新时间点 |
@@ -202,14 +228,14 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 ## Word 流程（本层侧）
 
-- **覆盖导入**：板块 ⋮ → 导入 Word 到当前板块… → 确认框写明「仅覆盖当前时间节点」、条数、历史保留、会丢草稿、表格/图片忽略 → 先 `flush()` 并把档案备份成 `<存档路径>.bak` → 当前时间点可见条目逐个 `removeEntryAt` → 前言写进板块备注 → 逐条 `addEntry`。
+- **匹配导入**：板块 ⋮ → 用 Word 匹配导入… → 解析 Word → 弹出 `#match-dialog`：左侧当前时间点可见条目、右侧 Word 条目；`autoMatchTitles()` 先精确后相似自动连接，用户可点击两栏手动连接/解除，也可用两侧「＋ 空条目」加槽位（左=新建条目，右=保持不变）→ 确认框写明更新/新建/保持/未连接条数 → 先确保有保存路径、`flush()` 并备份 `<存档路径>.bak` → `applyMatchedImport()`：已有条目 `saveRevision`（entry id 不变），新槽位 `addEntry`；**不调用 `removeEntryAt`**。
 - **新建板块导入**：＋ 板块 → 从 Word 导入为新板块 → 文件名作板块名、前言作备注、条目写在当前时间点；缺 Heading 1 或含表格/图片时额外确认。
-- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的是上次保存的版本」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；字色、字号、对齐等仍不导出。
+- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的内容不包含这些草稿」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；字色、字号、对齐等仍不导出。
 
 ## 待办
 
 - [ ] 「保存 (N)」把孤儿草稿（条目已被删）也算进计数，但实际提交会跳过，数字可能偏大。
-- [ ] 地图与全文搜索尚未实现（见根目录 `TODO.md` 的 0.3 计划）。
+- [ ] 地图与全文搜索尚未实现（见根目录 `TODO.md` 的 0.4 计划）。
 - [ ] `Ctrl+N` 固定写到第一个板块，应改成当前板块。
 - [ ] 档案改名、板块排序已有领域函数（`renameArchive` / `moveSection`）但没有界面入口。
 - [ ] 撤销 / 重做（纯函数已就绪，缺命令栈；富文本换行/粘贴用 Range 直接插文本节点，浏览器原生撤销对这类操作可能不完整）。
@@ -217,7 +243,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - [ ] 富文本的只增不减高度：缩短要等下次重建编辑器才生效。
 - [ ] 行内引用目前只支持板块（`sectionId`）；指向条目 / 外部 URL、反向链接列表还没做。
 - [ ] 行内标签目前只有「临时 / 待更新」两种；更多标签类型、标签列表选择器和 Word 导出规则还没做。
-- [ ] 关于框的版本信息是硬编码字符串，没有接到 `package.json` / `tauri.conf.json`。
+- [ ] 关于框的版本信息和 `update.ts` 的 `APP_VERSION` 仍要和 `package.json` / `tauri.conf.json` 手动同步，没有构建期注入。
 
 ## 约定
 

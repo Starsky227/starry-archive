@@ -1,6 +1,6 @@
 # src/domain —— 领域层
 
-档案的数据模型与全部业务规则都在这里：**时间轴的数学、更新制投影、纯函数改写、存档校验**。
+档案的数据模型与全部业务规则都在这里：**时间轴的数学、更新制投影、Word 标题匹配、纯函数改写、存档校验**。
 
 这一层不碰 DOM、不碰 Tauri、不碰 `localStorage`，只依赖同目录模块，因此可以被单元测试直接覆盖，也可以被将来的撤销/重做或第二种前端复用。
 
@@ -24,8 +24,6 @@
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
 | `Revision` | `{ id, stamp, at, title, body, spans?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容；`spans` 为空时省略 |
 | `ArchiveDoc` | `{ version: 3, meta, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
-
-`ArchiveSummary` 是档案库列表用的轻量摘要，不属于存档内容。
 
 模型里有两个**有序数组**，语义不同，改动时别混：
 
@@ -133,6 +131,7 @@
 | `addSection(doc, {name, tags, note, noteSpans?})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池；`noteSpans` 会按备注长度归一 |
 | `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式，并更新 `Section.updatedAt`；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
+| `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/全部条目的全部版本深拷贝并换新 id；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
 | `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位；同时更新板块 `updatedAt` |
 
 `addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
@@ -147,9 +146,17 @@
 | `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式） |
 | `deleteRevisionAt(doc, entryId, stamp)` | 只删一个 stamp 的关键帧；删空则整个条目消失 |
 | `deleteEntryForever(doc, entryId)` | 彻底删除条目的全部版本（不可找回，UI 会二次确认） |
+| `applyMatchedImport(doc, sectionId, stamp, plan)` | Word 匹配导入的落点：`note?` 更新备注、`updates` 逐条 `saveRevision`（entry id 不变）、`additions` 逐条 `addEntry`；**从不删/隐藏条目** |
 | `findEntry(doc, entryId)` | 按 id 取条目 |
 
 所有 `touch()` 过的函数都会更新 `meta.updatedAt`（现实时间），供档案库列表排序。
+
+## match.ts —— Word 标题匹配
+
+- `normalizeTitle()`：NFKC（全角转半角）、裁首尾、合并空白、小写，用于精确匹配。
+- `titleSimilarity(a, b)`：紧凑标题（去空白、标点、符号）的字符二元组 Dice 系数；较短一侧至少 3 字的包含关系直接返回 0.9（避免「山铜」/「山铜城」这类泛词误连）；范围 0~1。
+- `autoMatchTitles(left, right, threshold = 0.72)`：先精确、再相似，贪心 1:1；返回 `{ leftIndex, rightIndex, score, kind }`。
+- 阈值 0.72 是「非常相似」的分界：4 字标题只差一个字（Dice 0.667）不会自动连，留给用户手动配对；包含关系（「山铜城」/「山铜城（首都）」）会连上。
 
 ## serialize.ts —— 存档解析与校验
 
@@ -173,7 +180,9 @@ npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
 | --- | --- |
 | `time.test.ts` | 字典序、坐标一一对应、混合进制、年-季稠密性、公历闰年/月长/连续坐标、周期起点与进位、越界夹取 |
 | `marks.test.ts` | 重叠区间拆分、越界裁剪、相邻合并、空正文、纯链接片段、链接与格式重叠、零长度标签（临时/待更新）、格式/目标/标签比较 |
-| `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、备注/正文格式随版本保留、临时标签转待更新、直接待更新标签 |
+| `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、备注/正文格式随版本保留、临时标签转待更新、直接待更新标签、Word 匹配导入写新关键帧且不删条目、复制板块保留全部版本并深拷贝、参考存档往返（`STARRY_REFERENCE_ARCHIVE`） |
+| `match.test.ts` | 标题归一化（NFKC/空白/大小写）、包含关系、相似度阈值、精确优先、1:1 与重名 |
+| `version.test.ts` | 版本号按数字比较、前缀/后缀/无效段 |
 | `serialize.test.ts` | 序列化往返一致、v2→v3 迁移、格式/引用/标签（临时/待更新）区间往返、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错、孤儿条目丢弃、旧条目字段丢弃 |
 
 ## 待办

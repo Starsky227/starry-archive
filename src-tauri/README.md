@@ -1,6 +1,6 @@
 # src-tauri —— 桌面外壳（Rust / Tauri 2）
 
-把前端打包成单窗口 Windows 桌面应用，并提供四类能力：**档案文件读写、外部存档文件读写、打开目录、Word 导入导出**，外加单实例与 `.stararchive` 文件关联。
+把前端打包成单窗口 Windows 桌面应用，并提供四类能力：**档案文件读写、最近打开列表、资源管理器定位 / 打开链接、Word 导入导出**，外加单实例与 `.stararchive` 文件关联。
 
 前端不直接碰文件系统：所有落盘都经过这里的 `#[tauri::command]`。
 
@@ -11,7 +11,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `src/main.rs` | 程序入口，release 下隐藏控制台窗口，调用 `starry_archive_lib::run()` |
-| `src/lib.rs` | 应用装配 + 11 个命令 + 原子写 |
+| `src/lib.rs` | 应用装配 + 10 个命令 + 原子写 + 最近列表 |
 | `src/docx.rs` | `.docx` 解析与生成（`docx-rs`） |
 | `Cargo.toml` | 依赖与 release 优化配置 |
 | `tauri.conf.json` | 窗口、打包、文件关联配置 |
@@ -31,15 +31,14 @@
 
 | 命令 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
-| `storage_dir` | — | `string` | 库内存档目录 `…\archives`，不存在会创建 |
 | `startup_path` | — | `string \| null` | 双击关联文件时传入的路径 |
-| `list_archives` | — | `{id, name, updatedAt}[]` | 扫描目录里的 `*.json`，容错读出 `meta.name` / `meta.updatedAt`，按更新时间倒序 |
-| `read_archive` | `id` | `string` | 读库内档案 JSON；不存在返回「档案不存在」 |
-| `write_archive` | `id`, `data` | — | 原子写库内档案 |
-| `delete_archive` | `id` | — | 删除库内档案（不存在也成功） |
-| `read_text_file` | `path` | `string` | 读任意路径（外部 `.stararchive`） |
+| `list_recent` | — | `{path, name, updatedAt, openedAt, exists}[]` | 读 `recent.json`，按打开时间倒序；`exists` 用 `is_file()` 实时判断，缺失项也返回 |
+| `touch_recent` | `path`, `name`, `updatedAt` | — | 打开/保存后 upsert（路径不分大小写去重），移到最前，最多 40 条 |
+| `remove_recent` | `path` | — | 只删最近记录，**不删文件** |
+| `reveal_file` | `path` | — | 用资源管理器选中文件；文件不在了就打开所在目录（仅 Windows） |
+| `open_url` | `url` | — | 用默认浏览器打开 http/https 链接（检查更新用），走 `rundll32 url.dll,FileProtocolHandler` |
+| `read_text_file` | `path` | `string` | 读任意路径的 `.stararchive` |
 | `write_text_file` | `path`, `data` | — | 原子写任意路径 |
-| `open_folder` | `path` | — | 用资源管理器打开目录（仅 Windows） |
 | `import_docx` | `path` | `DocxContent` | 在 `spawn_blocking` 里解析 Word，避免卡 UI |
 | `export_docx` | `path`, `content` | — | 在 `spawn_blocking` 里生成 Word |
 
@@ -47,10 +46,11 @@
 
 ## 存储与安全
 
-- 目录：`app_data_dir()/archives`。Windows 上是 `%APPDATA%\com.starsky227.archive\archives`（由 `tauri.conf.json` 的 `identifier` 决定）。
+- 应用数据目录：`app_data_dir()`，Windows 上是 `%APPDATA%\com.starsky227.archive`（由 `tauri.conf.json` 的 `identifier` 决定）。
+- 这里**只存 `recent.json`**（最近打开的路径 + 名称 + 修改时间），不存档案本体；档案由用户在保存对话框里选位置，程序只读写那个 `.stararchive`。
 - **原子写** `write_atomic()`：写 `<目标>.tmp-write` → `sync_all()` → `rename` 覆盖。中途崩溃最多留下临时文件，不会得到半份 JSON。
-- **id 白名单**：`archive_path()` 只接受 ASCII 字母数字和 `-` `_`，挡住 `../` 之类的路径穿越。
-- `list_archives` 对坏文件是全容错的：解析失败就当 `未命名档案`，不让一份坏存档卡死整个档案库列表。
+- `recent.json` 的读改写用 `RECENT_LOCK` 串行化，避免两次保存同时更新时互相覆盖；文件缺失或损坏时当作空列表，不影响启动。
+- 路径去重用 `path_key()`：斜杠统一成 `\`、去掉末尾 `\`、转小写（Windows 路径不分大小写）。
 - Word 导出也走临时文件：先写 `<名字>.tmp-docx`，删旧目标再 `rename`（Windows 的 rename 不能覆盖已存在文件），失败时清理临时文件。
 
 ## 权限与配置
@@ -89,6 +89,8 @@ cd src-tauri
 cargo test
 ```
 
+- `path_key_ignores_slash_direction_case_and_trailing_separator`：验证 Windows 路径去重键（斜杠、大小写、末尾分隔符）。
+- `recent_index_roundtrips_and_reads_missing_timestamps`：最近列表 JSON 往返，并容忍缺 `openedAt` 的手写/旧文件。
 - `reads_reference_document_when_present`：读工作区根目录的 `红日堡（小红）.docx`（本地参考文档，不随仓库分发），断言 8 个条目、首条标题、正文含 `\t`；参考文档不存在时自动跳过。
 - `export_then_read_roundtrip`：导出到临时文件再读回，校验前言、条目、缩进 tab、空标题。
 - `deserializes_camel_case_runs_payload`：校验前端传来的 `prefaceRuns` / `runs` 字段能按 camelCase 解析。
@@ -113,7 +115,7 @@ node scripts/tauri.mjs build --bundles nsis   # NSIS 安装包
 - [ ] 图片与原生表格：附件存储、显示、版本链、导出。
 - [ ] Word 往返编辑：导出后再导入时更新原条目，而不是新建。
 - [ ] 支持旧版 `.doc`（需要 Word/LibreOffice 等外部转换器，暂不做）。
-- [ ] 非 Windows 平台的「打开目录」实现（现在只有 Windows 分支）。
+- [ ] 非 Windows 平台的 `reveal_file` 实现（现在只有 Windows 分支）。
 
 ## 已知限制
 

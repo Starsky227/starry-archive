@@ -18,8 +18,9 @@
         <div class="menu__list" hidden>
           <button type="button" data-action="new-archive">新建档案…</button>
           <button type="button" data-action="open-archive">打开存档…<span class="menu__key">Ctrl+O</span></button>
-          <button type="button" data-action="export">导出存档…</button>
+          <button type="button" data-action="save-as">另存为…<span class="menu__key">Ctrl+Shift+S</span></button>
           <button type="button" data-action="save">立即保存<span class="menu__key">Ctrl+S</span></button>
+          <button type="button" data-action="reveal">在文件夹中显示</button>
           <div class="menu__sep"></div>
           <button type="button" data-action="back">返回档案库</button>
           <button type="button" data-action="quit">退出</button>
@@ -48,7 +49,6 @@
         <button class="menu__title" type="button">帮助</button>
         <div class="menu__list" hidden>
           <button type="button" data-action="about">关于星空档案馆</button>
-          <button type="button" data-action="open-folder">打开存档目录</button>
         </div>
       </div>
 
@@ -61,18 +61,23 @@
       <header class="topbar">
         <h1 class="topbar__title">档案库</h1>
         <div class="topbar__spacer"></div>
+        <button id="btn-open-archive" class="btn" type="button">打开存档…</button>
+        <button id="btn-check-update" class="btn" type="button" title="读取 GitHub 最新发布并和当前版本比较">检查更新</button>
         <button id="btn-new-archive" class="btn btn--primary" type="button">＋ 新建档案</button>
       </header>
 
       <div class="picker">
         <div id="archive-grid" class="archive-grid"></div>
         <p id="picker-empty" class="empty-hint" hidden>
-          还没有档案。新建一份，先定好时间格式，然后就能开始记录了。
+          还没有打开过档案。新建一份（第一次保存时选择存放位置），或打开已有的
+          <code>.stararchive</code> 文件；之后它们会出现在这里，方便快速跳转。
         </p>
       </div>
 
       <footer class="picker__foot">
-        <span id="storage-path" class="muted"></span>
+        <span class="muted">
+          档案保存为 .stararchive 文件，位置由你选择；这里只记录最近打开过的路径，移动文件后需要用「定位」重新链接。
+        </span>
       </footer>
     </section>
 
@@ -174,6 +179,60 @@
       </form>
     </dialog>
 
+    <!-- ========== Word 匹配导入 ========== -->
+    <dialog id="match-dialog" class="dialog match-dialog">
+      <div class="match">
+        <header class="match__head">
+          <h2 id="match-dialog-title" class="dialog__title">匹配 Word 条目</h2>
+          <p id="match-hint" class="match__hint"></p>
+        </header>
+
+        <div class="match__body">
+          <section class="match__col" aria-label="已有条目">
+            <header class="match__col-head">
+              <h3>已有条目（当前时间点）</h3>
+              <span id="match-left-count" class="muted"></span>
+            </header>
+            <ul id="match-left-list" class="match__list"></ul>
+            <button
+              id="match-left-add"
+              class="btn btn--ghost match__add"
+              type="button"
+              title="加一个空白槽位：和右侧 Word 条目连接后，会作为新条目导入"
+            >
+              ＋ 空条目（新建）
+            </button>
+          </section>
+
+          <section class="match__col" aria-label="Word 条目">
+            <header class="match__col-head">
+              <h3>Word 条目</h3>
+              <span id="match-right-count" class="muted"></span>
+            </header>
+            <ul id="match-right-list" class="match__list"></ul>
+            <button
+              id="match-right-add"
+              class="btn btn--ghost match__add"
+              type="button"
+              title="加一个空白槽位：和左侧已有条目连接后，表示该条目在 Word 里没有对应内容，保持原样"
+            >
+              ＋ 空条目（不导入）
+            </button>
+          </section>
+        </div>
+
+        <footer class="match__foot">
+          <span id="match-summary" class="match__summary muted"></span>
+          <div class="match__actions">
+            <button id="match-auto" class="btn" type="button" title="按标题重新做精确 + 相似匹配">重新自动匹配</button>
+            <button id="match-clear" class="btn" type="button">清空连接</button>
+            <button id="match-cancel" class="btn" type="button">取消</button>
+            <button id="match-import" class="btn btn--primary" type="button">导入</button>
+          </div>
+        </footer>
+      </div>
+    </dialog>
+
     <!-- ========== 通用确认 ========== -->
     <dialog id="confirm-dialog" class="dialog">
       <p class="dialog__title">确认</p>
@@ -223,8 +282,12 @@
     <!-- ========== 待更新快速跳转 ========== -->
     <button id="pending-jump" class="pending-jump" type="button" hidden>待更新 ↓</button>
 
+    <!-- ========== 分屏拖动预览 ========== -->
+    <div id="pane-split-preview" class="pane-split-preview" hidden></div>
+
     <!-- ========== 右键菜单 ========== -->
     <div id="context-menu" class="context-menu" role="menu" aria-label="文本操作" hidden></div>
+    <div id="section-context-menu" class="context-menu" role="menu" aria-label="板块操作" hidden></div>
 
     <!-- ========== 引用板块选择 ========== -->
     <dialog id="link-dialog" class="dialog dialog--wide">
@@ -275,7 +338,7 @@
 
     <!-- ========== 板块三点菜单 ========== -->
     <div id="section-menu" class="section-menu" popover role="menu" aria-label="板块操作">
-      <button type="button" data-section-action="import">导入 Word 到当前板块…</button>
+      <button type="button" data-section-action="import">用 Word 匹配导入…</button>
       <button type="button" data-section-action="export">导出 Word…</button>
       <button type="button" data-section-action="clear-keyframes">清除板块当前关键帧…</button>
       <div class="section-menu__sep"></div>

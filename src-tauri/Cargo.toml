@@ -1,6 +1,6 @@
 [package]
 name = "starry-archive"
-version = "0.2.0"
+version = "0.3.0"
 description = "星空档案馆 — 本地离线笔记"
 authors = ["Starsky227"]
 edition = "2024"

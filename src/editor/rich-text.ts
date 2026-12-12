@@ -778,6 +778,23 @@ export function createRichTextEditor(options: RichTextEditorOptions): RichTextEd
   return new RichTextEditor(options);
 }
 
+/**
+ * 只读渲染富文本：不创建编辑器、不响应输入/工具栏。
+ * 用于冻结分屏的静态快照（仍然保留粗体/斜体/引用/行内标签的显示）。
+ */
+export function renderRichText(
+  value: RichTextValue,
+  options: { className?: string; ariaLabel?: string; tagCursor?: Stamp },
+): HTMLElement {
+  const element = document.createElement("div");
+  element.className = `rich-editor rich-editor--readonly ${options.className ?? ""}`.trim();
+  element.contentEditable = "false";
+  element.spellcheck = false;
+  if (options.ariaLabel) element.setAttribute("aria-label", options.ariaLabel);
+  renderValue(element, value.text, value.spans, options.tagCursor);
+  return element;
+}
+
 /* ---------- 渲染 ---------- */
 
 function createTagChip(

@@ -1,11 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 
 import { defaultUnits } from "./time.ts";
+import { parseArchive, serializeArchive } from "./serialize.ts";
 import {
   addEntry,
   addSection,
+  applyMatchedImport,
   deleteRevisionAt,
+  duplicateSection,
+  findEntry,
   newArchive,
   pruneIdleTags,
   removeEntryAt,
@@ -389,4 +394,128 @@ test("隐藏后可以只删除某时间点的关键帧", () => {
 
   doc = deleteRevisionAt(doc, built.entryId, NOV1);
   assert.equal(doc.entries.length, 0);
+});
+
+test("Word 匹配导入：已有条目写新关键帧，不删除也不换 id", () => {
+  let doc = newArchive("匹配导入", units);
+  doc = addSection(doc, { name: "主线", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const first = addEntry(doc, sectionId, NOV1, { title: "山铜城", body: "旧内容" });
+  doc = first.doc;
+  const second = addEntry(doc, sectionId, NOV1, { title: "港口", body: "港口旧" });
+  doc = second.doc;
+
+  doc = applyMatchedImport(doc, sectionId, NOV3, {
+    note: "新的板块备注",
+    updates: [{ entryId: first.entryId, title: "山铜城（首都）", body: "新内容" }],
+    additions: [{ title: "新条目", body: "新正文" }],
+  });
+
+  // 三条条目：原有两条的 id 不变，新增一条；没有任何隐藏/删除版本。
+  assert.equal(doc.entries.length, 3);
+  assert.equal(findEntry(doc, first.entryId)?.revisions.length, 2);
+  assert.equal(findEntry(doc, second.entryId)?.revisions.length, 1);
+  assert.equal(
+    doc.entries.flatMap((entry) => entry.revisions).some((revision) => revision.removed),
+    false,
+  );
+
+  // 新关键帧写在 NOV3；回到 NOV1 仍是旧标题，新增条目更晚才出现。
+  assert.deepEqual(
+    visible(doc, NOV3)[0].entries.map((entry) => entry.title),
+    ["山铜城（首都）", "港口", "新条目"],
+  );
+  assert.deepEqual(
+    visible(doc, NOV1)[0].entries.map((entry) => entry.title),
+    ["山铜城", "港口"],
+  );
+  assert.equal(doc.sections[0].note, "新的板块备注");
+});
+
+test("复制板块：新 id、全部版本保留、条目紧随原板块", () => {
+  let doc = newArchive("复制板块", units);
+  doc = addSection(doc, { name: "山铜城", tags: ["城市"], note: "旧备注" });
+  const sourceId = doc.sections[0].id;
+  const first = addEntry(doc, sourceId, NOV1, {
+    title: "城门",
+    body: "旧城门",
+    spans: [
+      { start: 0, end: 2, bold: true },
+      { start: 2, end: 2, tag: "temporary", tagAt: NOV1 },
+    ],
+  });
+  doc = first.doc;
+  doc = saveRevision(doc, first.entryId, NOV3, { title: "新城门", body: "新城门" });
+  const second = addEntry(doc, sourceId, NOV1, { title: "议会", body: "议会" });
+  doc = second.doc;
+
+  doc = addSection(doc, { name: "港口", tags: [] });
+  const otherId = doc.sections[1].id;
+  const other = addEntry(doc, otherId, NOV1, { title: "码头", body: "码头" });
+  doc = other.doc;
+
+  const result = duplicateSection(doc, sourceId);
+  assert.ok(result.sectionId);
+  const copyId = result.sectionId;
+  doc = result.doc;
+
+  assert.equal(doc.sections.length, 3);
+  assert.equal(doc.sections[1].id, copyId); // 紧跟在原板块后面
+  const copy = doc.sections[1];
+  assert.equal(copy.name, "山铜城（副本）");
+  assert.deepEqual(copy.tags, ["城市"]);
+  assert.equal(copy.note, "旧备注");
+  assert.notEqual(copy.id, sourceId);
+
+  // 条目顺序：原板块两条 → 副本两条 → 另一个板块一条。
+  assert.deepEqual(
+    doc.entries.map((entry) => entry.sectionId),
+    [sourceId, sourceId, copyId, copyId, otherId],
+  );
+
+  const sourceEntries = doc.entries.filter((entry) => entry.sectionId === sourceId);
+  const copyEntries = doc.entries.filter((entry) => entry.sectionId === copyId);
+  assert.equal(sourceEntries.length, 2);
+  assert.equal(copyEntries.length, 2);
+  assert.equal(copyEntries[0].revisions.length, 2);
+  assert.equal(copyEntries[0].revisions[0].title, "城门");
+  assert.equal(copyEntries[0].revisions[1].title, "新城门");
+  assert.notEqual(copyEntries[0].id, sourceEntries[0].id);
+  assert.notEqual(copyEntries[0].revisions[0].id, sourceEntries[0].revisions[0].id);
+  assert.deepEqual(copyEntries[0].revisions[0].spans, sourceEntries[0].revisions[0].spans);
+  assert.notEqual(copyEntries[0].revisions[0].spans, sourceEntries[0].revisions[0].spans);
+
+  const copyTag = copyEntries[0].revisions[0].spans?.find((span) => span.tag);
+  const sourceTag = sourceEntries[0].revisions[0].spans?.find((span) => span.tag);
+  assert.ok(copyTag && sourceTag);
+  assert.deepEqual(copyTag.tagAt, sourceTag.tagAt);
+  assert.notEqual(copyTag.tagAt, sourceTag.tagAt);
+
+  // 改副本的数组不会影响原板块。
+  copy.tags.push("新增");
+  copyEntries[0].revisions[0].spans![0].bold = false;
+  assert.deepEqual(doc.sections[0].tags, ["城市"]);
+  assert.equal(sourceEntries[0].revisions[0].spans?.[0].bold, true);
+
+  // 找不到原板块时原样返回。
+  assert.equal(duplicateSection(doc, "sec-missing").sectionId, null);
+});
+
+test("参考存档（环境变量 STARRY_REFERENCE_ARCHIVE）仍能读出并往返", () => {
+  const path = process.env.STARRY_REFERENCE_ARCHIVE ?? "";
+  if (!path || !existsSync(path)) return; // 没提供参考存档时跳过（和 Word 参考文档同样的做法）
+
+  const doc = parseArchive(readFileSync(path, "utf8"));
+  assert.ok(doc, `参考存档应能解析：${path}`);
+  assert.equal(doc.version, 3);
+  assert.ok(doc.sections.length > 0);
+  assert.ok(doc.entries.length > 0);
+
+  // 读一遍、写回、再读：确认序列化不会丢掉旧存档里的字段/条目。
+  const again = parseArchive(serializeArchive(doc));
+  assert.ok(again, "序列化后的存档应能再次解析");
+  assert.equal(again.sections.length, doc.sections.length);
+  assert.equal(again.entries.length, doc.entries.length);
+  assert.equal(again.meta.name, doc.meta.name);
+  assert.deepEqual(again.meta.units, doc.meta.units);
 });

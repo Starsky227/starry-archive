@@ -91,13 +91,3 @@ export interface ArchiveDoc {
   sections: Section[];
   entries: Entry[];
 }
-
-/** 档案库列表用的轻量摘要。 */
-export interface ArchiveSummary {
-  id: string;
-  name: string;
-  units: TimeUnit[];
-  sectionCount: number;
-  entryCount: number;
-  updatedAt: number;
-}

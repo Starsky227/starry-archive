@@ -4,9 +4,9 @@
  * 数据流：任何改动 → 不可变的 ArchiveDoc → 立刻投影出「当前时间点的版面」→ 渲染；
  * 落盘是防抖的，界面不等 IO。
  *
- * 存档两种形态：
- *  - 库内存档：存在应用数据目录的 archives/ 下（新建档案走这条）
- *  - 外部文件：通过「打开存档…」或双击关联文件打开的 .stararchive，改动直接写回原文件
+ * 存档只有一种形态：用户自己选位置的 `.stararchive` 文件。
+ *  - 新建档案先在内存里编辑，第一次保存时才让用户选位置（和 Word / Excel 一致）
+ *  - 打开存档 / 双击关联文件 / 另存为都写回文件本身；应用数据目录只记最近路径
  */
 
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
@@ -18,8 +18,10 @@ import {
   NEW_SECTION_NOTE,
   addEntry,
   addSection,
+  applyMatchedImport,
   deleteEntryForever,
   deleteRevisionAt,
+  duplicateSection,
   findEntry,
   newArchive,
   newId,
@@ -47,6 +49,9 @@ import {
   type ProjectedSection,
 } from "./domain/project.ts";
 import { spansEqual } from "./domain/marks.ts";
+import { autoMatchTitles } from "./domain/match.ts";
+import { serializeArchive } from "./domain/serialize.ts";
+import { compareVersions } from "./domain/version.ts";
 import {
   UNIT_PRESETS,
   compareStamps,
@@ -68,6 +73,7 @@ import {
   editorFromNode,
   hideFormatToolbar,
   refreshRichEditors,
+  renderRichText,
   type RichTextEditor,
 } from "./editor/rich-text.ts";
 import {
@@ -79,18 +85,18 @@ import {
 } from "./docx.ts";
 import { Timeline, type TimelineDocument } from "./ui/timeline.ts";
 import {
-  archiveStorageDir,
   isTauri,
-  listStoredArchives,
-  openArchiveFolder,
-  readArchiveDoc,
+  listRecentArchives,
+  openExternalUrl,
   readArchiveFile,
-  removeArchiveDoc,
+  removeRecentArchive,
+  revealFile,
   startupArchivePath,
-  writeArchiveDoc,
+  touchRecentArchive,
   writeArchiveFile,
-  type StoredArchive,
+  type RecentArchive,
 } from "./storage.ts";
+import { APP_VERSION, RELEASES_PAGE, fetchLatestRelease } from "./update.ts";
 
 /* ---------- 取元素 ---------- */
 
@@ -105,7 +111,8 @@ const screenPicker = must<HTMLElement>("#screen-picker");
 const screenArchive = must<HTMLElement>("#screen-archive");
 const archiveGrid = must<HTMLElement>("#archive-grid");
 const pickerEmpty = must<HTMLElement>("#picker-empty");
-const storagePathEl = must<HTMLElement>("#storage-path");
+const btnCheckUpdate = must<HTMLButtonElement>("#btn-check-update");
+const btnOpenArchive = must<HTMLButtonElement>("#btn-open-archive");
 const btnNewArchive = must<HTMLButtonElement>("#btn-new-archive");
 
 const btnBack = must<HTMLButtonElement>("#btn-back");
@@ -169,8 +176,10 @@ const entryPicker = must<HTMLElement>("#entry-picker");
 const entryPickerList = must<HTMLUListElement>("#entry-picker-list");
 
 const contextMenu = must<HTMLElement>("#context-menu");
+const sectionContextMenu = must<HTMLElement>("#section-context-menu");
 const inlineTagPickerEl = must<HTMLElement>("#tag-picker");
 const pendingJumpBtn = must<HTMLButtonElement>("#pending-jump");
+const paneSplitPreviewEl = must<HTMLElement>("#pane-split-preview");
 const linkDialog = must<HTMLDialogElement>("#link-dialog");
 const linkDialogTitle = must<HTMLElement>("#link-dialog-title");
 const linkSearchEl = must<HTMLInputElement>("#link-search");
@@ -178,6 +187,21 @@ const linkTagFilterEl = must<HTMLElement>("#link-tag-filter");
 const linkListEl = must<HTMLUListElement>("#link-list");
 const linkCountEl = must<HTMLElement>("#link-count");
 const linkCancelBtn = must<HTMLButtonElement>("#link-cancel");
+
+const matchDialog = must<HTMLDialogElement>("#match-dialog");
+const matchDialogTitle = must<HTMLElement>("#match-dialog-title");
+const matchHintEl = must<HTMLElement>("#match-hint");
+const matchLeftList = must<HTMLUListElement>("#match-left-list");
+const matchRightList = must<HTMLUListElement>("#match-right-list");
+const matchLeftCount = must<HTMLElement>("#match-left-count");
+const matchRightCount = must<HTMLElement>("#match-right-count");
+const matchLeftAdd = must<HTMLButtonElement>("#match-left-add");
+const matchRightAdd = must<HTMLButtonElement>("#match-right-add");
+const matchSummaryEl = must<HTMLElement>("#match-summary");
+const matchAutoBtn = must<HTMLButtonElement>("#match-auto");
+const matchClearBtn = must<HTMLButtonElement>("#match-clear");
+const matchCancelBtn = must<HTMLButtonElement>("#match-cancel");
+const matchImportBtn = must<HTMLButtonElement>("#match-import");
 const linkPreview = must<HTMLElement>("#link-preview");
 const linkPreviewTitle = must<HTMLElement>("#link-preview-title");
 const linkPreviewTags = must<HTMLElement>("#link-preview-tags");
@@ -237,15 +261,94 @@ interface TagPickerState {
   end: number;
 }
 
+/** 匹配窗口左侧：当前时间点已有条目，或用户新加的空白槽位（导入时新建条目）。 */
+interface MatchLeftItem {
+  key: string;
+  kind: "existing" | "new";
+  entryId: string | null;
+  title: string;
+  body: string;
+}
+
+/** 匹配窗口右侧：Word 里的条目，或用户新加的空白槽位（导入时表示「保持不变」）。 */
+interface MatchRightItem {
+  key: string;
+  kind: "word" | "empty";
+  title: string;
+  body: string;
+  /** 指向 `content.entries` 的下标；空白槽位为 null。 */
+  wordIndex: number | null;
+}
+
+interface MatchState {
+  sectionId: string;
+  content: DocxContent;
+  left: MatchLeftItem[];
+  right: MatchRightItem[];
+  /** leftKey → rightKey，一对一。 */
+  links: Map<string, string>;
+  selected: { side: "left" | "right"; key: string } | null;
+  nextSlot: number;
+  autoExact: number;
+  autoSimilar: number;
+}
+
+/** 一个分屏：自己的板块、冻结时间点和滚动位置。 */
+interface PaneState {
+  id: string;
+  sectionId: string | null;
+  frozen: boolean;
+  /** 冻结时锁定的时间点；未冻结为 null。 */
+  frozenCursor: Stamp | null;
+  scrollTop: number;
+  /** 下一次渲染跳过「恢复旧滚动位置」，用于刚打开新板块时分屏回到顶部。 */
+  scrollReset: boolean;
+}
+
+type PaneLayout =
+  | { kind: "leaf"; paneId: string }
+  | {
+      kind: "split";
+      direction: "row" | "column";
+      /** 第一个子节点占的比例（0~1）。 */
+      ratio: number;
+      first: PaneLayout;
+      second: PaneLayout;
+    };
+
+type SplitLayout = Extract<PaneLayout, { kind: "split" }>;
+
+type PaneSplitIntent =
+  | { kind: "split"; direction: "row" | "column"; boundary: number }
+  | { kind: "merge" };
+
+interface PaneSplitDrag {
+  paneId: string;
+  paneEl: HTMLElement;
+  handle: HTMLButtonElement;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  rect: DOMRect;
+  intent: PaneSplitIntent | null;
+  clientX: number;
+  clientY: number;
+}
+
 interface State {
-  archives: StoredArchive[];
+  recent: RecentArchive[];
   doc: ArchiveDoc | null;
-  /** 非空表示当前编辑的是外部存档文件，写回这个路径。 */
-  externalPath: string | null;
+  /** 当前文件路径；null 表示新建后还没选保存位置（未命名）。 */
+  docPath: string | null;
+  /** 上次保存/打开时的序列化快照，用来判断未命名档案有没有改动过。 */
+  savedSnapshot: string;
   cursor: Stamp;
-  /** 当前正在看的板块；null 表示还没选，版面留空。 */
-  activeSectionId: string | null;
-  /** 选中的标签（可多选）；板块必须同时具备全部选中标签才算命中。 */
+  /** 分屏：每个 pane 有自己的板块和冻结时间点。 */
+  panes: PaneState[];
+  paneLayout: PaneLayout;
+  activePaneId: string;
+  /** 侧栏里选中的板块；和右侧各分屏展示的板块无关。 */
+  selectedSectionId: string | null;  /** 选中的标签（可多选）；板块必须同时具备全部选中标签才算命中。 */
   tagFilter: string[];
   /** 板块搜索框内容。 */
   sectionQuery: string;
@@ -258,7 +361,13 @@ interface State {
   /** 正在打开哪个板块的三点菜单；trigger 用于定位。 */
   sectionMenu: { sectionId: string; trigger: HTMLElement } | null;
   /** 板块内快速跳转/排序浮层。 */
-  entryJump: { sectionId: string; trigger: HTMLElement } | null;
+  entryJump: {
+    sectionId: string;
+    at: Stamp;
+    paneId: string;
+    readOnly: boolean;
+    trigger: HTMLElement;
+  } | null;
   /** 条目的三点菜单。 */
   entryMenu: { entryId: string; sectionId: string; trigger: HTMLElement } | null;
   /** (+条目 ▾) 的找回条目浮层。 */
@@ -273,14 +382,31 @@ interface State {
   textMenu: LinkSelection | null;
   /** 当前打开的「插入标签」浮窗。 */
   inlineTagPicker: TagPickerState | null;
+  /** Word 匹配导入对话框；null 表示没打开。 */
+  match: MatchState | null;
 }
 
+const INITIAL_PANE_ID = "pane-main";
+
 const state: State = {
-  archives: [],
+  recent: [],
   doc: null,
-  externalPath: null,
+  docPath: null,
+  savedSnapshot: "",
   cursor: [1, 1, 1],
-  activeSectionId: null,
+  panes: [
+    {
+      id: INITIAL_PANE_ID,
+      sectionId: null,
+      frozen: false,
+      frozenCursor: null,
+      scrollTop: 0,
+      scrollReset: false,
+    },
+  ],
+  paneLayout: { kind: "leaf", paneId: INITIAL_PANE_ID },
+  activePaneId: INITIAL_PANE_ID,
+  selectedSectionId: null,
   tagFilter: [],
   sectionQuery: "",
   unitDraft: defaultUnits(),
@@ -296,10 +422,13 @@ const state: State = {
   linkPreview: null,
   textMenu: null,
   inlineTagPicker: null,
+  match: null,
 };
 
 /** 正在拖拽的板块 id（HTML5 DnD 的 dragover 阶段读不到 dataTransfer）。 */
 let draggingSectionId: string | null = null;
+/** 拖拽结束时间：紧跟着的 click 不要误当成「选择」。 */
+let lastSectionDragAt = 0;
 
 const timeline = new Timeline(
   {
@@ -313,6 +442,56 @@ const timeline = new Timeline(
     renderView();
   },
 );
+
+/* ---------- 分屏 ---------- */
+
+function paneById(paneId: string): PaneState | undefined {
+  return state.panes.find((pane) => pane.id === paneId);
+}
+
+function activePane(): PaneState {
+  return state.panes.find((pane) => pane.id === state.activePaneId) ?? state.panes[0]!;
+}
+
+/** 分屏此刻实际显示的时间点：冻结的用快照时间，没冻结的跟全局游标。 */
+function paneDisplayCursor(pane: PaneState): Stamp {
+  return pane.frozen && pane.frozenCursor ? pane.frozenCursor : state.cursor;
+}
+
+function openSectionIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const pane of state.panes) {
+    if (pane.sectionId) ids.add(pane.sectionId);
+  }
+  return ids;
+}
+
+function resetPanes(sectionId: string | null = null): void {
+  const id = newId("pane");
+  state.panes = [
+    {
+      id,
+      sectionId,
+      frozen: false,
+      frozenCursor: null,
+      scrollTop: 0,
+      scrollReset: false,
+    },
+  ];
+  state.paneLayout = { kind: "leaf", paneId: id };
+  state.activePaneId = id;
+}
+
+function paneScrollElement(paneId: string): HTMLElement | null {
+  return boardEl.querySelector<HTMLElement>(
+    `.pane[data-pane-id="${paneId}"] .pane__scroll`,
+  );
+}
+
+/** 找到某个 DOM 元素所在的分屏，用于「在来源分屏里打开引用目标」。 */
+function paneIdForElement(element: Element | null): string | undefined {
+  return element?.closest<HTMLElement>(".pane")?.dataset.paneId;
+}
 
 /* ---------- 小工具 ---------- */
 
@@ -494,10 +673,12 @@ function setScreen(name: "picker" | "archive"): void {
 /* ---------- 落盘 ---------- */
 
 let saveTimer: number | undefined;
-let saving = false;
+/** 写盘串行化：后一次保存会等前一次结束，避免旧内容覆盖新内容。 */
+let saveChain: Promise<boolean> = Promise.resolve(true);
 
 function persist(): void {
-  if (!state.doc) return;
+  // 未命名档案还没有目标文件：改动只留在内存里，等第一次保存时再选位置。
+  if (!state.doc || !state.docPath) return;
   if (saveTimer !== undefined) window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     saveTimer = undefined;
@@ -505,73 +686,114 @@ function persist(): void {
   }, 250);
 }
 
-async function flush(): Promise<void> {
+/** 把当前文档写到 docPath；返回是否成功。未命名文件直接返回 false（不提示）。 */
+function flush(): Promise<boolean> {
   const doc = state.doc;
-  if (!doc) return;
+  if (!doc) return Promise.resolve(true);
+
+  const path = state.docPath;
+  if (!path) return Promise.resolve(false);
 
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
   }
-  if (saving) {
-    persist();
-    return;
-  }
 
-  saving = true;
-  try {
-    if (state.externalPath) await writeArchiveFile(state.externalPath, doc);
-    else await writeArchiveDoc(doc);
-  } catch (err) {
-    console.error("保存档案失败", err);
-    await askConfirm("档案保存失败，可能是目标文件或目录没有写权限。", "知道了");
-  } finally {
-    saving = false;
-  }
+  const run = saveChain.then(async () => {
+    try {
+      await writeArchiveFile(path, doc);
+      // 写盘期间文档可能已经被改/被替换：只有仍是同一份文档才更新「已保存」快照，
+      // 否则会把新改动误标成已保存。
+      if (state.doc === doc && state.docPath === path) {
+        state.savedSnapshot = serializeArchive(doc);
+      }
+      return true;
+    } catch (err) {
+      console.error("保存档案失败", err);
+      await askConfirm("档案保存失败，可能是目标文件或目录没有写权限。", "知道了");
+      return false;
+    }
+  });
+  saveChain = run;
+  return run;
 }
 
-/* ---------- 档案库 ---------- */
+/* ---------- 档案库（最近打开） ---------- */
 
 async function refreshPicker(): Promise<void> {
-  state.archives = await listStoredArchives();
+  state.recent = await listRecentArchives();
   renderPicker();
+}
+
+function makeCardAction(label: string, title: string): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "archive-card__action";
+  btn.title = title;
+  btn.textContent = label;
+  return btn;
 }
 
 function renderPicker(): void {
   archiveGrid.replaceChildren();
-  pickerEmpty.hidden = state.archives.length > 0;
+  pickerEmpty.hidden = state.recent.length > 0;
 
-  for (const item of state.archives) {
+  for (const item of state.recent) {
     const card = document.createElement("article");
-    card.className = "archive-card";
+    card.className = item.exists ? "archive-card" : "archive-card archive-card--missing";
     card.tabIndex = 0;
+    card.title = item.path;
 
     const name = document.createElement("h2");
     name.className = "archive-card__name";
     name.textContent = item.name;
 
+    const path = document.createElement("p");
+    path.className = "archive-card__path";
+    path.textContent = item.path;
+
     const meta = document.createElement("p");
     meta.className = "archive-card__meta";
-    meta.textContent = `最后修改 ${formatWallTime(item.updatedAt)}`;
+    meta.textContent = item.exists
+      ? `最后修改 ${formatWallTime(item.updatedAt)}`
+      : "文件已移动或删除";
 
-    const del = document.createElement("button");
-    del.type = "button";
-    del.className = "icon-btn archive-card__del";
-    del.title = "删除档案";
-    del.textContent = "🗑";
-    del.addEventListener("click", async (event) => {
+    const actions = document.createElement("div");
+    actions.className = "archive-card__actions";
+
+    const reveal = makeCardAction("📂", "在文件夹中显示");
+    reveal.addEventListener("click", (event) => {
       event.stopPropagation();
-      await deleteArchive(item);
+      void revealRecent(item);
     });
+    actions.append(reveal);
 
-    card.append(name, meta, del);
+    if (!item.exists) {
+      const locate = makeCardAction("定位", "文件被移动或改名了？重新选择它的位置");
+      locate.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void relocateRecent(item);
+      });
+      actions.append(locate);
+    }
+
+    const remove = makeCardAction("✕", "从最近列表移除（不会删除文件）");
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void forgetRecent(item);
+    });
+    actions.append(remove);
+
+    card.append(name, path, meta, actions);
     card.addEventListener("click", () => {
-      void openLibraryArchive(item.id);
+      void openRecentArchive(item);
     });
     card.addEventListener("keydown", (event) => {
+      // 焦点在卡片里的操作按钮上时，别把 Enter/空格同时当成「打开」。
+      if (event.target !== card) return;
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        void openLibraryArchive(item.id);
+        void openRecentArchive(item);
       }
     });
 
@@ -579,29 +801,167 @@ function renderPicker(): void {
   }
 }
 
-async function deleteArchive(item: StoredArchive): Promise<void> {
-  const ok = await askConfirm(`删除档案《${item.name}》？这会删掉整个文件，无法撤销。`, "删除");
+async function forgetRecent(item: RecentArchive): Promise<void> {
+  const ok = await askConfirm(
+    `从最近列表移除《${item.name}》？\n只移除这条记录，不会删除文件：\n${item.path}`,
+    "从列表移除",
+  );
   if (!ok) return;
 
-  await removeArchiveDoc(item.id);
+  await removeRecentArchive(item.path);
   await refreshPicker();
 }
 
-/** 打开库内存档。 */
-async function openLibraryArchive(id: string): Promise<void> {
-  const doc = await readArchiveDoc(id);
-  if (!doc) {
-    await askConfirm("档案读取失败，文件可能已损坏。", "知道了");
-    return;
+async function revealRecent(item: RecentArchive): Promise<void> {
+  try {
+    await revealFile(item.path);
+  } catch (err) {
+    console.error("打开文件所在目录失败", err);
+    showToast("打不开文件所在目录");
   }
-  await openDocument(doc, null);
 }
 
-/** 打开一份文档（库内或外部文件）。 */
-async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promise<void> {
+/** 文件被移动/改名后重新指定位置；只更新最近记录，不改文件内容。 */
+async function relocateRecent(item: RecentArchive): Promise<void> {
+  const picked = await pickArchiveFile();
+  if (!picked) return;
+
+  const doc = await readArchiveFile(picked);
+  if (!doc) {
+    await askConfirm("这个文件不是有效的星空档案馆存档。", "知道了");
+    return;
+  }
+
+  await removeRecentArchive(item.path);
+  await touchRecentArchive(picked, doc);
+  await refreshPicker();
+  showToast("已更新最近记录");
+}
+
+/** 打开最近列表里的文件；文件不在了就引导重新定位。 */
+async function openRecentArchive(item: RecentArchive): Promise<void> {
+  if (!item.exists) {
+    const choice = await askChoice(
+      `《${item.name}》的文件不在了：\n${item.path}\n\n可以重新选择它的位置，或只从最近列表移除。`,
+      {
+        ok: "重新定位…",
+        alt: "从列表移除",
+        cancel: "取消",
+        okTone: "primary",
+        altTone: "danger",
+      },
+    );
+    if (choice === "ok") await relocateRecent(item);
+    else if (choice === "alt") {
+      await removeRecentArchive(item.path);
+      await refreshPicker();
+    }
+    return;
+  }
+
+  if (!(await confirmDiscardCurrent("打开别的档案"))) return;
+
+  const doc = await readArchiveFile(item.path);
+  if (!doc) {
+    const remove = await askConfirm(
+      `无法读取《${item.name}》：文件不是有效的星空档案馆存档。\n要从最近列表移除这条记录吗？（不会删除文件）`,
+      "从列表移除",
+    );
+    if (remove) {
+      await removeRecentArchive(item.path);
+      await refreshPicker();
+    }
+    return;
+  }
+
+  await openDocument(doc, item.path);
+  await touchRecentArchive(item.path, doc);
+  await refreshPicker();
+  showToast("已打开存档");
+}
+
+async function pickArchiveFile(): Promise<string | null> {
+  if (!isTauri) {
+    await askConfirm("浏览器预览模式读不了本地文件，请用桌面版。", "知道了");
+    return null;
+  }
+
+  const picked = await openFileDialog({
+    multiple: false,
+    filters: [{ name: "星空档案馆存档", extensions: ["stararchive", "json"] }],
+  });
+  return typeof picked === "string" && picked.trim() ? picked : null;
+}
+
+/* ---------- 检查更新 ---------- */
+
+let checkingUpdate = false;
+
+async function openReleasePage(url: string): Promise<void> {
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    console.error("打开发布页失败", err);
+    showToast("打不开系统浏览器");
+  }
+}
+
+/** 读 GitHub 最新 release 和当前版本比较；只打开发布页，不自动下载安装。 */
+async function checkForUpdates(): Promise<void> {
+  if (checkingUpdate) return;
+
+  checkingUpdate = true;
+  btnCheckUpdate.disabled = true;
+  btnCheckUpdate.textContent = "检查中…";
+
+  try {
+    const release = await fetchLatestRelease();
+    if (!release) {
+      const open = await askConfirm(
+        "检查更新失败：没能获取最新版本信息（可能被网络或 GitHub 限流拦住了）。\n要打开发布页手动查看吗？",
+        "打开发布页",
+      );
+      if (open) await openReleasePage(RELEASES_PAGE);
+      return;
+    }
+
+    const cmp = compareVersions(release.tag, APP_VERSION);
+    if (cmp > 0) {
+      const detail = release.name && release.name !== release.tag ? `${release.name}\n\n` : "";
+      const open = await askConfirm(
+        `发现新版本 ${release.tag}（当前 ${APP_VERSION}）。\n\n${detail}要打开发布页下载吗？`,
+        "打开发布页",
+      );
+      if (open) await openReleasePage(release.url);
+    } else if (cmp === 0) {
+      await askConfirm(`已是最新版本（${APP_VERSION}）。`, "知道了");
+    } else {
+      await askConfirm(
+        `当前版本 ${APP_VERSION} 比线上最新发布 ${release.tag} 更新。`,
+        "知道了",
+      );
+    }
+  } catch (err) {
+    console.error("检查更新失败", err);
+    const open = await askConfirm(
+      "检查更新失败，请检查网络连接后重试。\n要打开发布页手动查看吗？",
+      "打开发布页",
+    );
+    if (open) await openReleasePage(RELEASES_PAGE);
+  } finally {
+    checkingUpdate = false;
+    btnCheckUpdate.disabled = false;
+    btnCheckUpdate.textContent = "检查更新";
+  }
+}
+
+/** 打开一份文档；docPath 为 null 表示新建后还没选保存位置。 */
+async function openDocument(doc: ArchiveDoc, docPath: string | null): Promise<void> {
   state.doc = doc;
-  state.externalPath = externalPath;
-  state.activeSectionId = null;
+  state.docPath = docPath;
+  state.savedSnapshot = serializeArchive(doc);
+  state.selectedSectionId = null;
+  resetPanes();
   state.tagFilter = [];
   state.sectionQuery = "";
   sectionSearchEl.value = "";
@@ -624,6 +984,7 @@ async function openDocument(doc: ArchiveDoc, externalPath: string | null): Promi
   closeTextContextMenu();
   closeTagPicker();
   closeLinkPreview();
+  closeMatchDialog();
   hidePendingJump();
   hideFormatToolbar();
   setScreen("archive");
@@ -653,9 +1014,12 @@ function updatePathLabel(): void {
     return;
   }
 
-  const text = state.externalPath ? `打开中：${state.externalPath}` : `库内存档 · ${doc.meta.name}`;
+  const text = state.docPath
+    ? state.docPath
+    : `未命名 · ${doc.meta.name}（尚未保存）`;
   menubarPathEl.textContent = text;
-  menubarPathEl.title = state.externalPath ?? "";
+  menubarPathEl.title = state.docPath ?? "第一次保存时选择存放位置";
+  updateMenuState();
 }
 
 /* ---------- 档案主页渲染 ---------- */
@@ -693,13 +1057,11 @@ function renderView(): void {
   closeEntryMenu();
   closeEntryPicker();
 
-  // 单板块视图里 scrollTop 就是「视窗距板块顶端」的距离。
-  // 保存/切时间点都会重建版面，这里原样恢复，避免锚点计算把视窗带跑。
-  const scrollTop = boardEl.scrollTop;
+  // 分屏各自保存滚动位置；重建后按 pane.scrollTop 还原。
   const projected = projectSections(doc, state.cursor);
   renderHeader(doc);
   renderSidebar(doc, projected);
-  renderBoard(doc, projected);
+  renderBoard(doc);
   markBrokenLinks();
   refreshArchiveSaveButton();
 
@@ -707,7 +1069,7 @@ function renderView(): void {
   refreshRichEditors(boardEl);
   refreshPendingJump();
 
-  boardEl.scrollTop = scrollTop;
+  restorePaneScrolls();
 }
 
 function renderHeader(doc: ArchiveDoc): void {
@@ -816,6 +1178,7 @@ function sectionMatchesQuery(section: Section, query: string): boolean {
 }
 
 function renderSectionList(projected: ProjectedSection[]): void {
+  closeSectionContextMenu();
   sectionListEl.replaceChildren();
   const query = state.sectionQuery.trim().toLocaleLowerCase();
   const filterActive = state.tagFilter.length > 0;
@@ -861,8 +1224,13 @@ function sectionRow(item: ProjectedSection, highlighted: boolean): HTMLLIElement
   li.draggable = true;
   li.tabIndex = 0;
   li.setAttribute("role", "button");
-  li.title = "拖到右侧版面打开；Enter 打开";
-  if (state.activeSectionId === item.section.id) li.classList.add("is-active");
+  li.setAttribute("aria-pressed", String(state.selectedSectionId === item.section.id));
+  li.title = "单击选择；拖到右侧版面打开；Enter 打开";
+  const openIds = openSectionIds();
+  const activeSectionId = activePane().sectionId;
+  if (openIds.has(item.section.id)) li.classList.add("is-active");
+  if (activeSectionId === item.section.id) li.classList.add("is-active-pane");
+  if (state.selectedSectionId === item.section.id) li.classList.add("is-selected");
   if (highlighted) li.classList.add("is-matched");
 
   const name = document.createElement("span");
@@ -880,11 +1248,21 @@ function sectionRow(item: ProjectedSection, highlighted: boolean): HTMLLIElement
   if (hasPending) label.append(pendingDot());
 
   li.append(label, count);
-  // 单击不再打开板块：只保留拖到版面打开；Enter 作为键盘替代。
+  // 单击只选择（和右侧展示解耦）；拖到版面或 Enter 才打开。
+  li.addEventListener("click", () => {
+    if (Date.now() - lastSectionDragAt < 250) return;
+    toggleSectionSelection(item.section.id);
+  });
   li.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter") return;
-    event.preventDefault();
-    selectSection(item.section.id);
+    if (event.key === "Enter") {
+      event.preventDefault();
+      selectSection(item.section.id);
+      return;
+    }
+    if (event.key === " ") {
+      event.preventDefault();
+      toggleSectionSelection(item.section.id);
+    }
   });
   li.addEventListener("dragstart", (event) => {
     draggingSectionId = item.section.id;
@@ -901,19 +1279,133 @@ function sectionRow(item: ProjectedSection, highlighted: boolean): HTMLLIElement
   return li;
 }
 
+/** 切换侧栏选中项；不会打开/切换右侧板块。 */
+function toggleSectionSelection(sectionId: string): void {
+  state.selectedSectionId = state.selectedSectionId === sectionId ? null : sectionId;
+  syncSectionSelectionStyles();
+}
+
+/** 只更新行的选中样式，避免整张列表重绘导致滚动位置跳动。 */
+function syncSectionSelectionStyles(): void {
+  for (const row of sectionListEl.querySelectorAll<HTMLElement>(".section-link")) {
+    const selected = row.dataset.sectionId === state.selectedSectionId;
+    row.classList.toggle("is-selected", selected);
+    row.setAttribute("aria-pressed", String(selected));
+  }
+}
+
+/** 侧栏里标出「在任一分屏中打开」和「当前活动分屏」的板块。 */
+function syncSidebarPaneMarkers(): void {
+  const open = openSectionIds();
+  const activeSectionId = activePane().sectionId;
+  for (const row of sectionListEl.querySelectorAll<HTMLElement>(".section-link")) {
+    const sectionId = row.dataset.sectionId ?? "";
+    row.classList.toggle("is-active", open.has(sectionId));
+    row.classList.toggle("is-active-pane", activeSectionId === sectionId);
+  }
+}
+
+/** 切换活动分屏：只更新高亮，不重建版面，避免打断输入/滚动。 */
+function setActivePane(paneId: string): void {
+  if (state.activePaneId === paneId) return;
+  if (!paneById(paneId)) return;
+  state.activePaneId = paneId;
+  for (const paneEl of boardEl.querySelectorAll<HTMLElement>(".pane")) {
+    paneEl.classList.toggle("is-active", paneEl.dataset.paneId === paneId);
+  }
+  syncSidebarPaneMarkers();
+  refreshPendingJump();
+}
+
 function finishSectionDrag(): void {
   draggingSectionId = null;
+  lastSectionDragAt = Date.now();
   document.body.classList.remove("is-section-dragging");
   boardEl.classList.remove("is-section-drop-target");
+  for (const el of boardEl.querySelectorAll(".pane.is-section-drop-target")) {
+    el.classList.remove("is-section-drop-target");
+  }
   for (const el of sectionListEl.querySelectorAll(".is-dragging")) {
     el.classList.remove("is-dragging");
   }
 }
+
+/** 把板块打开到指定分屏；不改动其他分屏。 */
+function openSectionInPane(paneId: string, sectionId: string): void {
+  const pane = paneById(paneId);
+  if (!pane) return;
+  pane.sectionId = sectionId;
+  pane.scrollTop = 0;
+  pane.scrollReset = true;
+  state.activePaneId = pane.id;
+  renderView();
+}
+
 function selectSection(sectionId: string): void {
   if (!state.doc) return;
-  state.activeSectionId = sectionId;
-  boardEl.scrollTop = 0;
-  renderView();
+  openSectionInPane(activePane().id, sectionId);
+}
+
+/* ---------- 板块右键菜单 ---------- */
+
+let sectionContextId: string | null = null;
+
+function closeSectionContextMenu(): void {
+  sectionContextMenu.hidden = true;
+  sectionContextMenu.replaceChildren();
+  sectionContextId = null;
+}
+
+function openSectionContextMenu(sectionId: string, x: number, y: number): void {
+  sectionContextId = sectionId;
+  sectionContextMenu.replaceChildren();
+
+  const open = document.createElement("button");
+  open.type = "button";
+  open.dataset.sectionContextAction = "open";
+  open.textContent = "打开板块";
+
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.dataset.sectionContextAction = "duplicate";
+  copy.textContent = "复制板块";
+
+  sectionContextMenu.append(open, copy);
+  sectionContextMenu.hidden = false;
+
+  const width = sectionContextMenu.offsetWidth;
+  const height = sectionContextMenu.offsetHeight;
+  const margin = 8;
+  let left = x;
+  let top = y;
+  if (left + width > window.innerWidth - margin) left = window.innerWidth - width - margin;
+  if (top + height > window.innerHeight - margin) top = y - height;
+  left = Math.max(margin, left);
+  top = Math.max(margin, top);
+
+  sectionContextMenu.style.left = `${Math.round(left)}px`;
+  sectionContextMenu.style.top = `${Math.round(top)}px`;
+}
+
+/** 复制板块：保留全部版本，选中副本但不切换右侧版面。 */
+function copySection(sectionId: string): void {
+  const doc = state.doc;
+  if (!doc) return;
+
+  const result = duplicateSection(doc, sectionId);
+  if (!result.sectionId) return;
+
+  state.doc = result.doc;
+  state.selectedSectionId = result.sectionId;
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+
+  const copy = result.doc.sections.find((section) => section.id === result.sectionId);
+  sectionListEl
+    .querySelector<HTMLElement>(`[data-section-id="${result.sectionId}"]`)
+    ?.scrollIntoView({ block: "nearest" });
+  showToast(`已复制板块《${copy?.name ?? "副本"}》`);
 }
 
 /* ---------- 全部标签浮层 ---------- */
@@ -1034,6 +1526,17 @@ function renderSectionTagChips(container: HTMLElement, section: Section): void {
   add.title = "修改板块标签";
   add.addEventListener("click", () => openSectionTagPicker(section.id, add));
   container.append(add);
+}
+
+/** 冻结快照里的标签只展示，不响应点击。 */
+function renderStaticTagChips(container: HTMLElement, section: Section): void {
+  container.replaceChildren();
+  for (const tag of section.tags) {
+    const chip = document.createElement("span");
+    chip.className = "chip chip--tag chip--static";
+    chip.textContent = tag;
+    container.append(chip);
+  }
 }
 
 /* ---------- 新建板块菜单 ---------- */
@@ -1168,7 +1671,7 @@ function scheduleLinkPreviewClose(): void {
   }, 180);
 }
 
-function jumpToSection(sectionId: string): void {
+function jumpToSection(sectionId: string, paneId?: string): void {
   const doc = state.doc;
   if (!doc) return;
 
@@ -1179,14 +1682,17 @@ function jumpToSection(sectionId: string): void {
     return;
   }
 
+  const pane = (paneId ? paneById(paneId) : undefined) ?? activePane();
   state.tagFilter = [];
-  state.activeSectionId = section.id;
+  pane.sectionId = section.id;
+  pane.scrollTop = 0;
+  pane.scrollReset = true;
+  state.activePaneId = pane.id;
   closeTagsPopover();
   closeLinkPreview();
   closeTextContextMenu();
   closeTagPicker();
   renderView();
-  boardEl.scrollTop = 0;
 }
 
 /** 目标板块被删掉的引用标成虚线；Word 导出仍然只输出显示文字。 */
@@ -1210,20 +1716,27 @@ function hidePendingJump(): void {
 }
 
 function updatePendingJump(): void {
-  const doc = state.doc;
-  if (!doc || !state.activeSectionId) {
+  const pane = activePane();
+  if (!state.doc || !pane.sectionId) {
     hidePendingJump();
     return;
   }
 
-  const tags = [...boardEl.querySelectorAll<HTMLElement>(".inline-tag--pending")];
+  const paneEl = boardEl.querySelector<HTMLElement>(`.pane[data-pane-id="${pane.id}"]`);
+  const scroll = paneEl?.querySelector<HTMLElement>(".pane__scroll");
+  if (!paneEl || !scroll) {
+    hidePendingJump();
+    return;
+  }
+
+  const tags = [...scroll.querySelectorAll<HTMLElement>(".inline-tag--pending")];
   if (tags.length === 0) {
     hidePendingJump();
     return;
   }
 
-  const boardRect = boardEl.getBoundingClientRect();
-  const sticky = boardEl.querySelector<HTMLElement>(".section-card__sticky");
+  const boardRect = scroll.getBoundingClientRect();
+  const sticky = paneEl.querySelector<HTMLElement>(".section-card__sticky");
   const top = Math.max(
     boardRect.top,
     sticky ? sticky.getBoundingClientRect().bottom : boardRect.top,
@@ -1701,7 +2214,7 @@ function renderLinkPicker(): void {
       badge.className = "badge badge--warn";
       badge.textContent = "当前引用";
       main.append(badge);
-    } else if (section.id === state.activeSectionId) {
+    } else if (section.id === activePane().sectionId) {
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = "当前板块";
@@ -1776,7 +2289,7 @@ async function runTextContextAction(action: string): Promise<void> {
   switch (action) {
     case "open": {
       const sectionId = link?.dataset.sectionId;
-      if (sectionId) jumpToSection(sectionId);
+      if (sectionId) jumpToSection(sectionId, paneIdForElement(link));
       break;
     }
     case "change": {
@@ -1890,16 +2403,26 @@ function positionSectionMenu(): void {
 
 /* ---------- 板块内快速跳转 / 拖动排序 ---------- */
 
-function openEntryJump(sectionId: string, trigger: HTMLElement): void {
+function openEntryJump(
+  sectionId: string,
+  at: Stamp,
+  trigger: HTMLElement,
+  paneId: string,
+  readOnly: boolean,
+): void {
   const doc = state.doc;
   if (!doc) return;
 
-  if (entryJump.matches(":popover-open") && state.entryJump?.sectionId === sectionId) {
+  if (
+    entryJump.matches(":popover-open") &&
+    state.entryJump?.sectionId === sectionId &&
+    state.entryJump.paneId === paneId
+  ) {
     closeEntryJump();
     return;
   }
 
-  state.entryJump = { sectionId, trigger };
+  state.entryJump = { sectionId, at: [...at], paneId, readOnly, trigger };
   renderEntryJump();
 
   if (entryJump.matches(":popover-open")) {
@@ -1946,7 +2469,7 @@ function renderEntryJump(): void {
   const jump = state.entryJump;
   if (!doc || !jump) return;
 
-  const projected = projectSections(doc, state.cursor).find(
+  const projected = projectSections(doc, jump.at).find(
     (item) => item.section.id === jump.sectionId,
   );
   if (!projected) {
@@ -1967,7 +2490,7 @@ function renderEntryJump(): void {
   let suppressClick = false;
 
   for (const entry of projected.entries) {
-    const draft = draftForEntryAt(entry.entryId, state.cursor);
+    const draft = draftForEntryAt(entry.entryId, jump.at);
     const title = (draft?.title ?? entry.title).trim() || "（空标题）";
 
     const item = document.createElement("li");
@@ -1977,8 +2500,9 @@ function renderEntryJump(): void {
     const grip = document.createElement("span");
     grip.className = "entry-jump__grip";
     grip.setAttribute("aria-hidden", "true");
-    grip.title = "拖动排序";
+    grip.title = jump.readOnly ? "冻结快照，不能排序" : "拖动排序";
     grip.textContent = "⠿";
+    if (jump.readOnly) grip.classList.add("is-disabled");
 
     const label = document.createElement("button");
     label.type = "button";
@@ -1995,8 +2519,13 @@ function renderEntryJump(): void {
     stamp.className = "entry-jump__stamp";
     stamp.textContent = formatStamp(entry.stamp, doc.meta.units, " ");
 
-    if (entryHasPendingTag(entry, state.cursor)) item.append(grip, label, pendingDot(), stamp);
+    if (entryHasPendingTag(entry, jump.at)) item.append(grip, label, pendingDot(), stamp);
     else item.append(grip, label, stamp);
+
+    if (jump.readOnly) {
+      entryJumpList.append(item);
+      continue;
+    }
 
     // 用 Pointer Events 自己排序：HTML5 drag 在 WebView2 的原生 popover 里会显示禁止符号
     grip.addEventListener("pointerdown", (event) => {
@@ -2110,11 +2639,17 @@ function applyEntryOrder(sectionId: string, orderedIds: string[]): void {
 }
 
 function jumpToEntry(entryId: string): void {
+  const jump = state.entryJump;
   closeEntryJump();
-  const target = document.getElementById(`entry-${entryId}`);
+  if (!jump) return;
+
+  const paneEl = boardEl.querySelector<HTMLElement>(
+    `.pane[data-pane-id="${jump.paneId}"]`,
+  );
+  const target = paneEl?.querySelector<HTMLElement>(`[data-entry-id="${entryId}"]`);
   if (!target) return;
 
-  const sticky = document.querySelector<HTMLElement>(".section-card__sticky");
+  const sticky = paneEl?.querySelector<HTMLElement>(".section-card__sticky");
   target.style.scrollMarginTop = `${(sticky?.offsetHeight ?? 80) + 12}px`;
   target.scrollIntoView({ behavior: "smooth", block: "start" });
   target.classList.add("is-hit");
@@ -2406,9 +2941,18 @@ function refreshSectionTagChips(sectionId: string): void {
   const doc = state.doc;
   if (!doc) return;
   const section = doc.sections.find((item) => item.id === sectionId);
-  const card = document.getElementById(`section-${sectionId}`);
-  const container = card?.querySelector<HTMLElement>(".section-card__tags");
-  if (section && container) renderSectionTagChips(container, section);
+  if (!section) return;
+  for (const card of boardEl.querySelectorAll<HTMLElement>(
+    `.section-card[data-section-id="${sectionId}"]`,
+  )) {
+    const container = card.querySelector<HTMLElement>(".section-card__tags");
+    if (!container) continue;
+    if (card.classList.contains("section-card--readonly")) {
+      renderStaticTagChips(container, section);
+    } else {
+      renderSectionTagChips(container, section);
+    }
+  }
 }
 
 function openSectionTagPicker(sectionId: string, trigger: HTMLElement): void {
@@ -2652,31 +3196,369 @@ async function cleanIdleTags(): Promise<void> {
   showToast(`已清理 ${idle.length} 个闲置标签`);
 }
 
-function renderBoard(doc: ArchiveDoc, projected: ProjectedSection[]): void {
-  boardEl.replaceChildren();
+/* ---------- 分屏版面 ---------- */
 
-  if (projected.length === 0) {
-    boardEl.append(
+/** 拖动分屏/合并的触发距离。 */
+const PANE_SPLIT_THRESHOLD = 26;
+/** 单个分屏至少占 15%，避免拖成一个点。 */
+const PANE_MIN_RATIO = 0.15;
+
+function capturePaneScrolls(): void {
+  for (const pane of state.panes) {
+    if (pane.scrollReset) {
+      pane.scrollReset = false;
+      continue;
+    }
+    const scroll = paneScrollElement(pane.id);
+    if (scroll) pane.scrollTop = scroll.scrollTop;
+  }
+}
+
+function restorePaneScrolls(): void {
+  for (const pane of state.panes) {
+    const scroll = paneScrollElement(pane.id);
+    if (scroll) scroll.scrollTop = pane.scrollTop;
+  }
+}
+
+function renderBoard(doc: ArchiveDoc): void {
+  capturePaneScrolls();
+  boardEl.replaceChildren();
+  boardEl.append(renderLayoutNode(state.paneLayout, doc));
+}
+
+function renderLayoutNode(node: PaneLayout, doc: ArchiveDoc): HTMLElement {
+  if (node.kind === "leaf") {
+    const pane = paneById(node.paneId);
+    if (!pane) {
+      const missing = document.createElement("div");
+      missing.className = "pane";
+      return missing;
+    }
+    return renderPane(pane, doc);
+  }
+
+  const wrap = document.createElement("div");
+  wrap.className = `pane-split pane-split--${node.direction}`;
+  const first = renderLayoutNode(node.first, doc);
+  const second = renderLayoutNode(node.second, doc);
+  first.style.flex = `${node.ratio} 1 0%`;
+  second.style.flex = `${1 - node.ratio} 1 0%`;
+  wrap.append(first, second);
+  return wrap;
+}
+
+function renderPane(pane: PaneState, doc: ArchiveDoc): HTMLElement {
+  const paneEl = document.createElement("section");
+  paneEl.className = "pane";
+  paneEl.dataset.paneId = pane.id;
+  if (pane.frozen) paneEl.classList.add("is-frozen");
+  if (pane.id === state.activePaneId) paneEl.classList.add("is-active");
+
+  const scroll = document.createElement("div");
+  scroll.className = "pane__scroll";
+
+  if (doc.sections.length === 0) {
+    scroll.append(
       boardEmpty("还没有板块。先新建一个板块，再往里填条目。", "＋ 新建板块", () =>
         createBlankSection(),
       ),
     );
+  } else if (!pane.sectionId) {
+    scroll.append(boardEmpty("把左侧「板块列表」里的板块拖到这个分屏打开。"));
+  } else {
+    const cursor = paneDisplayCursor(pane);
+    const projected = projectSections(doc, cursor).find(
+      (item) => item.section.id === pane.sectionId,
+    );
+    if (!projected) {
+      pane.sectionId = null;
+      scroll.append(boardEmpty("这个板块已经不存在了，请重新选择。"));
+    } else if (pane.frozen) {
+      scroll.append(readOnlySectionCard(doc, projected, pane, cursor));
+    } else {
+      scroll.append(sectionCard(doc, projected, pane));
+    }
+  }
+
+  paneEl.append(scroll);
+  paneEl.append(createPaneHandle(pane, paneEl));
+
+  paneEl.addEventListener("pointerdown", () => setActivePane(pane.id));
+  scroll.addEventListener(
+    "scroll",
+    () => {
+      pane.scrollTop = scroll.scrollTop;
+    },
+    { passive: true },
+  );
+
+  return paneEl;
+}
+
+function createPaneHandle(pane: PaneState, paneEl: HTMLElement): HTMLButtonElement {
+  const handle = document.createElement("button");
+  handle.type = "button";
+  handle.className = "pane__split-handle";
+  handle.title = "拖动分屏：向左 / 向下分屏；向右 / 向上合并";
+  handle.setAttribute("aria-label", "拖动分屏");
+  handle.addEventListener("pointerdown", (event) => {
+    startPaneSplit(event, pane, paneEl, handle);
+  });
+  return handle;
+}
+
+/* ---------- 分屏的拖动 / 合并 ---------- */
+
+let paneSplitDrag: PaneSplitDrag | null = null;
+
+function findParentSplit(
+  node: PaneLayout,
+  paneId: string,
+): { parent: SplitLayout; side: "first" | "second" } | null {
+  if (node.kind === "leaf") return null;
+  if (node.first.kind === "leaf" && node.first.paneId === paneId) {
+    return { parent: node, side: "first" };
+  }
+  if (node.second.kind === "leaf" && node.second.paneId === paneId) {
+    return { parent: node, side: "second" };
+  }
+  return findParentSplit(node.first, paneId) ?? findParentSplit(node.second, paneId);
+}
+
+function replaceLeafNode(
+  node: PaneLayout,
+  paneId: string,
+  replacement: PaneLayout,
+): PaneLayout {
+  if (node.kind === "leaf") return node.paneId === paneId ? replacement : node;
+  return {
+    ...node,
+    first: replaceLeafNode(node.first, paneId, replacement),
+    second: replaceLeafNode(node.second, paneId, replacement),
+  };
+}
+
+function replaceLayoutNode(
+  node: PaneLayout,
+  target: PaneLayout,
+  replacement: PaneLayout,
+): PaneLayout {
+  if (node === target) return replacement;
+  if (node.kind === "leaf") return node;
+  return {
+    ...node,
+    first: replaceLayoutNode(node.first, target, replacement),
+    second: replaceLayoutNode(node.second, target, replacement),
+  };
+}
+
+function clampPaneRatio(ratio: number): number {
+  return Math.min(1 - PANE_MIN_RATIO, Math.max(PANE_MIN_RATIO, ratio));
+}
+
+/** 在指定分屏上切一刀；新分屏初值复制来源分屏（同一个板块/冻结时间）。 */
+function splitPane(paneId: string, direction: "row" | "column", ratio: number): void {
+  const source = paneById(paneId);
+  if (!source) return;
+
+  const newPane: PaneState = {
+    id: newId("pane"),
+    sectionId: source.sectionId,
+    frozen: source.frozen,
+    frozenCursor: source.frozenCursor ? [...source.frozenCursor] : null,
+    scrollTop: source.scrollTop,
+    scrollReset: false,
+  };
+  state.panes.push(newPane);
+
+  const split: SplitLayout = {
+    kind: "split",
+    direction,
+    ratio: clampPaneRatio(ratio),
+    first: { kind: "leaf", paneId },
+    second: { kind: "leaf", paneId: newPane.id },
+  };
+  state.paneLayout = replaceLeafNode(state.paneLayout, paneId, split);
+  state.activePaneId = newPane.id;
+  renderView();
+}
+
+function firstPaneId(node: PaneLayout): string {
+  return node.kind === "leaf" ? node.paneId : firstPaneId(node.first);
+}
+
+/** 反方向拖动：把当前分屏合并进相邻分屏（当前块消失，邻块保持/扩大）。 */
+function mergePane(paneId: string): boolean {
+  const found = findParentSplit(state.paneLayout, paneId);
+  if (!found) return false;
+
+  const sibling = found.side === "first" ? found.parent.second : found.parent.first;
+  state.paneLayout = replaceLayoutNode(state.paneLayout, found.parent, sibling);
+  state.panes = state.panes.filter((pane) => pane.id !== paneId);
+  if (state.activePaneId === paneId) state.activePaneId = firstPaneId(sibling);
+  renderView();
+  return true;
+}
+
+function computePaneSplitIntent(
+  drag: PaneSplitDrag,
+  clientX: number,
+  clientY: number,
+): PaneSplitIntent | null {
+  const dx = clientX - drag.startX;
+  const dy = clientY - drag.startY;
+  const parent = findParentSplit(state.paneLayout, drag.paneId);
+
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    if (dx <= -PANE_SPLIT_THRESHOLD) {
+      const ratio = clampPaneRatio((clientX - drag.rect.left) / drag.rect.width);
+      return {
+        kind: "split",
+        direction: "row",
+        boundary: drag.rect.left + ratio * drag.rect.width,
+      };
+    }
+    if (dx >= PANE_SPLIT_THRESHOLD && parent) return { kind: "merge" };
+    return null;
+  }
+
+  if (dy >= PANE_SPLIT_THRESHOLD) {
+    const ratio = clampPaneRatio((clientY - drag.rect.top) / drag.rect.height);
+    return {
+      kind: "split",
+      direction: "column",
+      boundary: drag.rect.top + ratio * drag.rect.height,
+    };
+  }
+  if (dy <= -PANE_SPLIT_THRESHOLD && parent) return { kind: "merge" };
+  return null;
+}
+
+function updatePaneSplitPreview(
+  drag: PaneSplitDrag,
+  intent: PaneSplitIntent | null,
+): void {
+  if (!intent) {
+    paneSplitPreviewEl.hidden = true;
     return;
   }
 
-  if (!state.activeSectionId) {
-    boardEl.append(boardEmpty("把左侧「板块列表」里的板块拖到这里打开。"));
+  paneSplitPreviewEl.hidden = false;
+  paneSplitPreviewEl.classList.remove("is-row", "is-column", "is-merge");
+  paneSplitPreviewEl.textContent = "";
+
+  if (intent.kind === "merge") {
+    paneSplitPreviewEl.classList.add("is-merge");
+    paneSplitPreviewEl.textContent = "松开合并分屏";
+    paneSplitPreviewEl.style.left = `${Math.round(drag.clientX + 14)}px`;
+    paneSplitPreviewEl.style.top = `${Math.round(drag.clientY + 14)}px`;
+    paneSplitPreviewEl.style.width = "";
+    paneSplitPreviewEl.style.height = "";
     return;
   }
 
-  const active = projected.find((item) => item.section.id === state.activeSectionId);
-  if (!active) {
-    state.activeSectionId = null;
-    boardEl.append(boardEmpty("这个板块已经不存在了，请重新选择。"));
+  if (intent.direction === "row") {
+    paneSplitPreviewEl.classList.add("is-row");
+    paneSplitPreviewEl.style.left = `${Math.round(intent.boundary)}px`;
+    paneSplitPreviewEl.style.top = `${Math.round(drag.rect.top)}px`;
+    paneSplitPreviewEl.style.width = `${Math.round(drag.rect.right - intent.boundary)}px`;
+    paneSplitPreviewEl.style.height = `${Math.round(drag.rect.height)}px`;
+  } else {
+    paneSplitPreviewEl.classList.add("is-column");
+    paneSplitPreviewEl.style.left = `${Math.round(drag.rect.left)}px`;
+    paneSplitPreviewEl.style.top = `${Math.round(intent.boundary)}px`;
+    paneSplitPreviewEl.style.width = `${Math.round(drag.rect.width)}px`;
+    paneSplitPreviewEl.style.height = `${Math.round(drag.rect.bottom - intent.boundary)}px`;
+  }
+}
+
+function startPaneSplit(
+  event: PointerEvent,
+  pane: PaneState,
+  paneEl: HTMLElement,
+  handle: HTMLButtonElement,
+): void {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+
+  const rect = paneEl.getBoundingClientRect();
+  paneSplitDrag = {
+    paneId: pane.id,
+    paneEl,
+    handle,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    rect,
+    intent: null,
+    clientX: event.clientX,
+    clientY: event.clientY,
+  };
+
+  document.body.classList.add("is-pane-splitting");
+  window.addEventListener("pointermove", onPaneSplitMove);
+  window.addEventListener("pointerup", onPaneSplitEnd);
+  window.addEventListener("pointercancel", onPaneSplitCancel);
+  try {
+    handle.setPointerCapture(event.pointerId);
+  } catch {
+    // 不支持指针捕获时窗口级监听仍可兜底
+  }
+}
+
+function onPaneSplitMove(event: PointerEvent): void {
+  const drag = paneSplitDrag;
+  if (!drag) return;
+  event.preventDefault();
+  drag.clientX = event.clientX;
+  drag.clientY = event.clientY;
+  drag.intent = computePaneSplitIntent(drag, event.clientX, event.clientY);
+  updatePaneSplitPreview(drag, drag.intent);
+}
+
+function onPaneSplitEnd(event: PointerEvent): void {
+  const drag = paneSplitDrag;
+  if (!drag) return;
+
+  const intent = computePaneSplitIntent(drag, event.clientX, event.clientY);
+  const paneId = drag.paneId;
+  const rect = drag.rect;
+  cleanupPaneSplit();
+  if (!intent) return;
+
+  if (intent.kind === "merge") {
+    mergePane(paneId);
     return;
   }
 
-  boardEl.append(sectionCard(doc, active));
+  const ratio =
+    intent.direction === "row"
+      ? (intent.boundary - rect.left) / rect.width
+      : (intent.boundary - rect.top) / rect.height;
+  splitPane(paneId, intent.direction, ratio);
+}
+
+function onPaneSplitCancel(): void {
+  cleanupPaneSplit();
+}
+
+function cleanupPaneSplit(): void {
+  const drag = paneSplitDrag;
+  paneSplitDrag = null;
+  document.body.classList.remove("is-pane-splitting");
+  paneSplitPreviewEl.hidden = true;
+  window.removeEventListener("pointermove", onPaneSplitMove);
+  window.removeEventListener("pointerup", onPaneSplitEnd);
+  window.removeEventListener("pointercancel", onPaneSplitCancel);
+  if (drag) {
+    try {
+      drag.handle.releasePointerCapture(drag.pointerId);
+    } catch {
+      // 已经释放
+    }
+  }
 }
 
 function boardEmpty(
@@ -2703,13 +3585,14 @@ function boardEmpty(
   return wrap;
 }
 
-function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement {
+function sectionCard(doc: ArchiveDoc, projected: ProjectedSection, pane: PaneState): HTMLElement {
   const section = projected.section;
   const stampText = formatStamp(state.cursor, doc.meta.units, " ");
 
   const card = document.createElement("article");
   card.className = "section-card";
-  card.id = `section-${section.id}`;
+  card.id = `section-${pane.id}-${section.id}`;
+  card.dataset.sectionId = section.id;
 
   const sticky = document.createElement("div");
   sticky.className = "section-card__sticky";
@@ -2719,8 +3602,10 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
 
   const name = inlineInput("section-card__name", section.name, "板块名");
   name.maxLength = 40;
+  name.title = section.name;
   name.setAttribute("aria-label", "板块名");
   name.addEventListener("input", () => {
+    name.title = name.value;
     patchSection(section.id, { name: name.value });
     syncSidebarSectionName(section.id, name.value);
   });
@@ -2740,9 +3625,10 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
   jump.textContent = "跳转";
   jump.addEventListener("click", (event) => {
     event.stopPropagation();
-    openEntryJump(section.id, jump);
+    openEntryJump(section.id, state.cursor, jump, pane.id, false);
   });
   head.append(jump);
+  head.append(createFreezeButton(pane, doc));
 
   const more = document.createElement("button");
   more.type = "button";
@@ -2791,8 +3677,8 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
     list.append(li);
   }
 
-  for (const entry of projected.entries) list.append(entryCard(entry));
-  for (const draft of fresh) list.append(draftCard(draft));
+  for (const entry of projected.entries) list.append(entryCard(entry, pane.id));
+  for (const draft of fresh) list.append(draftCard(draft, pane.id));
   body.append(list);
 
   const foot = document.createElement("footer");
@@ -2806,7 +3692,7 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
   add.className = "btn btn--ghost";
   add.textContent = "＋ 条目";
   add.title = `新建一条，保存后写入 ${stampText}`;
-  add.addEventListener("click", () => addDraftEntry(section.id));
+  add.addEventListener("click", () => addDraftEntry(section.id, pane.id));
 
   const moreEntries = document.createElement("button");
   moreEntries.type = "button";
@@ -2824,13 +3710,217 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection): HTMLElement 
   return card;
 }
 
-function entryCard(entry: ProjectedEntry): HTMLElement {
-  const draft = draftForEntryAt(entry.entryId, state.cursor);
+function frozenBadge(pane: PaneState, doc: ArchiveDoc): HTMLElement {
+  const badge = document.createElement("span");
+  badge.className = "pane__frozen-badge";
+  const at = pane.frozenCursor ?? state.cursor;
+  badge.textContent = `❄ ${formatStamp(at, doc.meta.units, " ")}`;
+  badge.title = "冻结在此时刻，不随时间线移动";
+  return badge;
+}
+
+function createFreezeButton(pane: PaneState, doc: ArchiveDoc): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "icon-btn section-card__freeze";
+  button.textContent = "❄";
+  button.setAttribute("aria-pressed", String(pane.frozen));
+  button.title = pane.frozen
+    ? `取消冻结，立即同步到当前时间线（${formatStamp(state.cursor, doc.meta.units, " ")}）`
+    : `冻结此分屏在 ${formatStamp(state.cursor, doc.meta.units, " ")}，不随时间线切换`;
+  if (pane.frozen) button.classList.add("is-frozen");
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    togglePaneFreeze(pane.id);
+  });
+  return button;
+}
+
+function togglePaneFreeze(paneId: string): void {
+  const pane = paneById(paneId);
+  const doc = state.doc;
+  if (!pane || !doc) return;
+
+  if (pane.frozen) {
+    pane.frozen = false;
+    pane.frozenCursor = null;
+    showToast("已取消冻结，同步到当前时间线");
+  } else {
+    pane.frozen = true;
+    pane.frozenCursor = [...state.cursor];
+    showToast(`已冻结在 ${formatStamp(state.cursor, doc.meta.units, " ")}`);
+  }
+  renderView();
+}
+
+/** 冻结分屏的静态快照：不创建输入框/编辑器，按冻结时间点显示已保存版本 + 当时的草稿。 */
+function readOnlySectionCard(
+  doc: ArchiveDoc,
+  projected: ProjectedSection,
+  pane: PaneState,
+  at: Stamp,
+): HTMLElement {
+  const section = projected.section;
+
+  const card = document.createElement("article");
+  card.className = "section-card section-card--readonly";
+  card.id = `section-${pane.id}-${section.id}`;
+  card.dataset.sectionId = section.id;
+
+  const sticky = document.createElement("div");
+  sticky.className = "section-card__sticky";
+
+  const head = document.createElement("header");
+  head.className = "section-card__head";
+
+  const name = document.createElement("span");
+  name.className = "section-card__name section-card__name--static";
+  name.textContent = section.name;
+  name.title = section.name;
+  head.append(name, frozenBadge(pane, doc));
+
+  const jump = document.createElement("button");
+  jump.type = "button";
+  jump.className = "icon-btn section-card__jump";
+  jump.title = "板块内快速跳转";
+  jump.setAttribute("aria-label", "板块内快速跳转");
+  jump.textContent = "跳转";
+  jump.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openEntryJump(section.id, at, jump, pane.id, true);
+  });
+  head.append(jump, createFreezeButton(pane, doc));
+  sticky.append(head);
+
+  const tagWrap = document.createElement("div");
+  tagWrap.className = "section-card__tags";
+  renderStaticTagChips(tagWrap, section);
+  sticky.append(tagWrap);
+
+  card.append(sticky);
+
+  const body = document.createElement("div");
+  body.className = "section-card__body";
+
+  if (section.note.trim().length > 0) {
+    body.append(
+      renderRichText(
+        { text: section.note, spans: section.noteSpans ?? [] },
+        {
+          className: "section-card__note",
+          ariaLabel: "板块内容（只读）",
+          tagCursor: at,
+        },
+      ),
+    );
+  }
+
+  const list = document.createElement("ul");
+  list.className = "entry-list";
+
+  const fresh = newDraftsFor(section.id, at);
+  if (projected.entries.length === 0 && fresh.length === 0) {
+    const li = document.createElement("li");
+    li.className = "entry-list__empty";
+    li.textContent = "这个时间点没有内容";
+    list.append(li);
+  }
+
+  for (const entry of projected.entries) list.append(readOnlyEntryCard(entry, at));
+  for (const draft of fresh) list.append(readOnlyDraftCard(draft, at));
+  body.append(list);
+
+  const hint = document.createElement("p");
+  hint.className = "section-card__frozen-hint";
+  hint.textContent = "冻结中 · 只读；取消冻结后可继续编辑";
+  body.append(hint);
+
+  card.append(body);
+  return card;
+}
+
+function readOnlyEntryCard(entry: ProjectedEntry, at: Stamp): HTMLElement {
+  const draft = draftForEntryAt(entry.entryId, at);
+  const units = state.doc?.meta.units ?? defaultUnits();
+
+  const li = document.createElement("li");
+  li.className = "entry-card entry-card--readonly";
+  li.dataset.entryId = entry.entryId;
+
+  const head = document.createElement("div");
+  head.className = "entry-card__head";
+
+  const title = document.createElement("span");
+  title.className = "entry-card__title entry-card__title--static";
+  title.textContent = (draft?.title ?? entry.title).trim() || "（空标题）";
+  head.append(title);
+
+  const stamp = document.createElement("span");
+  stamp.className = "entry-card__stamp";
+  stamp.textContent = formatStamp(entry.stamp, units, " ");
+  head.append(stamp);
+  li.append(head);
+
+  li.append(
+    renderRichText(
+      {
+        text: draft?.body ?? entry.body,
+        spans: draft?.spans ?? entry.spans,
+      },
+      { className: "entry-card__body", ariaLabel: "条目正文（只读）", tagCursor: at },
+    ),
+  );
+
+  const foot = document.createElement("div");
+  foot.className = "entry-card__foot";
+  if (entry.revisionCount > 1) {
+    const versions = document.createElement("span");
+    versions.className = "chip chip--static";
+    versions.textContent = `${entry.revisionCount} 个版本`;
+    foot.append(versions);
+  }
+  if (entry.hasNewer) {
+    const newer = document.createElement("span");
+    newer.className = "badge badge--warn";
+    newer.textContent = "之后有更新";
+    foot.append(newer);
+  }
+  if (foot.childElementCount > 0) li.append(foot);
+  return li;
+}
+
+function readOnlyDraftCard(draft: EntryDraft, at: Stamp): HTMLElement {
+  const units = state.doc?.meta.units ?? defaultUnits();
+  const li = document.createElement("li");
+  li.className = "entry-card entry-card--readonly entry-card--draft";
+  li.dataset.entryId = draft.key;
+
+  const head = document.createElement("div");
+  head.className = "entry-card__head";
+  const title = document.createElement("span");
+  title.className = "entry-card__title entry-card__title--static";
+  title.textContent = draft.title.trim() || "（空标题）";
+  const stamp = document.createElement("span");
+  stamp.className = "entry-card__stamp entry-card__stamp--draft";
+  stamp.textContent = `待写入 ${formatStamp(draft.stamp, units, " ")}`;
+  head.append(title, stamp);
+  li.append(head);
+  li.append(
+    renderRichText(
+      { text: draft.body, spans: draft.spans },
+      { className: "entry-card__body", ariaLabel: "条目正文（只读）", tagCursor: at },
+    ),
+  );
+  return li;
+}
+
+function entryCard(entry: ProjectedEntry, paneId: string): HTMLElement {  const draft = draftForEntryAt(entry.entryId, state.cursor);
   const docEntry = state.doc ? findEntry(state.doc, entry.entryId) : undefined;
 
   const li = document.createElement("li");
   li.className = "entry-card";
-  li.id = `entry-${entry.entryId}`;
+  li.id = `entry-${paneId}-${entry.entryId}`;
+  li.dataset.entryId = entry.entryId;
   if (draft !== undefined && docEntry !== undefined && entryDraftDiffers(docEntry, draft)) {
     li.classList.add("is-dirty");
   }
@@ -2915,10 +4005,11 @@ function entryCard(entry: ProjectedEntry): HTMLElement {
 }
 
 /** 新建但还没保存的条目：先摆在板块末尾，保存后才有版本。 */
-function draftCard(draft: EntryDraft): HTMLElement {
+function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
   const li = document.createElement("li");
   li.className = "entry-card entry-card--draft";
-  li.id = `entry-${draft.key}`;
+  li.id = `entry-${paneId}-${draft.key}`;
+  li.dataset.entryId = draft.key;
 
   const head = document.createElement("div");
   head.className = "entry-card__head";
@@ -3154,19 +4245,18 @@ async function submitArchiveForm(): Promise<void> {
     return;
   }
 
-  if (hasUnsavedDrafts()) {
+  if (hasUnsavedChanges()) {
     const ok = await askConfirm(
-      "当前档案还有没保存到时间点的条目改动，新建档案会丢弃它们。继续？",
+      "当前档案还有没保存的改动，新建档案会丢弃它们。继续？",
       "丢弃并新建",
     );
     if (!ok) return;
   }
 
   const doc = newArchive(name, units);
-  await writeArchiveDoc(doc);
   archiveDialog.close();
-  await refreshPicker();
   await openDocument(doc, null);
+  showToast("第一次保存时选择档案存放位置");
 }
 
 /* ---------- 板块 ---------- */
@@ -3187,6 +4277,21 @@ function syncSidebarSectionName(sectionId: string, name: string): void {
     `[data-section-id="${sectionId}"] .section-link__name`,
   );
   if (label) label.textContent = name;
+
+  // 同一个板块可能同时开在多个分屏；另一个分屏的标题也跟着更新。
+  for (const card of boardEl.querySelectorAll<HTMLElement>(
+    `.section-card[data-section-id="${sectionId}"]`,
+  )) {
+    const field = card.querySelector<HTMLElement>(".section-card__name");
+    if (!field) continue;
+    if (field instanceof HTMLInputElement) {
+      if (field !== document.activeElement) field.value = name;
+      field.title = name;
+    } else {
+      field.textContent = name;
+      field.title = name;
+    }
+  }
 }
 
 /**
@@ -3197,16 +4302,28 @@ function createBlankSection(): Section | null {
   const doc = state.doc;
   if (!doc) return null;
 
+  const pane = activePane();
+  // 在冻结分屏里新建板块时先解冻，否则新板块会以只读快照出现。
+  if (pane.frozen) {
+    pane.frozen = false;
+    pane.frozenCursor = null;
+  }
+
   state.tagFilter = [];
   state.doc = addSection(doc, { name: NEW_SECTION_NAME, tags: [] });
 
   const created = state.doc.sections[state.doc.sections.length - 1];
-  state.activeSectionId = created.id;
+  pane.sectionId = created.id;
+  pane.scrollTop = 0;
+  pane.scrollReset = true;
+  state.activePaneId = pane.id;
+  state.selectedSectionId = created.id;
   persist();
   renderArchive();
-  boardEl.scrollTop = 0;
 
-  const card = document.getElementById(`section-${created.id}`);
+  const card = boardEl.querySelector<HTMLElement>(
+    `.pane[data-pane-id="${pane.id}"] .section-card[data-section-id="${created.id}"]`,
+  );
   const name = card?.querySelector<HTMLInputElement>(".section-card__name");
   name?.focus();
   name?.select();
@@ -3226,13 +4343,13 @@ function draftForEntryAt(entryId: string, stamp: Stamp): EntryDraft | undefined 
   return state.drafts[draftIndexAt(entryId, stamp)];
 }
 
-/** 只显示「属于当前时间点」的新条目草稿；别的时刻的草稿留在缓冲里等保存。 */
-function newDraftsFor(sectionId: string): EntryDraft[] {
+/** 只显示「属于指定时间点」的新条目草稿；别的时刻的草稿留在缓冲里等保存。 */
+function newDraftsFor(sectionId: string, at: Stamp = state.cursor): EntryDraft[] {
   return state.drafts.filter(
     (draft) =>
       draft.entryId === null &&
       draft.sectionId === sectionId &&
-      sameStamp(draft.stamp, state.cursor),
+      sameStamp(draft.stamp, at),
   );
 }
 
@@ -3285,8 +4402,27 @@ function hasUnsavedDrafts(): boolean {
   return totalChangeCount() > 0;
 }
 
+/** 有没有会丢失的改动：条目草稿，或还没写盘的结构性改动（含未命名档案）。 */
+function hasUnsavedChanges(): boolean {
+  const doc = state.doc;
+  if (!doc) return false;
+  if (hasUnsavedDrafts()) return true;
+  return serializeArchive(doc) !== state.savedSnapshot;
+}
+
+/** 切换档案前的确认；true 表示可以继续（没有改动，或用户选择丢弃）。 */
+async function confirmDiscardCurrent(action: string): Promise<boolean> {
+  if (!hasUnsavedChanges()) return true;
+  return askConfirm(`当前档案还有未保存的改动，${action}会丢弃它们。继续？`, "丢弃并继续");
+}
+
 function refreshArchiveSaveButton(): void {
   const count = totalChangeCount();
+  if (!state.docPath) {
+    btnSaveArchive.textContent = count > 0 ? `保存 (${count})` : "保存…";
+    btnSaveArchive.title = "第一次保存：选择 .stararchive 的存放位置";
+    return;
+  }
   btnSaveArchive.textContent = count > 0 ? `保存 (${count})` : "保存";
   btnSaveArchive.title = count > 0 ? `保存 ${count} 条改动到各自的时间点并落盘` : "立即落盘";
 }
@@ -3344,10 +4480,34 @@ function commitAllDrafts(): number {
   return written;
 }
 
-/** 全局保存（顶栏按钮 / Ctrl+S / 文件 → 立即保存）。 */
-async function saveEverything(): Promise<void> {
+/* ---------- 保存 ---------- */
+
+/** 选择 `.stararchive` 的保存位置；取消返回 null。 */
+async function pickSavePath(doc: ArchiveDoc): Promise<string | null> {
+  if (!isTauri) {
+    await askConfirm("浏览器预览模式不能保存文件，请用桌面版。", "知道了");
+    return null;
+  }
+
+  const target = await saveFileDialog({
+    defaultPath: `${safeFileName(doc.meta.name)}.stararchive`,
+    filters: [{ name: "星空档案馆存档", extensions: ["stararchive"] }],
+  });
+  if (typeof target !== "string" || !target.trim()) return null;
+  return target.toLowerCase().endsWith(".stararchive") ? target : `${target}.stararchive`;
+}
+
+/** 全局保存（顶栏按钮 / Ctrl+S / 文件 → 立即保存）；返回是否写盘成功。 */
+async function saveEverything(): Promise<boolean> {
   const doc = state.doc;
-  if (!doc) return;
+  if (!doc) return false;
+
+  // 未命名档案：第一次保存必须先选位置，和 Word / Excel 一致。
+  if (!state.docPath) {
+    const path = await pickSavePath(doc);
+    if (!path) return false;
+    state.docPath = path;
+  }
 
   const written = commitAllDrafts();
   if (written > 0) {
@@ -3355,11 +4515,48 @@ async function saveEverything(): Promise<void> {
     renderArchive();
   }
   refreshArchiveSaveButton();
+  updatePathLabel();
 
+  if (!(await flush())) return false;
+
+  const saved = state.doc ?? doc;
+  if (state.docPath) await touchRecentArchive(state.docPath, saved);
   if (written > 0) showToast(`已保存 ${written} 条改动`);
   else showToast("已保存");
+  return true;
+}
 
-  await flush();
+/** 另存为：写到新位置，之后自动保存都跟着新文件走。 */
+async function saveDocumentAs(): Promise<boolean> {
+  const doc = state.doc;
+  if (!doc) return false;
+
+  const path = await pickSavePath(doc);
+  if (!path) return false;
+
+  const previousPath = state.docPath;
+  state.docPath = path;
+  const written = commitAllDrafts();
+  if (written > 0) {
+    persist();
+    renderArchive();
+  }
+  refreshArchiveSaveButton();
+  updatePathLabel();
+
+  if (!(await flush())) {
+    // 新位置写不进去：退回原来的保存路径，避免之后每次自动保存都失败。
+    state.docPath = previousPath;
+    updatePathLabel();
+    refreshArchiveSaveButton();
+    return false;
+  }
+
+  const saved = state.doc ?? doc;
+  await touchRecentArchive(path, saved);
+  await refreshPicker();
+  showToast("已另存为");
+  return true;
 }
 
 async function deleteSection(section: Section): Promise<void> {
@@ -3374,7 +4571,14 @@ async function deleteSection(section: Section): Promise<void> {
 
   state.doc = removeSection(doc, section.id);
   state.drafts = state.drafts.filter((draft) => draft.sectionId !== section.id);
-  if (state.activeSectionId === section.id) state.activeSectionId = null;
+  for (const pane of state.panes) {
+    if (pane.sectionId === section.id) {
+      pane.sectionId = null;
+      pane.scrollTop = 0;
+      pane.scrollReset = true;
+    }
+  }
+  if (state.selectedSectionId === section.id) state.selectedSectionId = null;
   persist();
   renderArchive();
   refreshArchiveSaveButton();
@@ -3483,66 +4687,467 @@ function docxFileName(path: string): string {
   return file.replace(/\.docx$/i, "").trim() || "导入板块";
 }
 
-/** 覆盖前把当前档案备份成旁边的 .bak 文件；备份失败就取消导入。 */
-async function backupBeforeOverwrite(doc: ArchiveDoc): Promise<void> {
-  await flush();
+/** 导入前把当前档案备份成旁边的 .bak 文件；备份失败就取消导入。 */
+async function backupBeforeImport(doc: ArchiveDoc): Promise<void> {
   if (!isTauri) return;
 
+  // 还没选保存位置的档案先保存：备份要和档案本身放在同一个位置。
+  if (!state.docPath && !(await saveEverything())) {
+    throw new Error("导入前需要先保存档案，已取消导入。");
+  }
+  if (!(await flush())) {
+    throw new Error("导入前保存档案失败，已取消导入。");
+  }
+
+  const source = state.docPath;
+  if (!source) throw new Error("导入前需要先保存档案，已取消导入。");
+
   try {
-    const dir = await archiveStorageDir();
-    const separator = dir.includes("\\") ? "\\" : "/";
-    const source =
-      state.externalPath ??
-      `${dir.replace(/[\\/]+$/, "")}${separator}${doc.meta.id}.json`;
-    await writeArchiveFile(`${source}.bak`, doc);
+    await writeArchiveFile(`${source}.bak`, state.doc ?? doc);
   } catch (err) {
     console.error("导入前备份失败", err);
     throw new Error("导入前备份失败，已取消导入。");
   }
 }
 
-/** 把 Word 的条目写进板块；overwrite 时先移除当前时间点可见的旧条目。 */
-function applyDocxEntries(
-  sectionId: string,
-  content: DocxContent,
-  overwrite: boolean,
-): void {
+/* ---------- Word 匹配导入 ---------- */
+
+const MATCH_HINT =
+  "左侧是当前时间点的已有条目，右侧是 Word 的 Heading 1。连接后会把右侧内容写成左侧条目在当前时间点的新关键帧，不会删除原条目。\n" +
+  "先点一侧再点另一侧即可连接；点已连接条目上的 ✕ 可解除。";
+
+/** 按左侧顺序给已连接的条目编号，两侧显示同一个编号。 */
+function matchPairNumber(match: MatchState, leftKey: string): number {
+  let number = 0;
+  for (const item of match.left) {
+    if (!match.links.has(item.key)) continue;
+    number += 1;
+    if (item.key === leftKey) return number;
+  }
+  return 0;
+}
+
+function matchRightOwner(match: MatchState, rightKey: string): string | null {
+  for (const [leftKey, value] of match.links) {
+    if (value === rightKey) return leftKey;
+  }
+  return null;
+}
+
+function matchExcerpt(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 90 ? `${flat.slice(0, 90)}…` : flat;
+}
+
+function createMatchRow(
+  side: "left" | "right",
+  item: MatchLeftItem | MatchRightItem,
+  pairNumber: number,
+): HTMLLIElement {
+  const match = state.match;
+  const row = document.createElement("li");
+  row.className = "match-row";
+  row.tabIndex = 0;
+
+  const blank =
+    (side === "left" && item.kind === "new") || (side === "right" && item.kind === "empty");
+  if (blank) row.classList.add("is-blank");
+  if (pairNumber > 0) row.classList.add("is-linked");
+  if (match?.selected && match.selected.side === side && match.selected.key === item.key) {
+    row.classList.add("is-selected");
+  }
+
+  const head = document.createElement("div");
+  head.className = "match-row__head";
+
+  const title = document.createElement("span");
+  title.className = "match-row__title";
+  if (blank) {
+    title.textContent = side === "left" ? "（新条目）" : "（无 Word 内容）";
+  } else {
+    title.textContent = item.title || "（无标题）";
+  }
+  head.append(title);
+
+  if (pairNumber > 0) {
+    const badge = document.createElement("span");
+    badge.className = "match-row__badge";
+    badge.textContent = `#${pairNumber}`;
+    head.append(badge);
+
+    const unlink = document.createElement("button");
+    unlink.type = "button";
+    unlink.className = "match-row__unlink";
+    unlink.title = "解除连接";
+    unlink.textContent = "✕";
+    unlink.addEventListener("click", (event) => {
+      event.stopPropagation();
+      unlinkMatchRow(side, item.key);
+    });
+    head.append(unlink);
+  } else if (blank) {
+    const hint = document.createElement("span");
+    hint.className = "match-row__badge";
+    hint.textContent = side === "left" ? "新建" : "保持";
+    head.append(hint);
+  }
+
+  const excerpt = document.createElement("p");
+  excerpt.className = "match-row__excerpt";
+  if (blank) {
+    excerpt.textContent =
+      side === "left"
+        ? "和右侧 Word 条目连接后，会按 Word 内容新建一个条目"
+        : "和左侧已有条目连接后，该条目在本次导入中保持原样";
+  } else {
+    excerpt.textContent = matchExcerpt(item.body) || "（正文为空）";
+  }
+
+  row.append(head, excerpt);
+  row.addEventListener("click", () => selectMatchRow(side, item.key));
+  row.addEventListener("keydown", (event) => {
+    if (event.target !== row) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectMatchRow(side, item.key);
+    }
+  });
+  return row;
+}
+
+function matchStats(match: MatchState): {
+  updates: number;
+  additions: number;
+  unchanged: number;
+  skippedWords: number;
+} {
+  let updates = 0;
+  let additions = 0;
+  const linkedWords = new Set<number>();
+
+  for (const [leftKey, rightKey] of match.links) {
+    const left = match.left.find((item) => item.key === leftKey);
+    const right = match.right.find((item) => item.key === rightKey);
+    if (!left || !right || right.kind !== "word" || right.wordIndex === null) continue;
+    linkedWords.add(right.wordIndex);
+    if (left.kind === "existing") updates += 1;
+    else additions += 1;
+  }
+
+  const unchanged = match.left.filter((item) => item.kind === "existing").length - updates;
+  const skippedWords = match.right.filter(
+    (item) => item.kind === "word" && item.wordIndex !== null && !linkedWords.has(item.wordIndex),
+  ).length;
+  return { updates, additions, unchanged, skippedWords };
+}
+
+function renderMatchDialog(): void {
+  const match = state.match;
+  if (!match) return;
+
+  // 重绘时保留两侧原来的滚动位置，手动连接时列表不会跳回顶部。
+  const leftScroll = matchLeftList.scrollTop;
+  const rightScroll = matchRightList.scrollTop;
+  matchLeftList.replaceChildren();
+  matchRightList.replaceChildren();
+
+  for (const item of match.left) {
+    matchLeftList.append(createMatchRow("left", item, matchPairNumber(match, item.key)));
+  }
+  for (const item of match.right) {
+    const owner = matchRightOwner(match, item.key);
+    matchRightList.append(createMatchRow("right", item, owner ? matchPairNumber(match, owner) : 0));
+  }
+
+  const stats = matchStats(match);
+  matchLeftCount.textContent = `${match.left.length} 条`;
+  matchRightCount.textContent = `${match.right.length} 条`;
+  matchSummaryEl.textContent =
+    `更新 ${stats.updates} · 新建 ${stats.additions} · 已有条目保持不变 ${stats.unchanged}` +
+    (stats.skippedWords > 0 ? ` · 未连接 Word ${stats.skippedWords}` : "");
+  matchImportBtn.disabled =
+    stats.updates === 0 && stats.additions === 0 && !match.content.preface.trim();
+
+  matchLeftList.scrollTop = leftScroll;
+  matchRightList.scrollTop = rightScroll;
+}
+
+function selectMatchRow(side: "left" | "right", key: string): void {
+  const match = state.match;
+  if (!match) return;
+
+  const selected = match.selected;
+  if (selected && selected.side !== side) {
+    const leftKey = side === "left" ? key : selected.key;
+    const rightKey = side === "right" ? key : selected.key;
+    if (!linkMatchRows(leftKey, rightKey)) return;
+    match.selected = null;
+    renderMatchDialog();
+    return;
+  }
+
+  match.selected = selected && selected.side === side && selected.key === key ? null : { side, key };
+  renderMatchDialog();
+}
+
+/** 把左右两行连起来；同一行原来连过别的会先断开。 */
+function linkMatchRows(leftKey: string, rightKey: string): boolean {
+  const match = state.match;
+  if (!match) return false;
+
+  const left = match.left.find((item) => item.key === leftKey);
+  const right = match.right.find((item) => item.key === rightKey);
+  if (!left || !right) return false;
+
+  // 两个空白槽位连起来没有任何意义。
+  if (left.kind === "new" && right.kind === "empty") {
+    showToast("空白条目之间不需要连接");
+    return false;
+  }
+
+  for (const [existingLeft, existingRight] of [...match.links]) {
+    if (existingLeft === leftKey || existingRight === rightKey) match.links.delete(existingLeft);
+  }
+  match.links.set(leftKey, rightKey);
+  return true;
+}
+
+function unlinkMatchRow(side: "left" | "right", key: string): void {
+  const match = state.match;
+  if (!match) return;
+
+  if (side === "left") {
+    match.links.delete(key);
+  } else {
+    const leftKey = matchRightOwner(match, key);
+    if (leftKey) match.links.delete(leftKey);
+  }
+  match.selected = null;
+  renderMatchDialog();
+}
+
+function addMatchSlot(side: "left" | "right"): void {
+  const match = state.match;
+  if (!match) return;
+
+  const selected = match.selected;
+  const index = match.nextSlot;
+  match.nextSlot += 1;
+  let newKey: string;
+
+  if (side === "left") {
+    newKey = `new:${index}`;
+    match.left.push({
+      key: newKey,
+      kind: "new",
+      entryId: null,
+      title: "",
+      body: "",
+    });
+  } else {
+    newKey = `empty:${index}`;
+    match.right.push({
+      key: newKey,
+      kind: "empty",
+      title: "",
+      body: "",
+      wordIndex: null,
+    });
+  }
+
+  // 已经选中另一侧某一行时，加槽位顺手连上：处理「Word 条目比已有条目多」最省事。
+  if (selected && selected.side !== side) {
+    const leftKey = side === "left" ? newKey : selected.key;
+    const rightKey = side === "right" ? newKey : selected.key;
+    if (linkMatchRows(leftKey, rightKey)) match.selected = null;
+  }
+
+  renderMatchDialog();
+  const list = side === "left" ? matchLeftList : matchRightList;
+  list.lastElementChild?.scrollIntoView({ block: "nearest" });
+}
+
+function autoMatchCurrentDialog(): void {
+  const match = state.match;
+  if (!match) return;
+
+  const auto = autoMatchTitles(
+    match.left.map((item) => item.title),
+    match.right.map((item) => item.title),
+  );
+  match.links = new Map();
+  for (const pair of auto) {
+    match.links.set(match.left[pair.leftIndex].key, match.right[pair.rightIndex].key);
+  }
+  match.selected = null;
+  match.autoExact = auto.filter((pair) => pair.kind === "exact").length;
+  match.autoSimilar = auto.filter((pair) => pair.kind === "similar").length;
+  renderMatchDialog();
+  showToast(`已重新自动连接 ${auto.length} 对`);
+}
+
+function closeMatchDialog(): void {
+  state.match = null;
+  if (matchDialog.open) matchDialog.close();
+}
+
+/** 打开匹配窗口：左侧当前时间点可见条目，右侧 Word 条目，先做强制的自动匹配。 */
+function openMatchDialog(section: Section, content: DocxContent): void {
   const doc = state.doc;
   if (!doc) return;
+  if (matchDialog.open) closeMatchDialog();
 
-  let next = doc;
-  const section = next.sections.find((item) => item.id === sectionId);
+  const projected = projectSections(doc, state.cursor).find(
+    (item) => item.section.id === section.id,
+  );
+  const leftItems: MatchLeftItem[] = (projected?.entries ?? []).map((entry) => ({
+    key: `ex:${entry.entryId}`,
+    kind: "existing",
+    entryId: entry.entryId,
+    title: entry.title,
+    body: entry.body,
+  }));
+  const rightItems: MatchRightItem[] = content.entries.map((entry, index) => ({
+    key: `w:${index}`,
+    kind: "word",
+    title: entry.title,
+    body: entry.body,
+    wordIndex: index,
+  }));
+
+  const auto = autoMatchTitles(
+    leftItems.map((item) => item.title),
+    rightItems.map((item) => item.title),
+  );
+  const links = new Map<string, string>();
+  for (const pair of auto) {
+    links.set(leftItems[pair.leftIndex].key, rightItems[pair.rightIndex].key);
+  }
+
+  state.match = {
+    sectionId: section.id,
+    content,
+    left: leftItems,
+    right: rightItems,
+    links,
+    selected: null,
+    nextSlot: 0,
+    autoExact: auto.filter((pair) => pair.kind === "exact").length,
+    autoSimilar: auto.filter((pair) => pair.kind === "similar").length,
+  };
+
+  const draftCount = state.drafts.filter(
+    (draft) => draft.sectionId === section.id && sameStamp(draft.stamp, state.cursor),
+  ).length;
+
+  matchDialogTitle.textContent =
+    `匹配 Word 条目 · ${section.name} @ ${formatStamp(state.cursor, doc.meta.units, " ")}`;
+  matchHintEl.textContent =
+    MATCH_HINT +
+    `\n已自动连接 ${auto.length} 对（精确 ${state.match.autoExact}，相似 ${state.match.autoSimilar}）。` +
+    (draftCount > 0
+      ? `\n当前时间点有 ${draftCount} 条未保存草稿：匹配按已保存版本显示，导入时会丢弃这些草稿。`
+      : "") +
+    (content.hasTables || content.hasImages ? "\n表格 / 图片会被忽略。" : "");
+
+  renderMatchDialog();
+  matchDialog.showModal();
+}
+
+let applyingMatch = false;
+
+/** 应用匹配：已有条目 → 当前时间点写新关键帧；新槽位 → 新建条目；未连接的不动。 */
+async function applyMatchImport(): Promise<void> {
+  if (applyingMatch) return;
+  applyingMatch = true;
+  try {
+    await applyMatchImportInner();
+  } finally {
+    applyingMatch = false;
+  }
+}
+
+async function applyMatchImportInner(): Promise<void> {
+  const match = state.match;
+  const doc = state.doc;
+  if (!match || !doc) return;
+
+  const section = doc.sections.find((item) => item.id === match.sectionId);
   if (!section) return;
 
-  if (overwrite) {
-    const projected = projectSections(next, state.cursor).find(
-      (item) => item.section.id === sectionId,
-    );
-    const removed = new Set((projected?.entries ?? []).map((entry) => entry.entryId));
-    if (removed.size > 0) {
-      for (const entryId of removed) next = removeEntryAt(next, entryId, state.cursor);
-      // 本板块在当前时间点的草稿全部丢弃：被替换条目的改动，以及还没保存的新条目
-      // （后者不属于 removed，但留着会在导入内容之后再写一遍）。
-      state.drafts = state.drafts.filter(
-        (draft) => !(draft.sectionId === sectionId && sameStamp(draft.stamp, state.cursor)),
-      );
+  const updates: { entryId: string; title: string; body: string }[] = [];
+  const additions: { title: string; body: string }[] = [];
+  const linkedWords = new Set<number>();
+
+  for (const [leftKey, rightKey] of match.links) {
+    const left = match.left.find((item) => item.key === leftKey);
+    const right = match.right.find((item) => item.key === rightKey);
+    if (!left || !right || right.kind !== "word" || right.wordIndex === null) continue;
+    if (linkedWords.has(right.wordIndex)) continue;
+
+    linkedWords.add(right.wordIndex);
+    const word = match.content.entries[right.wordIndex];
+    if (left.kind === "existing" && left.entryId) {
+      updates.push({ entryId: left.entryId, title: word.title, body: word.body });
+    } else if (left.kind === "new") {
+      additions.push({ title: word.title, body: word.body });
     }
   }
 
-  const preface = content.preface.replace(/\s+$/, "");
-  if (preface) next = updateSection(next, sectionId, { note: preface });
-
-  for (const entry of content.entries) {
-    next = addEntry(next, sectionId, state.cursor, {
-      title: entry.title,
-      body: entry.body,
-    }).doc;
+  const stats = matchStats(match);
+  const preface = match.content.preface.replace(/\s+$/, "");
+  if (updates.length === 0 && additions.length === 0 && !preface) {
+    await askConfirm("还没有任何连接，也没有可更新的板块备注。", "知道了");
+    return;
   }
 
+  const stampText = formatStamp(state.cursor, doc.meta.units, " ");
+  const draftCount = state.drafts.filter(
+    (draft) => draft.sectionId === match.sectionId && sameStamp(draft.stamp, state.cursor),
+  ).length;
+
+  const lines = [
+    `把 Word 匹配导入《${section.name}》在 ${stampText} 的当前版本：`,
+    `· 更新 ${updates.length} 条已有条目（写入新关键帧，不删除历史）`,
+    `· 新建 ${additions.length} 条条目`,
+  ];
+  if (stats.unchanged > 0) lines.push(`· ${stats.unchanged} 条已有条目保持原样`);
+  if (stats.skippedWords > 0) {
+    lines.push(`· ${stats.skippedWords} 条未连接的 Word 条目不会导入`);
+  }
+  if (preface) lines.push("· 板块的「不随时间线变化的内容」会被 Word 首个标题前的文字替换");
+  if (draftCount > 0) lines.push(`· 当前时间点有 ${draftCount} 条未保存草稿，会被丢弃`);
+  lines.push("", "导入前会自动备份档案。");
+
+  const ok = await askConfirm(lines.join("\n"), "开始导入");
+  if (!ok) return;
+
+  try {
+    await backupBeforeImport(doc);
+  } catch (err) {
+    await askConfirm(String(err), "知道了");
+    return;
+  }
+
+  // 备份过程可能保存了未命名档案/提交草稿，重新取当前文档再改。
+  const current = state.doc;
+  if (!current) return;
+
+  const next = applyMatchedImport(current, match.sectionId, state.cursor, {
+    ...(preface ? { note: preface } : {}),
+    updates,
+    additions,
+  });
+
+  state.drafts = state.drafts.filter(
+    (draft) => !(draft.sectionId === match.sectionId && sameStamp(draft.stamp, state.cursor)),
+  );
   state.doc = next;
+  closeMatchDialog();
   persist();
   renderArchive();
   refreshArchiveSaveButton();
+  showToast(`已匹配导入：更新 ${updates.length} 条，新建 ${additions.length} 条`);
 }
 
 async function importIntoSection(section: Section): Promise<void> {
@@ -3555,40 +5160,74 @@ async function importIntoSection(section: Section): Promise<void> {
   const content = await readDocxForImport(path);
   if (!content) return;
 
+  if (content.entries.length === 0) {
+    if (!content.preface.trim()) {
+      await askConfirm("这个 Word 文档里没有可导入的文字。", "知道了");
+      return;
+    }
+
+    const ok = await askConfirm(
+      `这个 Word 文档没有 Heading 1。\n要把首个标题前的文字写进《${section.name}》的板块备注吗？\n（已有条目不会改动）`,
+      "更新备注",
+    );
+    if (!ok) return;
+
+    try {
+      await backupBeforeImport(doc);
+    } catch (err) {
+      await askConfirm(String(err), "知道了");
+      return;
+    }
+
+    state.doc = updateSection(state.doc ?? doc, section.id, {
+      note: content.preface.replace(/\s+$/, ""),
+    });
+    persist();
+    renderArchive();
+    refreshArchiveSaveButton();
+    showToast("已更新板块备注");
+    return;
+  }
+
   const projected = projectSections(doc, state.cursor).find(
     (item) => item.section.id === section.id,
   );
   const existing = projected?.entries.length ?? 0;
-  if (content.entries.length === 0 && !content.preface.trim()) {
-    await askConfirm("这个 Word 文档里没有可导入的文字。", "知道了");
+  if (existing === 0) {
+    const ok = await askConfirm(
+      `当前时间点《${section.name}》没有已有条目，${content.entries.length} 条 Word 内容会全部作为新条目导入。` +
+        (content.preface.trim() ? "\n板块备注会被 Word 首个标题前的文字替换。" : "") +
+        "\n导入前会自动备份档案。" +
+        docxNotice(content),
+      "全部导入",
+    );
+    if (!ok) return;
+
+    try {
+      await backupBeforeImport(doc);
+    } catch (err) {
+      await askConfirm(String(err), "知道了");
+      return;
+    }
+
+    let next = state.doc ?? doc;
+    const preface = content.preface.replace(/\s+$/, "");
+    if (preface) next = updateSection(next, section.id, { note: preface });
+    for (const entry of content.entries) {
+      next = addEntry(next, section.id, state.cursor, {
+        title: entry.title,
+        body: entry.body,
+      }).doc;
+    }
+    state.doc = next;
+    persist();
+    renderArchive();
+    refreshArchiveSaveButton();
+    showToast(`已导入 ${content.entries.length} 条新条目`);
     return;
   }
 
-  const stampText = formatStamp(state.cursor, doc.meta.units, " ");
-  const draftNotice = state.drafts.some(
-    (draft) => draft.sectionId === section.id && sameStamp(draft.stamp, state.cursor),
-  )
-    ? "\n\n当前板块在这个时间点有未保存的草稿，覆盖导入会丢弃它们。"
-    : "";
-  const ok = await askConfirm(
-    `仅覆盖当前时间节点：把《${section.name}》在 ${stampText} 的 ${existing} 条内容替换为 ${content.entries.length} 条导入内容。\n\n` +
-      `板块名称、标签不变；历史版本保留，但之后的时间点仍按各自版本显示。该操作无法一键撤销，覆盖前会自动备份档案。` +
-      (content.preface.trim() ? "\n板块的「不随时间线变化的内容」会被首个标题前的文字替换。" : "") +
-      draftNotice +
-      docxNotice(content),
-    "覆盖导入",
-  );
-  if (!ok) return;
-
-  try {
-    await backupBeforeOverwrite(doc);
-  } catch (err) {
-    await askConfirm(String(err), "知道了");
-    return;
-  }
-
-  applyDocxEntries(section.id, content, true);
-  showToast(`已导入 ${content.entries.length} 条`);
+  openMatchDialog(section, content);
 }
 
 async function importNewSection(): Promise<void> {
@@ -3620,6 +5259,11 @@ async function importNewSection(): Promise<void> {
 
   const name = docxFileName(path);
   const preface = content.preface.replace(/\s+$/, "");
+  const pane = activePane();
+  if (pane.frozen) {
+    pane.frozen = false;
+    pane.frozenCursor = null;
+  }
   state.tagFilter = [];
   state.doc = addSection(doc, {
     name,
@@ -3628,7 +5272,11 @@ async function importNewSection(): Promise<void> {
   });
 
   const created = state.doc.sections[state.doc.sections.length - 1];
-  state.activeSectionId = created.id;
+  pane.sectionId = created.id;
+  pane.scrollTop = 0;
+  pane.scrollReset = true;
+  state.activePaneId = pane.id;
+  state.selectedSectionId = created.id;
   for (const entry of content.entries) {
     state.doc = addEntry(state.doc, created.id, state.cursor, {
       title: entry.title,
@@ -3639,7 +5287,6 @@ async function importNewSection(): Promise<void> {
   persist();
   renderArchive();
   refreshArchiveSaveButton();
-  boardEl.scrollTop = 0;
 
   showToast(
     content.entries.length > 0
@@ -3681,7 +5328,7 @@ async function exportSection(section: Section): Promise<void> {
 
   if (hasUnsavedDrafts()) {
     const ok = await askConfirm(
-      "当前档案还有未保存的改动，导出的是上次保存的版本。继续导出？",
+      "当前档案还有未保存的条目改动，导出的内容不包含这些草稿。继续导出？",
       "继续导出",
     );
     if (!ok) return;
@@ -3716,14 +5363,14 @@ async function exportSection(section: Section): Promise<void> {
 /* ---------- 条目 ---------- */
 
 /** 新建条目也不弹窗：先放一条「新条目 / 条目内容」的草稿，保存时才落盘。 */
-function addDraftEntry(sectionId: string): void {
+function addDraftEntry(sectionId: string, paneId: string, at: Stamp = state.cursor): void {
   if (!state.doc) return;
 
   const draft: EntryDraft = {
     entryId: null,
     key: newId("drf"),
     sectionId,
-    stamp: [...state.cursor],
+    stamp: [...at],
     title: "新条目",
     body: "条目内容",
     spans: [],
@@ -3732,7 +5379,8 @@ function addDraftEntry(sectionId: string): void {
   renderView();
   refreshArchiveSaveButton();
 
-  const field = boardEl.querySelector<HTMLInputElement>(`[data-draft-key="${draft.key}"]`);
+  const paneEl = boardEl.querySelector<HTMLElement>(`.pane[data-pane-id="${paneId}"]`);
+  const field = paneEl?.querySelector<HTMLInputElement>(`[data-draft-key="${draft.key}"]`);
   field?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   field?.focus();
   field?.select();
@@ -3741,8 +5389,9 @@ function addDraftEntry(sectionId: string): void {
 /* ---------- 菜单 ---------- */
 
 const ARCHIVE_ONLY_ACTIONS = new Set([
-  "export",
+  "save-as",
   "save",
+  "reveal",
   "new-section",
   "new-entry",
   "zoom-in",
@@ -3756,6 +5405,10 @@ function updateMenuState(): void {
   const hasArchive = state.doc !== null && !screenArchive.hidden;
   for (const btn of document.querySelectorAll<HTMLButtonElement>(".menu__list [data-action]")) {
     const action = btn.dataset.action ?? "";
+    if (action === "reveal") {
+      btn.disabled = !hasArchive || state.docPath === null;
+      continue;
+    }
     btn.disabled = ARCHIVE_ONLY_ACTIONS.has(action) && !hasArchive;
   }
   btnLatest.disabled = !hasArchive || btnLatest.disabled;
@@ -3806,8 +5459,8 @@ async function runAction(action: string): Promise<void> {
     case "open-archive":
       await openArchiveFromFile();
       break;
-    case "export":
-      await exportArchive();
+    case "save-as":
+      await saveDocumentAs();
       break;
     case "save":
       await saveEverything();
@@ -3839,12 +5492,14 @@ async function runAction(action: string): Promise<void> {
     case "about":
       aboutDialog.showModal();
       break;
-    case "open-folder":
-      try {
-        await openArchiveFolder();
-      } catch (err) {
-        console.error(err);
-        showToast("打不开存档目录");
+    case "reveal":
+      if (state.docPath) {
+        try {
+          await revealFile(state.docPath);
+        } catch (err) {
+          console.error(err);
+          showToast("打不开文件所在目录");
+        }
       }
       break;
     default:
@@ -3853,18 +5508,14 @@ async function runAction(action: string): Promise<void> {
 }
 
 async function backToPicker(): Promise<void> {
-  if (hasUnsavedDrafts()) {
-    const ok = await askConfirm(
-      "当前档案还有没保存到时间点的条目改动，返回档案库会丢弃它们。继续？",
-      "丢弃并返回",
-    );
-    if (!ok) return;
-  }
+  if (!(await confirmDiscardCurrent("返回档案库"))) return;
 
   await flush();
   state.doc = null;
-  state.externalPath = null;
-  state.activeSectionId = null;
+  state.docPath = null;
+  state.savedSnapshot = "";
+  resetPanes();
+  state.selectedSectionId = null;
   state.drafts = [];
   state.entryJump = null;
   state.entryMenu = null;
@@ -3899,77 +5550,50 @@ function quickNewEntry(): void {
   const doc = state.doc;
   if (!doc) return;
 
+  const pane = activePane();
+  if (pane.frozen) {
+    pane.frozen = false;
+    pane.frozenCursor = null;
+    showToast("已取消冻结以便编辑");
+  }
+
   state.tagFilter = [];
   if (doc.sections.length === 0) {
     const created = createBlankSection();
-    if (created) addDraftEntry(created.id);
+    if (created) addDraftEntry(created.id, activePane().id);
     return;
   }
 
-  addDraftEntry(doc.sections[0].id);
+  const sectionId =
+    pane.sectionId && doc.sections.some((section) => section.id === pane.sectionId)
+      ? pane.sectionId
+      : doc.sections[0].id;
+  if (pane.sectionId !== sectionId) {
+    pane.sectionId = sectionId;
+    pane.scrollTop = 0;
+    pane.scrollReset = true;
+  }
+  addDraftEntry(sectionId, pane.id);
 }
 
-/* ---------- 外部存档 ---------- */
+/* ---------- 打开 / 另存为 ---------- */
 
 async function openArchiveFromFile(): Promise<void> {
-  if (!isTauri) {
-    await askConfirm("浏览器预览模式读不了本地文件，请用桌面版打开存档。", "知道了");
-    return;
-  }
+  if (!(await confirmDiscardCurrent("打开别的存档"))) return;
 
-  if (hasUnsavedDrafts()) {
-    const ok = await askConfirm(
-      "当前档案还有没保存到时间点的条目改动，打开别的存档会丢弃它们。继续？",
-      "丢弃并打开",
-    );
-    if (!ok) return;
-  }
-
-  const picked = await openFileDialog({
-    multiple: false,
-    filters: [{ name: "星空档案馆存档", extensions: ["stararchive", "json"] }],
-  });
-  if (typeof picked !== "string") return;
+  const picked = await pickArchiveFile();
+  if (!picked) return;
 
   const doc = await readArchiveFile(picked);
   if (!doc) {
     await askConfirm("这个文件不是有效的星空档案馆存档。", "知道了");
     return;
   }
+
   await openDocument(doc, picked);
-  showToast("已打开外部存档");
-}
-
-async function exportArchive(): Promise<void> {
-  const doc = state.doc;
-  if (!doc) return;
-
-  if (!isTauri) {
-    await askConfirm("浏览器预览模式不能导出到本地文件，请用桌面版。", "知道了");
-    return;
-  }
-
-  if (hasUnsavedDrafts()) {
-    const ok = await askConfirm(
-      "当前档案还有未保存的改动，导出的是上次保存的版本。继续导出？",
-      "继续导出",
-    );
-    if (!ok) return;
-  }
-
-  const target = await saveFileDialog({
-    defaultPath: `${doc.meta.name}.stararchive`,
-    filters: [{ name: "星空档案馆存档", extensions: ["stararchive"] }],
-  });
-  if (typeof target !== "string") return;
-
-  try {
-    await writeArchiveFile(target, doc);
-    showToast("已导出存档");
-  } catch (err) {
-    console.error(err);
-    await askConfirm("导出失败，请检查目标位置是否可写。", "知道了");
-  }
+  await touchRecentArchive(picked, doc);
+  await refreshPicker();
+  showToast("已打开存档");
 }
 
 /** 双击关联文件 / 命令行带参数启动时，直接打开那份存档。 */
@@ -3979,10 +5603,18 @@ async function openStartupFile(): Promise<void> {
   if (!path) return;
 
   const doc = await readArchiveFile(path);
-  if (doc) {
-    await openDocument(doc, path);
-    showToast("已打开启动参数里的存档");
+  if (!doc) {
+    await askConfirm(
+      `打不开这个存档：\n${path}\n\n文件可能已被移动，或不是有效的星空档案馆存档。`,
+      "知道了",
+    );
+    return;
   }
+
+  await openDocument(doc, path);
+  await touchRecentArchive(path, doc);
+  await refreshPicker();
+  showToast("已打开启动参数里的存档");
 }
 
 /* ---------- 事件 ---------- */
@@ -3994,10 +5626,31 @@ function isFileDrag(event: DragEvent): boolean {
 
 function bindEvents(): void {
   btnNewArchive.addEventListener("click", openArchiveDialog);
+  btnCheckUpdate.addEventListener("click", () => void checkForUpdates());
+  btnOpenArchive.addEventListener("click", () => void openArchiveFromFile());
   archiveCancel.addEventListener("click", () => archiveDialog.close());
   archiveForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void submitArchiveForm();
+  });
+
+  matchLeftAdd.addEventListener("click", () => addMatchSlot("left"));
+  matchRightAdd.addEventListener("click", () => addMatchSlot("right"));
+  matchAutoBtn.addEventListener("click", autoMatchCurrentDialog);
+  matchClearBtn.addEventListener("click", () => {
+    if (!state.match) return;
+    state.match.links.clear();
+    state.match.selected = null;
+    renderMatchDialog();
+  });
+  matchCancelBtn.addEventListener("click", closeMatchDialog);
+  matchImportBtn.addEventListener("click", () => void applyMatchImport());
+  // Esc：让原生 dialog 自己关闭，只清状态（close 事件里也会清）。
+  matchDialog.addEventListener("cancel", () => {
+    state.match = null;
+  });
+  matchDialog.addEventListener("close", () => {
+    state.match = null;
   });
   btnAddUnit.addEventListener("click", () => {
     state.unitDraft.push({ label: "级", max: null });
@@ -4013,6 +5666,42 @@ function bindEvents(): void {
     renderSidebarOnly();
   });
 
+  // 右键板块行：选中它并弹出自己的菜单（顺带屏蔽 WebView2 原生菜单）。
+  sectionListEl.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".section-link");
+    closeTextContextMenu();
+    closeSectionMenu();
+    closeSectionContextMenu();
+
+    const sectionId = row?.dataset.sectionId;
+    if (!row || !sectionId) return;
+
+    state.selectedSectionId = sectionId;
+    syncSectionSelectionStyles();
+    openSectionContextMenu(sectionId, event.clientX, event.clientY);
+  });
+
+  sectionContextMenu.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      "[data-section-context-action]",
+    );
+    if (!button) return;
+
+    const sectionId = sectionContextId;
+    const action = button.dataset.sectionContextAction;
+    closeSectionContextMenu();
+    if (!sectionId || !action) return;
+
+    if (action === "open") selectSection(sectionId);
+    else if (action === "duplicate") copySection(sectionId);
+  });
+
+  window.addEventListener("resize", closeSectionContextMenu);
+  window.addEventListener("blur", () => {
+    if (paneSplitDrag) cleanupPaneSplit();
+  });
+
   // tauri.conf.json 关掉了 WebView2 原生拖放处理器，HTML5 拖拽才能用；
   // 对文件拖入做兜底，避免 WebView 直接导航到文件。
   document.addEventListener("dragover", (event) => {
@@ -4022,30 +5711,43 @@ function bindEvents(): void {
     if (isFileDrag(event)) event.preventDefault();
   });
 
-  // 把侧栏里的板块拖进版面：松开即打开。
+  // 把侧栏里的板块拖进某个分屏：松开即在该分屏打开。
+  const highlightDropPane = (target: HTMLElement | null): void => {
+    for (const paneEl of boardEl.querySelectorAll<HTMLElement>(".pane")) {
+      paneEl.classList.toggle("is-section-drop-target", paneEl === target);
+    }
+  };
+  const dropPaneFromEvent = (event: DragEvent): HTMLElement | null => {
+    const target = event.target as Element | null;
+    return target?.closest<HTMLElement>(".pane") ?? null;
+  };
+
   boardEl.addEventListener("dragenter", (event) => {
     if (!draggingSectionId) return;
     event.preventDefault();
-    boardEl.classList.add("is-section-drop-target");
+    highlightDropPane(dropPaneFromEvent(event));
   });
   boardEl.addEventListener("dragover", (event) => {
     if (!draggingSectionId) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-    boardEl.classList.add("is-section-drop-target");
+    highlightDropPane(dropPaneFromEvent(event));
   });
   boardEl.addEventListener("dragleave", (event) => {
     if (!draggingSectionId) return;
     if (event.relatedTarget instanceof Node && boardEl.contains(event.relatedTarget)) return;
-    boardEl.classList.remove("is-section-drop-target");
+    highlightDropPane(null);
   });
   boardEl.addEventListener("drop", (event) => {
     if (!draggingSectionId) return;
     event.preventDefault();
     event.stopPropagation();
     const sectionId = draggingSectionId;
+    const paneEl = dropPaneFromEvent(event);
+    const paneId = paneEl?.dataset.paneId;
     finishSectionDrag();
-    selectSection(sectionId);
+    if (paneId) openSectionInPane(paneId, sectionId);
+    else selectSection(sectionId);
   });
 
   btnAddSection.addEventListener("click", (event) => {
@@ -4080,6 +5782,7 @@ function bindEvents(): void {
   sidebarEl.addEventListener(
     "scroll",
     () => {
+      closeSectionContextMenu();
       if (!tagsPopover.matches(":popover-open")) return;
       const trigger = btnAllTags.getBoundingClientRect();
       if (trigger.bottom < 0 || trigger.top > window.innerHeight) {
@@ -4349,7 +6052,7 @@ function bindEvents(): void {
   linkCloseBtn.addEventListener("click", closeLinkPreview);
   linkOpenBtn.addEventListener("click", () => {
     const preview = state.linkPreview;
-    if (preview) jumpToSection(preview.sectionId);
+    if (preview) jumpToSection(preview.sectionId, paneIdForElement(preview.anchor));
   });
   linkPreview.addEventListener("mouseenter", clearLinkPreviewTimer);
   linkPreview.addEventListener("mouseleave", scheduleLinkPreviewClose);
@@ -4470,7 +6173,7 @@ function bindEvents(): void {
 
     event.preventDefault();
     event.stopPropagation();
-    jumpToSection(sectionId);
+    jumpToSection(sectionId, paneIdForElement(link));
   });
 
   boardEl.addEventListener("dblclick", (event) => {
@@ -4493,6 +6196,9 @@ function bindEvents(): void {
     if (!target) return;
 
     if (!contextMenu.hidden && !contextMenu.contains(target)) closeTextContextMenu();
+    if (!sectionContextMenu.hidden && !sectionContextMenu.contains(target)) {
+      closeSectionContextMenu();
+    }
     if (!inlineTagPickerEl.hidden && !inlineTagPickerEl.contains(target)) closeTagPicker();
 
     if (state.linkPreview && !linkPreview.contains(target)) {
@@ -4505,12 +6211,15 @@ function bindEvents(): void {
 
   window.addEventListener("keydown", (event) => {
     if (screenArchive.hidden || !state.doc) return;
+    // 模态对话框打开时，全局快捷键（End/方向键/Ctrl+N…）不要动到后面的版面和游标。
+    if (document.querySelector("dialog[open]")) return;
     if (event.isComposing) return;
 
     if (event.key === "Escape") {
       closeTextContextMenu();
       closeTagPicker();
       closeLinkPreview();
+      closeSectionContextMenu();
       return;
     }
 
@@ -4524,6 +6233,11 @@ function bindEvents(): void {
     if (event.ctrlKey && (event.key === "o" || event.key === "O")) {
       event.preventDefault();
       void openArchiveFromFile();
+      return;
+    }
+    if (event.ctrlKey && event.shiftKey && (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      void saveDocumentAs();
       return;
     }
     if (event.ctrlKey && (event.key === "s" || event.key === "S")) {
@@ -4575,24 +6289,23 @@ async function boot(): Promise<void> {
   bindEvents();
   setupMenus();
 
-  storagePathEl.textContent = `存档：${await archiveStorageDir()}`;
   await refreshPicker();
   setScreen("picker");
 
   if (isTauri) {
     void listen<string>("open-file", async (event) => {
-      if (hasUnsavedDrafts()) {
-        const ok = await askConfirm(
-          "当前档案还有没保存到时间点的条目改动，打开别的存档会丢弃它们。继续？",
-          "丢弃并打开",
-        );
-        if (!ok) return;
-      }
+      if (!(await confirmDiscardCurrent("打开别的存档"))) return;
+
       const doc = await readArchiveFile(event.payload);
-      if (doc) {
-        await openDocument(doc, event.payload);
-        showToast("已打开外部存档");
+      if (!doc) {
+        await askConfirm("这个文件不是有效的星空档案馆存档。", "知道了");
+        return;
       }
+
+      await openDocument(doc, event.payload);
+      await touchRecentArchive(event.payload, doc);
+      await refreshPicker();
+      showToast("已打开存档");
     });
 
     void getCurrentWindow().onCloseRequested(async (event) => {
@@ -4602,9 +6315,9 @@ async function boot(): Promise<void> {
       // 统一先拦住：退出前把防抖中的改动写完，避免「刚打完字就关」丢掉最后一笔
       event.preventDefault();
 
-      if (hasUnsavedDrafts()) {
+      if (hasUnsavedChanges()) {
         const choice = await askChoice(
-          "当前档案还有未保存的条目改动，关闭前要保存吗？",
+          "当前档案还有未保存的改动，关闭前要保存吗？",
           {
             ok: "保存并关闭",
             alt: "不保存关闭",
@@ -4615,7 +6328,8 @@ async function boot(): Promise<void> {
         );
         if (choice === "cancel") return;
         if (choice === "ok") {
-          await saveEverything();
+          // 未命名档案会先弹保存位置；取消或写盘失败就不关窗
+          if (!(await saveEverything())) return;
         } else {
           state.drafts = [];
         }
@@ -4645,7 +6359,7 @@ async function boot(): Promise<void> {
     void openStartupFile();
   }
 
-  aboutVersions.textContent = "0.2.0 · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript";
+  aboutVersions.textContent = `${APP_VERSION} · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript`;
 }
 
 void boot();

@@ -139,6 +139,88 @@ export function removeSection(doc: ArchiveDoc, sectionId: string): ArchiveDoc {
   });
 }
 
+/** 复制格式区间时连 `tagAt` 时间点一起深拷贝，避免副本和原板块共享数组。 */
+function cloneSpans(spans: readonly TextSpan[] | undefined): TextSpan[] | undefined {
+  if (!spans || spans.length === 0) return undefined;
+  return spans.map((span) => ({
+    ...span,
+    ...(span.tagAt ? { tagAt: [...span.tagAt] } : {}),
+  }));
+}
+
+/**
+ * 复制板块：板块名称/标签/备注和**全部条目的全部版本**一起复制，换一套新 id。
+ * 副本插在原板块后面；条目插在原板块最后一条条目之后，保持相对顺序。
+ */
+export function duplicateSection(
+  doc: ArchiveDoc,
+  sectionId: string,
+): { doc: ArchiveDoc; sectionId: string | null } {
+  const sourceIndex = doc.sections.findIndex((section) => section.id === sectionId);
+  if (sourceIndex < 0) return { doc, sectionId: null };
+  const source = doc.sections[sourceIndex];
+
+  const newSectionId = newId("sec");
+  const copy: Section = {
+    id: newSectionId,
+    name: `${source.name}（副本）`,
+    tags: [...source.tags],
+    note: source.note,
+    updatedAt: Date.now(),
+  };
+  const noteSpans = cloneSpans(source.noteSpans);
+  if (noteSpans) copy.noteSpans = noteSpans;
+
+  const copiedEntries: Entry[] = [];
+  for (const entry of doc.entries) {
+    if (entry.sectionId !== sectionId) continue;
+
+    const revisions: Revision[] = entry.revisions.map((revision) => {
+      const next: Revision = {
+        ...revision,
+        id: newId("rev"),
+        stamp: [...revision.stamp],
+      };
+      const spans = cloneSpans(revision.spans);
+      if (spans) next.spans = spans;
+      else delete next.spans;
+      return next;
+    });
+
+    copiedEntries.push({
+      id: newId("ent"),
+      sectionId: newSectionId,
+      revisions,
+    });
+  }
+
+  const sections = [...doc.sections];
+  sections.splice(sourceIndex + 1, 0, copy);
+
+  const entries = [...doc.entries];
+  let lastEntryIndex = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index].sectionId === sectionId) {
+      lastEntryIndex = index;
+      break;
+    }
+  }
+  if (copiedEntries.length > 0) {
+    if (lastEntryIndex >= 0) entries.splice(lastEntryIndex + 1, 0, ...copiedEntries);
+    else entries.push(...copiedEntries);
+  }
+
+  return {
+    doc: touch({
+      ...doc,
+      meta: { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, copy.tags) },
+      sections,
+      entries,
+    }),
+    sectionId: newSectionId,
+  };
+}
+
 /**
  * 清理闲置标签：把没有任何板块在用的标签从标签池和置顶里移除。
  * 这是唯一的删除标签入口 —— 从板块上移出标签只会让它闲置，不会直接消失。
@@ -283,6 +365,40 @@ export function saveRevision(
       return { ...entry, revisions };
     }),
   });
+}
+
+/**
+ * Word 匹配导入的落点：已有条目在同一个 entryId 上写当前时间点的新关键帧，
+ * 新条目才 addEntry。**不删除、不隐藏任何已有条目**，所以版本链保持连续。
+ */
+export interface MatchedImportPlan {
+  /** 非 undefined 时替换板块备注。 */
+  note?: string;
+  updates: { entryId: string; title: string; body: string }[];
+  additions: { title: string; body: string }[];
+}
+
+export function applyMatchedImport(
+  doc: ArchiveDoc,
+  sectionId: string,
+  stamp: Stamp,
+  plan: MatchedImportPlan,
+): ArchiveDoc {
+  let next = doc;
+  if (plan.note !== undefined) next = updateSection(next, sectionId, { note: plan.note });
+  for (const update of plan.updates) {
+    next = saveRevision(next, update.entryId, stamp, {
+      title: update.title,
+      body: update.body,
+    });
+  }
+  for (const addition of plan.additions) {
+    next = addEntry(next, sectionId, stamp, {
+      title: addition.title,
+      body: addition.body,
+    }).doc;
+  }
+  return next;
 }
 
 /** 在某个时间点起隐藏条目（仍保留历史与内容，之后可以「找回」）。 */
