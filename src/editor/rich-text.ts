@@ -12,7 +12,7 @@
 
 import { normalizeSpans } from "../domain/marks.ts";
 import { compareStamps, stampKey } from "../domain/time.ts";
-import type { InlineTagKind, Stamp, TextSpan } from "../domain/types.ts";
+import type { ImageAsset, InlineTagKind, Stamp, TextSpan } from "../domain/types.ts";
 
 export interface RichTextValue {
   text: string;
@@ -27,6 +27,18 @@ export interface RichTextEditorOptions {
   value: RichTextValue;
   /** 当前时间点；有它才允许插入标签，也决定标签显示「临时」还是「待更新」。 */
   tagCursor?: Stamp;
+  /** 可插入正文的行内图片资产；正文里缺 imageId 位置时会补在末尾（兼容旧存档）。 */
+  images?: readonly ImageAsset[];
+  /** 点击行内图片时回调（通常是打开预览）。 */
+  onImageClick?: (image: ImageAsset) => void;
+  /** 右键「插入图片…」：编辑器保存选区后回调应用层去选文件。 */
+  onPickImages?: (savedRange: Range | null, editor: RichTextEditor) => void;
+  /** Ctrl+V 到图片时回调应用层去解码并插入。 */
+  onPasteImages?: (
+    files: File[],
+    savedRange: Range | null,
+    editor: RichTextEditor,
+  ) => void;
   onChange: (value: RichTextValue) => void;
   onCommit?: (value: RichTextValue) => void;
 }
@@ -136,6 +148,27 @@ function normalizeText(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
 }
 
+/** 从剪贴板里收集图片文件；截图/QQ/微信通常同时给出 items 和 files。 */
+function pastedImageFiles(data: DataTransfer | null): File[] {
+  if (!data) return [];
+  const files: File[] = [];
+  const seen = new Set<File>();
+
+  const add = (file: File | null): void => {
+    if (!file || !file.type.startsWith("image/") || seen.has(file)) return;
+    seen.add(file);
+    files.push(file);
+  };
+
+  for (const item of Array.from(data.items)) {
+    if (item.kind === "file") add(item.getAsFile());
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(data.files)) add(file);
+  }
+  return files;
+}
+
 interface TextPoint {
   node: Node;
   offset: number;
@@ -149,6 +182,20 @@ function countTextOutsideTags(node: Node): number {
     const text = current as Text;
     if (text.parentElement?.closest(".inline-tag")) continue;
     total += text.data.length;
+  }
+
+  return total;
+}
+
+/** 只取编辑区里真正属于正文的文字（跳过标签 chip 的文字和图片）。 */
+function textOutsideTags(node: Node): string {
+  let total = "";
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+
+  for (let current = walker.nextNode(); current !== null; current = walker.nextNode()) {
+    const text = current as Text;
+    if (text.parentElement?.closest(".inline-tag")) continue;
+    total += text.data;
   }
 
   return total;
@@ -253,12 +300,14 @@ export class RichTextEditor {
   readonly element: HTMLDivElement;
 
   private readonly options: RichTextEditorOptions;
+  private readonly images = new Map<string, ImageAsset>();
   private lastKey = "";
   private composing = false;
   private destroyed = false;
 
   constructor(options: RichTextEditorOptions) {
     this.options = options;
+    for (const image of options.images ?? []) this.images.set(image.id, image);
 
     const element = document.createElement("div");
     element.className = `rich-editor inline-input inline-textarea ${
@@ -274,6 +323,7 @@ export class RichTextEditor {
 
     element.addEventListener("input", () => {
       if (this.destroyed) return;
+      this.reconcileSentinel();
       this.emitChange();
       this.grow();
     });
@@ -309,10 +359,35 @@ export class RichTextEditor {
   }
 
   setValue(value: RichTextValue): void {
-    const spans = normalizeSpans(value.text.length, value.spans);
-    renderValue(this.element, value.text, spans, this.options.tagCursor);
+    const spans = this.withInlineImages(value);
+    renderValue(
+      this.element,
+      value.text,
+      spans,
+      this.options.tagCursor,
+      this.images,
+      this.options.onImageClick,
+    );
     this.lastKey = valueKey(value.text, spans);
     this.updateEmpty(value.text, spans);
+  }
+
+  /** 旧存档的图片没有 imageId 位置；先内联到正文末尾，下一次编辑时随 spans 一起保存。 */
+  private withInlineImages(value: RichTextValue): TextSpan[] {
+    const spans = normalizeSpans(value.text.length, value.spans);
+    const referenced = new Set(
+      spans.flatMap((span) => (span.imageId ? [span.imageId] : [])),
+    );
+    const missing = [...this.images.values()].filter((image) => !referenced.has(image.id));
+    if (missing.length === 0) return spans;
+    return normalizeSpans(value.text.length, [
+      ...spans,
+      ...missing.map((image) => ({
+        start: value.text.length,
+        end: value.text.length,
+        imageId: image.id,
+      })),
+    ]);
   }
 
   focus(): void {
@@ -349,6 +424,67 @@ export class RichTextEditor {
     if (!selection) return;
     selection.removeAllRanges();
     selection.addRange(range);
+  }
+
+  /** 保存当前选区（图片按钮会打开文件对话框，选区可能丢失）。 */
+  captureSelectionRange(): Range | null {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    if (!this.element.contains(range.commonAncestorContainer)) return null;
+    return range.cloneRange();
+  }
+
+  /** 当前编辑器是否支持插图（只有条目正文设置了应用层回调）。 */
+  canInsertImage(): boolean {
+    return Boolean(this.options.onPickImages);
+  }
+
+  /** 右键「插入图片…」：把当前/指定选区交给应用层打开文件选择器。 */
+  pickImage(savedRange: Range | null = this.captureSelectionRange()): void {
+    this.options.onPickImages?.(savedRange, this);
+  }
+
+  /** 在给定选区（或当前光标）处插入一张行内图片。 */
+  insertImage(image: ImageAsset, savedRange?: Range | null): void {
+    this.insertImages([image], savedRange);
+  }
+
+  /** 一次性插入多张行内图片（Ctrl+V 多图时共用一次 onChange）。 */
+  insertImages(images: readonly ImageAsset[], savedRange?: Range | null): void {
+    if (this.destroyed || images.length === 0) return;
+    this.element.focus();
+
+    const selection = window.getSelection();
+    if (!selection) return;
+
+    if (
+      savedRange &&
+      this.element.contains(savedRange.startContainer) &&
+      this.element.contains(savedRange.endContainer)
+    ) {
+      selection.removeAllRanges();
+      selection.addRange(savedRange.cloneRange());
+    } else if (!this.hasSelection()) {
+      this.placeCaretAtEnd();
+    }
+
+    if (selection.rangeCount === 0) return;
+    for (const image of images) {
+      this.images.set(image.id, image);
+      const range = selection.getRangeAt(0);
+      range.deleteContents();
+      const node = createInlineImage(image, this.options.onImageClick);
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    this.reconcileSentinel();
+    this.emitChange();
+    this.grow();
   }
 
   /**
@@ -612,7 +748,8 @@ export class RichTextEditor {
   }
 
   private updateEmpty(text: string, spans: TextSpan[] = []): void {
-    const empty = text.length === 0 && !spans.some((span) => span.tag);
+    const empty =
+      text.length === 0 && !spans.some((span) => span.tag || span.imageId);
     this.element.dataset.empty = empty ? "true" : "false";
   }
 
@@ -642,8 +779,64 @@ export class RichTextEditor {
     }
     if (!inserted) this.insertTextWithRange(text);
 
+    this.reconcileSentinel();
     this.emitChange();
     this.grow();
+  }
+
+  /**
+   * 末尾/空内容时，contenteditable 需要一个占位 `<br data-sentinel>` 才能把
+   * 最后一个换行（或空行）真的显示出来，并让 Backspace 删的是换行而不是前一个字。
+   * 文本不再以换行结尾时把占位移除，避免多出空白行；序列化会跳过占位。
+   */
+  private reconcileSentinel(): void {
+    // 删除末行最后一个字符后，浏览器可能补一个无标记 <br> 作为光标占位；
+    // 它只是末尾换行的显示占位，不是额外输入的换行，先清掉再统一补 sentinel。
+    const contentText = textOutsideTags(this.element);
+    if (contentText.length === 0 || contentText.endsWith("\n")) {
+      for (let node = this.element.lastChild; node; ) {
+        const previous = node.previousSibling;
+        if (
+          node instanceof HTMLElement &&
+          node.tagName === "BR" &&
+          node.dataset.sentinel !== "1"
+        ) {
+          node.remove();
+        } else if (!(node instanceof HTMLElement && node.tagName === "BR")) {
+          break;
+        }
+        node = previous;
+      }
+    }
+
+    const text = serialize(this.element).text;
+    const needsSentinel = text.length === 0 || text.endsWith("\n");
+    const sentinels = [
+      ...this.element.querySelectorAll<HTMLElement>(':scope > br[data-sentinel="1"]'),
+    ];
+
+    if (!needsSentinel) {
+      for (const sentinel of sentinels) sentinel.remove();
+      return;
+    }
+
+    let last = this.element.lastChild;
+    if (
+      !(
+        last instanceof HTMLElement &&
+        last.tagName === "BR" &&
+        last.dataset.sentinel === "1"
+      )
+    ) {
+      const sentinel = document.createElement("br");
+      sentinel.dataset.sentinel = "1";
+      this.element.append(sentinel);
+      last = sentinel;
+    }
+
+    for (const sentinel of sentinels) {
+      if (sentinel !== last) sentinel.remove();
+    }
   }
 
   private insertTextWithRange(text: string): void {
@@ -767,6 +960,15 @@ export class RichTextEditor {
   }
 
   private handlePaste(event: ClipboardEvent): void {
+    if (this.options.onPasteImages) {
+      const images = pastedImageFiles(event.clipboardData);
+      if (images.length > 0) {
+        event.preventDefault();
+        this.options.onPasteImages(images, this.captureSelectionRange(), this);
+        return;
+      }
+    }
+
     event.preventDefault();
     const text = event.clipboardData?.getData("text/plain") ?? "";
     if (!text) return;
@@ -776,23 +978,6 @@ export class RichTextEditor {
 
 export function createRichTextEditor(options: RichTextEditorOptions): RichTextEditor {
   return new RichTextEditor(options);
-}
-
-/**
- * 只读渲染富文本：不创建编辑器、不响应输入/工具栏。
- * 用于冻结分屏的静态快照（仍然保留粗体/斜体/引用/行内标签的显示）。
- */
-export function renderRichText(
-  value: RichTextValue,
-  options: { className?: string; ariaLabel?: string; tagCursor?: Stamp },
-): HTMLElement {
-  const element = document.createElement("div");
-  element.className = `rich-editor rich-editor--readonly ${options.className ?? ""}`.trim();
-  element.contentEditable = "false";
-  element.spellcheck = false;
-  if (options.ariaLabel) element.setAttribute("aria-label", options.ariaLabel);
-  renderValue(element, value.text, value.spans, options.tagCursor);
-  return element;
 }
 
 /* ---------- 渲染 ---------- */
@@ -824,6 +1009,32 @@ function createTagChip(
   return chip;
 }
 
+function createInlineImage(
+  image: ImageAsset,
+  onImageClick?: (image: ImageAsset) => void,
+): HTMLImageElement {
+  const img = document.createElement("img");
+  img.className = "rich-editor__inline-image";
+  img.dataset.imageId = image.id;
+  img.src = image.data;
+  img.alt = image.name;
+  img.title = `${image.name}（${image.width} × ${image.height}）`;
+  img.width = image.width;
+  img.height = image.height;
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.draggable = false;
+  img.contentEditable = "false";
+  if (onImageClick) {
+    img.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onImageClick(image);
+    });
+  }
+  return img;
+}
+
 function parseTagAt(value: string | undefined): Stamp | undefined {
   if (!value) return undefined;
   const parts = value.split("-").map(Number);
@@ -838,6 +1049,8 @@ function renderValue(
   text: string,
   spans: TextSpan[],
   tagCursor?: Stamp,
+  images?: ReadonlyMap<string, ImageAsset>,
+  onImageClick?: (image: ImageAsset) => void,
 ): void {
   root.replaceChildren();
 
@@ -850,6 +1063,15 @@ function renderValue(
     if (span.start > cursor) {
       root.append(document.createTextNode(text.slice(cursor, span.start)));
       cursor = span.start;
+    }
+
+    if (span.imageId) {
+      if (span.start === cursor) {
+        const image = images?.get(span.imageId);
+        if (image) root.append(createInlineImage(image, onImageClick));
+      }
+      index += 1;
+      continue;
     }
 
     if (span.tag) {
@@ -937,6 +1159,7 @@ function styledNode(text: string, span: TextSpan): Node {
 function serialize(root: HTMLElement): RichTextValue {
   const runs: TextRun[] = [];
   const tags: { at: number; kind: InlineTagKind; tagAt?: Stamp }[] = [];
+  const imageSpans: { at: number; imageId: string }[] = [];
   let textLength = 0;
   let pendingBlockBreak = false;
 
@@ -987,6 +1210,18 @@ function serialize(root: HTMLElement): RichTextValue {
             : "temporary",
         tagAt: parseTagAt((element as HTMLElement).dataset.tagAt),
       });
+      return;
+    }
+
+    if (element.tagName === "IMG") {
+      const imageId = (element as HTMLElement).dataset.imageId;
+      if (imageId) {
+        if (pendingBlockBreak) {
+          ensureBreak();
+          pendingBlockBreak = false;
+        }
+        imageSpans.push({ at: textLength, imageId });
+      }
       return;
     }
 
@@ -1045,6 +1280,14 @@ function serialize(root: HTMLElement): RichTextValue {
     };
     if (tag.tagAt) span.tagAt = tag.tagAt;
     spans.push(span);
+  }
+
+  for (const image of imageSpans) {
+    spans.push({
+      start: image.at,
+      end: image.at,
+      imageId: image.imageId,
+    });
   }
 
   return { text, spans: normalizeSpans(text.length, spans) };

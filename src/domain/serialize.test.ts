@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { parseArchive, serializeArchive } from "./serialize.ts";
-import { addEntry, addSection, newArchive, saveRevision } from "./mutations.ts";
+import { addEntry, addSection, newArchive, removeEntryAt, restoreEntryAt, saveRevision, updateSection } from "./mutations.ts";
 import { projectSections } from "./project.ts";
 import { defaultUnits } from "./time.ts";
 
@@ -97,7 +97,7 @@ test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 3);
+  assert.equal(doc.version, 4);
   assert.equal(doc.sections.length, 2);
   assert.deepEqual(doc.sections[0].tags, ["城市"]);
   assert.equal(doc.sections[0].note, "旧备注");
@@ -179,7 +179,9 @@ test("行内引用目标随正文一起存取", () => {
   const restored = parseArchive(serializeArchive(doc));
   assert.ok(restored);
   const projected = projectSections(restored, NOV1);
-  assert.deepEqual(projected[1].entries[0].spans, [
+  const sourceProjected = projected.find((item) => item.section.id === sourceId);
+  assert.ok(sourceProjected);
+  assert.deepEqual(sourceProjected.entries[0].spans, [
     { start: 0, end: 3, sectionId: targetId },
   ]);
 });
@@ -222,7 +224,28 @@ test("直接待更新标签也能存取", () => {
   ]);
 });
 
-test("旧 v2 存档读成 v3，格式区间为空", () => {
+test("行内图片位置随正文和图片资产一起存取", () => {
+  let doc = newArchive("图片档案", defaultUnits());
+  doc = addSection(doc, { name: "截图", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "图文",
+    body: "前后",
+    spans: [{ start: 1, end: 1, imageId: "inline-img" }],
+    images: [sampleImage("inline-img")],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const projected = projectSections(restored, NOV1);
+  assert.deepEqual(projected[0].entries[0].spans, [
+    { start: 1, end: 1, imageId: "inline-img" },
+  ]);
+  assert.equal(projected[0].entries[0].images[0]?.id, "inline-img");
+});
+
+test("旧 v2 存档读成 v4，格式区间为空", () => {
   const legacy = {
     version: 2,
     meta: { id: "arc-v2" },
@@ -238,7 +261,7 @@ test("旧 v2 存档读成 v3，格式区间为空", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 3);
+  assert.equal(doc.version, 4);
   assert.equal(doc.sections[0].noteSpans, undefined);
   assert.equal(doc.entries[0].revisions[0].spans, undefined);
 });
@@ -329,3 +352,103 @@ function summarize(projected: ReturnType<typeof projectSections>) {
     })),
   }));
 }
+
+function sampleImage(id: string): {
+  id: string;
+  data: string;
+  width: number;
+  height: number;
+  name: string;
+} {
+  return {
+    id,
+    data: "data:image/webp;base64,AAAA",
+    width: 640,
+    height: 480,
+    name: `${id}.webp`,
+  };
+}
+
+test("地图底图、图片条目和位置随存档往返", () => {
+  let doc = newArchive("地图档案", defaultUnits());
+  doc = addSection(doc, {
+    name: "大陆地图",
+    tags: ["地理"],
+    kind: "map",
+    map: { background: sampleImage("bg") },
+  });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "营地",
+    body: "",
+    images: [sampleImage("marker")],
+    mapPos: { x: 0.25, y: 0.75 },
+  });
+
+  const restored = parseArchive(serializeArchive(built.doc));
+  assert.ok(restored);
+  assert.equal(restored.version, 4);
+  assert.equal(restored.sections[0].kind, "map");
+  assert.equal(restored.sections[0].map?.background?.id, "bg");
+  const revision = restored.entries[0].revisions[0];
+  assert.equal(revision.images?.[0].id, "marker");
+  assert.deepEqual(revision.mapPos, { x: 0.25, y: 0.75 });
+
+  const projected = projectSections(restored, NOV1)[0].entries[0];
+  assert.equal(projected.images[0].id, "marker");
+  assert.deepEqual(projected.mapPos, { x: 0.25, y: 0.75 });
+});
+
+test("saveRevision 不传 images 时保留旧图片，传空数组才清空", () => {
+  let doc = newArchive("图片档案", defaultUnits());
+  doc = addSection(doc, { name: "图文", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "带图",
+    body: "正文",
+    images: [sampleImage("img-1")],
+  });
+  doc = saveRevision(built.doc, built.entryId, NOV3, { title: "改标题", body: "新正文" });
+  let revision = doc.entries[0].revisions.find((item) => item.stamp.join() === NOV3.join());
+  assert.equal(revision?.images?.[0].id, "img-1", "未传 images 应保留");
+
+  doc = saveRevision(doc, built.entryId, NOV3, {
+    title: "改标题",
+    body: "新正文",
+    images: [],
+  });
+  revision = doc.entries[0].revisions.find((item) => item.stamp.join() === NOV3.join());
+  assert.equal(revision?.images, undefined, "传空数组应清空");
+});
+
+test("地图条目隐藏再找回仍保留图片和位置", () => {
+  let doc = newArchive("地图档案", defaultUnits());
+  doc = addSection(doc, { name: "地图", tags: [], kind: "map", map: { background: null } });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "据点",
+    body: "",
+    images: [sampleImage("marker")],
+    mapPos: { x: 0.4, y: 0.6 },
+  });
+  doc = removeEntryAt(built.doc, built.entryId, NOV3);
+  doc = restoreEntryAt(doc, built.entryId, NOV3);
+  const revision = doc.entries[0].revisions.find((item) => item.stamp.join() === NOV3.join());
+  assert.equal(revision?.images?.[0].id, "marker");
+  assert.deepEqual(revision?.mapPos, { x: 0.4, y: 0.6 });
+});
+
+test("更新地图底图不会丢掉已有图片条目的位置", () => {
+  let doc = newArchive("地图档案", defaultUnits());
+  doc = addSection(doc, { name: "地图", tags: [], kind: "map", map: { background: null } });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "据点",
+    body: "",
+    images: [sampleImage("marker")],
+    mapPos: { x: 0.4, y: 0.6 },
+  });
+  doc = updateSection(built.doc, sectionId, { map: { background: sampleImage("bg-2") } });
+  assert.equal(doc.sections[0].map?.background?.id, "bg-2");
+  assert.deepEqual(doc.entries[0].revisions[0].mapPos, { x: 0.4, y: 0.6 });
+});

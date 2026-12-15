@@ -20,7 +20,7 @@
 ```ts
 new Timeline(
   {
-    viewport: #timeline-viewport,   // 可平移的视窗（滚轮/拖动都绑在这里）
+    viewport: #timeline-viewport,   // 可拖动的视窗（拖动平移、滚轮缩放都绑在这里）
     ticks:    #timeline-ticks,      // 刻度与关键帧的容器，每帧整体替换
     playhead: .timeline__playhead,  // 居中的播放头，只是视觉元素
   },
@@ -37,7 +37,7 @@ new Timeline(
 | --- | --- |
 | `new Timeline(els, doc, onCursor)` | 绑定事件并请求首帧 |
 | `setDocument(doc)` | 文档变化时更新；**进制（`axis.bases`）变了**才按时间点重新换算 `centerIndex`，避免视野跳动 |
-| `reset(doc, cursor)` | 打开档案时调用：缩放适配关键帧、视野对准游标 |
+| `reset(doc, cursor, maxPx?)` | 打开档案时调用：缩放适配关键帧、视野对准游标；`maxPx` 可限制适配后的最大刻度宽度（冻结时间小窗用 90px） |
 | `goTo(stamp)` | 把某个时间点移到正中（关键帧点击、回到最新） |
 | `step(delta)` | 在最小单位上前进/后退 N 格（键盘 ←/→） |
 | `zoom(direction)` | 1.4 倍放大 / 缩小（按钮、Ctrl +/-） |
@@ -47,12 +47,11 @@ new Timeline(
 
 | 字段 | 含义 |
 | --- | --- |
-| `px` | 一个线性坐标（最小时间单位）占多少像素，范围 `0.002 ~ 200`，初值 14 |
+| `px` | 一个线性坐标（最小时间单位）占多少像素，手动缩放范围 `0.002 ~ 400`，初值 14；打开/适配默认最多 200 |
 | `centerIndex` | 视野中心（播放头）的线性坐标，可以不是整数（滚动/拖动过程中） |
 | `centerStamp` | 上一次渲染中心对应的合法时间点，用于进制变化后重新定位 |
 | `emittedKey` | 上一次通过 `onCursor` 抛出的时间点 key，去重避免每帧都触发重渲染 |
 | `frame` | `requestAnimationFrame` 句柄，合并同一帧内的多次渲染请求 |
-| `snapTimer` | 滚轮停下 180ms 后吸附的定时器 |
 | `drag` | 拖动状态 `{ startX, startCenter }` |
 
 ## 渲染流程
@@ -75,11 +74,11 @@ new Timeline(
 
 ## 平移、缩放与吸附
 
-- **滚轮**：`centerIndex += (deltaY + deltaX) / px`，向下滚 = 往未来走；`passive: false` 阻止页面滚动。滚动停下 180ms 后吸附。
+- **滚轮**：只缩放时间轴，以播放头/中心为锚点，当前时间不变；`px *= exp(-deltaY * 0.0015)` 并夹到 `0.002 ~ 200`，`passive: false` 阻止页面滚动；不触发吸附。横向滚轮退化为 `deltaX`。
 - **拖动**：`pointerdown` 时 `setPointerCapture` 记录起点，`pointermove` 反向平移，`pointerup` / `pointercancel` 立即吸附。
 - **吸附**：把 `centerIndex` 取整（即对齐到最小时间单位），再夹取一次；位置没变就不重绘。
 - **活动范围**：左边界 = `axis.minIndex`（拖不进「档案之外」），右边界 = 最后一个关键帧 + max(3 屏, 10) 个坐标；没有关键帧时右边界从 `minIndex` 起算。
-- **适配**：`fitPx = 视窗宽 / 关键帧跨度 / 1.15`，关键帧少于两个时不做缩放。
+- **适配**：`fitPx = 视窗宽 / 关键帧跨度 / 1.15`，关键帧少于两个时不做缩放；打开/适配默认最多 200px，`reset` 的 `maxPx` 可再封顶（冻结时间小窗传 90px），手动缩放可达 400px。
 
 ## 刻度收集（`collectTickMarks`）
 

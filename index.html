@@ -137,7 +137,7 @@
           <span id="timeline-cursor" class="timeline__cursor-label">—</span>
           <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
           <div class="timeline__spacer"></div>
-          <span class="muted timeline__hint">滚轮平移 · 拖动刻度移动</span>
+          <span class="muted timeline__hint">滚轮缩放 · 拖动刻度移动</span>
           <button id="btn-zoom-out" class="btn btn--icon" type="button" title="缩小时间轴">−</button>
           <button id="btn-zoom-in" class="btn btn--icon" type="button" title="放大时间轴">＋</button>
           <button id="btn-fit" class="btn" type="button" title="缩放到刚好看到全部关键帧">适配</button>
@@ -333,13 +333,16 @@
     <!-- ========== 新建板块菜单 ========== -->
     <div id="new-section-menu" class="section-menu new-section-menu" popover role="menu" aria-label="新建板块">
       <button type="button" data-new-section-action="blank">新建空白板块</button>
+      <button type="button" data-new-section-action="map">新建地图板块</button>
       <button type="button" data-new-section-action="import">从 Word 导入为新板块…</button>
     </div>
 
     <!-- ========== 板块三点菜单 ========== -->
     <div id="section-menu" class="section-menu" popover role="menu" aria-label="板块操作">
-      <button type="button" data-section-action="import">用 Word 匹配导入…</button>
-      <button type="button" data-section-action="export">导出 Word…</button>
+      <button type="button" data-section-action="map-background" data-map-only>导入底图…</button>
+      <button type="button" data-section-action="map-export" data-map-only>导出地图 PNG…</button>
+      <button type="button" data-section-action="import" data-text-only>用 Word 匹配导入…</button>
+      <button type="button" data-section-action="export" data-text-only>导出 Word…</button>
       <button type="button" data-section-action="clear-keyframes">清除板块当前关键帧…</button>
       <div class="section-menu__sep"></div>
       <button type="button" data-section-action="delete" class="is-danger">删除板块</button>
@@ -420,5 +423,57 @@
         </div>
       </div>
     </div>
+    <!-- ========== 冻结时间小浮窗 ========== -->
+    <div
+      id="frozen-time-popover"
+      class="frozen-time-popover"
+      popover
+      role="dialog"
+      aria-label="调整冻结时间"
+    >
+      <div class="frozen-time-popover__head">
+        <span class="frozen-time-popover__title">调整冻结时间</span>
+        <div class="frozen-time-popover__zoom" aria-label="缩放时间轴">
+          <button id="frozen-time-zoom-out" class="icon-btn frozen-time-popover__zoom-btn" type="button" title="缩小时间轴" aria-label="缩小时间轴">−</button>
+          <button id="frozen-time-zoom-in" class="icon-btn frozen-time-popover__zoom-btn" type="button" title="放大时间轴" aria-label="放大时间轴">＋</button>
+        </div>
+        <button id="frozen-time-close" class="icon-btn" type="button" title="关闭" aria-label="关闭">✕</button>
+      </div>
+      <div id="frozen-time-timeline" class="frozen-time-popover__timeline"></div>
+      <p class="frozen-time-popover__hint">拖动或点关键帧选择时间；滚轮 / − ＋ 缩放时间轴。冻结分屏会立即切换到这个时间点，编辑仍写入这里。</p>
+    </div>
+
+    <!-- ========== 地图图片条目 ========== -->
+    <dialog id="map-entry-dialog" class="dialog">
+      <div class="form">
+        <h2 id="map-entry-dialog-title" class="dialog__title">地图图片条目</h2>
+        <label class="field">
+          <span class="field__label">标题</span>
+          <input id="map-entry-title" class="input" maxlength="80" aria-label="地图条目标题" />
+        </label>
+        <div id="map-entry-preview" class="map-entry-preview"></div>
+        <p id="map-entry-position" class="dialog__text"></p>
+        <div class="dialog__actions">
+          <button id="map-entry-replace" class="btn" type="button">更换图片…</button>
+          <button id="map-entry-remove" class="btn btn--danger" type="button">移除这个时间点</button>
+          <button id="map-entry-delete" class="btn btn--danger" type="button">彻底删除</button>
+          <div class="spacer"></div>
+          <button id="map-entry-cancel" class="btn" type="button">取消</button>
+          <button id="map-entry-save" class="btn btn--primary" type="button">保存</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- ========== 图片预览 ========== -->
+    <dialog id="image-preview-dialog" class="dialog image-preview-dialog">
+      <div class="form">
+        <img id="image-preview-img" class="image-preview-dialog__img" alt="" />
+        <p id="image-preview-caption" class="dialog__text"></p>
+        <div class="dialog__actions">
+          <div class="spacer"></div>
+          <button id="image-preview-close" class="btn" type="button">关闭</button>
+        </div>
+      </div>
+    </dialog>
   </body>
 </html>

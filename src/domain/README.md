@@ -9,7 +9,7 @@
 ## 设计约束
 
 - 所有改写函数都是纯函数：输入旧 `ArchiveDoc`，返回新 `ArchiveDoc`，不原地修改（为撤销/重做留余地）。
-- 存档格式固定为 `version: 3`；读档时接受 v2 并迁成 v3，一律做形状校验，不信任文件内容。
+- 存档格式固定为 `version: 4`；读档时接受 v2/v3/v4 并迁成 v4，一律做形状校验，不信任文件内容。
 - 时间点是**整数向量** `Stamp = number[]`，长度必须与档案的 `units` 一致；比较按字典序。
 
 ## 数据模型（types.ts）
@@ -18,12 +18,14 @@
 | --- | --- | --- |
 | `Stamp` | `number[]`，如 `[2010, 11, 1]` | 与 `units` 等长；不要求是真实日期 |
 | `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
-| `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
+| `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt?, imageId? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；`imageId` 是零长度行内图片（引用 `Revision.images` 的 id）；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
 | `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
-| `Section` | `{ id, name, tags, note, updatedAt?, noteSpans? }` | 板块只有一种，没有 `kind`；`updatedAt` 是最后编辑的现实时间，用于侧栏倒序（旧存档可缺省）；**不参与时间旅行**；`noteSpans` 为空时省略 |
+| `ImageAsset` | `{ id, data, width, height, name }` | 图片以 data URL 内嵌（单文件存档）；`width`/`height` 是像素尺寸 |
+| `MapPosition` | `{ x, y }` | 地图归一化坐标，0~1，`{0,0}` 左上、`{1,1}` 右下 |
+| `Section` | `{ id, name, tags, note, kind?, map?, updatedAt?, noteSpans? }` | `kind` 缺省是文字板块；`kind:"map"` 时 `map.background` 是静态底图。`updatedAt` 用于侧栏倒序；**板块本身不参与时间旅行** |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
-| `Revision` | `{ id, stamp, at, title, body, spans?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记，不丢内容；`spans` 为空时省略 |
-| `ArchiveDoc` | `{ version: 3, meta, sections, entries }` | 一份档案一个 JSON；v2 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
+| `Revision` | `{ id, stamp, at, title, body, spans?, images?, mapPos?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记；`images` 是条目图片（文字板块用 `spans[].imageId` 内联在正文里，地图取第一张），`mapPos` 是地图位置 |
+| `ArchiveDoc` | `{ version: 4, meta, sections, entries }` | 一份档案一个 JSON；v2/v3 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
 
 模型里有两个**有序数组**，语义不同，改动时别混：
 
@@ -34,8 +36,8 @@
 
 富文本不把 HTML 写进 `body`：正文仍是字符串，格式由 `TextSpan[]` 描述。`marks.ts` 负责把任意输入归一成模型可用的片段：
 
-- `normalizeSpans(textLength, spans)`：裁剪越界、丢弃空区间/无格式区间、按边界拆开重叠区间并合并属性、合并相邻同格式片段、按 `start` 升序。纯链接（只有 `sectionId`）和零长度标签（只有 `tag`）也算有内容，不会被丢掉；标签会把所在格式片段拆开，同一位置标签排在文字前面。
-- `spansEqual(a, b)`：比较两份片段（含全部格式位、`sectionId`、`tag` 和 `tagAt`），用于草稿脏标记。
+- `normalizeSpans(textLength, spans)`：裁剪越界、丢弃空区间/无格式区间、按边界拆开重叠区间并合并属性、合并相邻同格式片段、按 `start` 升序。纯链接（只有 `sectionId`）和零长度标签/图片（`tag` / `imageId`）也算有内容，不会被丢掉；标签/图片会把所在格式片段拆开，同一位置原子对象排在文字前面。
+- `spansEqual(a, b)`：比较两份片段（含全部格式位、`sectionId`、`tag`、`tagAt` 和 `imageId`），用于草稿脏标记。
 
 约束：
 
@@ -128,8 +130,8 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addSection(doc, {name, tags, note, noteSpans?})` | 追加板块；缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；标签并入池；`noteSpans` 会按备注长度归一 |
-| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式，并更新 `Section.updatedAt`；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
+| `addSection(doc, {name, tags, note, noteSpans?, kind?, map?})` | 追加板块；文字板块缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；`kind:"map"` 时名为「新地图」并带 `map.background`；标签并入池；`noteSpans` 会按备注长度归一 |
+| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式/地图底图，并更新 `Section.updatedAt`；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
 | `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/全部条目的全部版本深拷贝并换新 id；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
 | `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位；同时更新板块 `updatedAt` |
@@ -140,8 +142,8 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addEntry(doc, sectionId, stamp, {title, body, spans?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`spans` 按 `body` 长度归一 |
-| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`spans` 随正文一起写入 |
+| `addEntry(doc, sectionId, stamp, {title, body, spans?, images?, mapPos?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`spans` 按 `body` 长度归一，图片/位置按输入保存 |
+| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`images`/`mapPos` 不传时继承该时间点可见的上一版（Word 导入用），传 `[]` 才是清空 |
 | `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body/spans，因此能原样找回 |
 | `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式） |
 | `deleteRevisionAt(doc, entryId, stamp)` | 只删一个 stamp 的关键帧；删空则整个条目消失 |
@@ -168,7 +170,7 @@
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
   - `spans` / `noteSpans` 缺失或损坏时按 `normalizeSpans()` 裁剪；空数组不写回对象（保持旧存档的干净形状）；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
-  - 旧存档里的 `section.kind`、条目的 `tags` 等字段被静默忽略。
+  - 旧存档里的未知字段（例如更旧版本的 `section.tags`）被静默忽略；`kind` 不是 `"map"` 一律按文字板块处理。
 
 ## 测试
 
@@ -183,14 +185,14 @@ npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
 | `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、备注/正文格式随版本保留、临时标签转待更新、直接待更新标签、Word 匹配导入写新关键帧且不删条目、复制板块保留全部版本并深拷贝、参考存档往返（`STARRY_REFERENCE_ARCHIVE`） |
 | `match.test.ts` | 标题归一化（NFKC/空白/大小写）、包含关系、相似度阈值、精确优先、1:1 与重名 |
 | `version.test.ts` | 版本号按数字比较、前缀/后缀/无效段 |
-| `serialize.test.ts` | 序列化往返一致、v2→v3 迁移、格式/引用/标签（临时/待更新）区间往返、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错、孤儿条目丢弃、旧条目字段丢弃 |
+| `serialize.test.ts` | 序列化往返一致、v2/v3→v4 迁移、格式/引用/标签区间往返、图片/地图底图/坐标往返、图片继承与清空、隐藏/找回保留图片、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错 |
 
 ## 待办
 
 领域层相关的待办（完整清单见 [`../../TODO.md`](../../TODO.md)）：
 
 - [ ] 撤销 / 重做：改写函数已是纯函数，还缺一层命令栈与快照策略。
-- [ ] 富文本继续扩展：字号、颜色、图片、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。
+- [ ] 富文本继续扩展：字号、颜色、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。地图目前只有静态底图 + 图片坐标，缩放/平移/区域待做。
 - [ ] Word 列表编号：导入时把自动编号固化成正文文本（属于 `docx.rs`，但会影响条目正文的表示）。
 - [ ] 更细的校验错误反馈：现在只有「整份拒绝 / 给默认值」两档，没有逐字段错误说明。
 

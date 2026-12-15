@@ -3,8 +3,11 @@
 import type {
   ArchiveDoc,
   Entry,
+  ImageAsset,
+  MapPosition,
   Revision,
   Section,
+  SectionMap,
   Stamp,
   TextSpan,
   TimeUnit,
@@ -15,6 +18,32 @@ import { normalizeSpans } from "./marks.ts";
 /** 新建板块的默认名与默认备注（板块不随时间线变化）。 */
 export const NEW_SECTION_NAME = "新板块";
 export const NEW_SECTION_NOTE = "板块下不随时间线变化的内容";
+export const NEW_MAP_SECTION_NAME = "新地图";
+
+function cloneImages(images: readonly ImageAsset[] | undefined): ImageAsset[] | undefined {
+  if (!images || images.length === 0) return undefined;
+  return images.map((image) => ({ ...image }));
+}
+
+function normalizeMapPosition(pos: MapPosition): MapPosition {
+  return {
+    x: Math.min(1, Math.max(0, pos.x)),
+    y: Math.min(1, Math.max(0, pos.y)),
+  };
+}
+
+function cloneMap(map: SectionMap | undefined, background?: ImageAsset | null): SectionMap {
+  return {
+    background:
+      background !== undefined
+        ? background
+          ? { ...background }
+          : null
+        : map?.background
+          ? { ...map.background }
+          : null,
+  };
+}
 
 export function newId(prefix: string): string {
   const raw =
@@ -50,7 +79,7 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
 export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 3,
+    version: 4,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
@@ -83,16 +112,28 @@ export function renameArchive(doc: ArchiveDoc, name: string): ArchiveDoc {
 
 export function addSection(
   doc: ArchiveDoc,
-  input: { name: string; tags: string[]; note?: string; noteSpans?: TextSpan[] },
+  input: {
+    name: string;
+    tags: string[];
+    note?: string;
+    noteSpans?: TextSpan[];
+    kind?: "text" | "map";
+    map?: SectionMap;
+  },
 ): ArchiveDoc {
-  const note = input.note ?? NEW_SECTION_NOTE;
+  const isMap = input.kind === "map";
+  const note = isMap ? (input.note ?? "") : (input.note ?? NEW_SECTION_NOTE);
   const section: Section = {
     id: newId("sec"),
-    name: input.name.trim() || NEW_SECTION_NAME,
+    name: input.name.trim() || (isMap ? NEW_MAP_SECTION_NAME : NEW_SECTION_NAME),
     tags: input.tags,
     note,
     updatedAt: Date.now(),
   };
+  if (isMap) {
+    section.kind = "map";
+    section.map = cloneMap(input.map);
+  }
   const noteSpans = normalizeSpans(note.length, input.noteSpans);
   if (noteSpans.length > 0) section.noteSpans = noteSpans;
   return touch({
@@ -105,7 +146,7 @@ export function addSection(
 export function updateSection(
   doc: ArchiveDoc,
   sectionId: string,
-  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans">>,
+  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans" | "map">>,
 ): ArchiveDoc {
   const meta = patch.tags
     ? { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, patch.tags) }
@@ -117,6 +158,10 @@ export function updateSection(
       if (section.id !== sectionId) return section;
 
       const next: Section = { ...section, ...patch, updatedAt: Date.now() };
+      if (patch.map !== undefined) {
+        next.map = cloneMap(patch.map);
+        next.kind = "map";
+      }
       // 备注文本变了但没带新的格式：旧区间已经失效，必须清掉，不能让它错位。
       if (patch.note !== undefined || patch.noteSpans !== undefined) {
         const spans = normalizeSpans(
@@ -168,6 +213,10 @@ export function duplicateSection(
     note: source.note,
     updatedAt: Date.now(),
   };
+  if (source.kind === "map") {
+    copy.kind = "map";
+    copy.map = cloneMap(source.map);
+  }
   const noteSpans = cloneSpans(source.noteSpans);
   if (noteSpans) copy.noteSpans = noteSpans;
 
@@ -184,6 +233,10 @@ export function duplicateSection(
       const spans = cloneSpans(revision.spans);
       if (spans) next.spans = spans;
       else delete next.spans;
+      const images = cloneImages(revision.images);
+      if (images) next.images = images;
+      else delete next.images;
+      if (revision.mapPos) next.mapPos = { ...revision.mapPos };
       return next;
     });
 
@@ -288,6 +341,10 @@ export interface RevisionInput {
   body: string;
   /** 正文行内格式；缺省视为纯文本。 */
   spans?: TextSpan[];
+  /** 条目图片；`undefined` 表示沿用已有版本（Word 匹配导入不能清掉图片）。 */
+  images?: ImageAsset[];
+  /** 地图上的位置；`undefined` 表示沿用已有版本。 */
+  mapPos?: MapPosition;
 }
 
 /** 新建条目，并在指定时间点写入第一个版本。 */
@@ -307,6 +364,9 @@ export function addEntry(
   };
   const spans = normalizeSpans(input.body.length, input.spans);
   if (spans.length > 0) revision.spans = spans;
+  const images = cloneImages(input.images);
+  if (images) revision.images = images;
+  if (input.mapPos) revision.mapPos = normalizeMapPosition(input.mapPos);
 
   const entry: Entry = {
     id: newId("ent"),
@@ -346,8 +406,20 @@ export function saveRevision(
 
       const revisions = [...entry.revisions];
       const existing = revisions.findIndex((revision) => sameStamp(revision.stamp, stamp));
+      const previous = existing >= 0 ? revisions[existing] : undefined;
+      // 新关键帧没显式带图片/位置时，从「这个时间点可见的上一版」继承，
+      // 否则 Word 匹配导入或在更晚时间点改文字会把图片弄丢。
+      let inherited = previous;
+      if (!inherited) {
+        for (const revision of revisions) {
+          if (compareStamps(revision.stamp, stamp) > 0) continue;
+          if (!inherited || compareStamps(revision.stamp, inherited.stamp) >= 0) {
+            inherited = revision;
+          }
+        }
+      }
       const next: Revision = {
-        id: existing >= 0 ? revisions[existing].id : newId("rev"),
+        id: previous?.id ?? newId("rev"),
         stamp: [...stamp],
         at: now,
         title: input.title,
@@ -356,6 +428,11 @@ export function saveRevision(
       };
       const spans = normalizeSpans(input.body.length, input.spans);
       if (spans.length > 0) next.spans = spans;
+      // undefined = 不改图片/位置（Word 匹配导入走这条）；[] = 明确清空。
+      const images = cloneImages(input.images !== undefined ? input.images : inherited?.images);
+      if (images) next.images = images;
+      if (input.mapPos !== undefined) next.mapPos = normalizeMapPosition(input.mapPos);
+      else if (inherited?.mapPos) next.mapPos = { ...inherited.mapPos };
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -442,6 +519,9 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
       if (source?.spans && source.spans.length > 0) {
         next.spans = normalizeSpans(next.body.length, source.spans);
       }
+      const images = cloneImages(source?.images);
+      if (images) next.images = images;
+      if (source?.mapPos) next.mapPos = { ...source.mapPos };
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -517,6 +597,8 @@ export function restoreEntryAt(
     title: source.title,
     body: source.body,
     spans: source.spans,
+    images: source.images,
+    mapPos: source.mapPos,
   });
 }
 

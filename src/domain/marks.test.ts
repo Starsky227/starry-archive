@@ -123,6 +123,27 @@ test("空正文也能保留零长度标签；标签不参与格式合并", () =>
   );
 });
 
+test("行内图片位置保留，并切开同一段格式", () => {
+  assert.deepEqual(
+    normalizeSpans(4, [
+      { start: 0, end: 4, bold: true },
+      { start: 2, end: 2, imageId: "img-1" },
+    ]),
+    [
+      { start: 0, end: 2, bold: true },
+      { start: 2, end: 2, imageId: "img-1" },
+      { start: 2, end: 4, bold: true },
+    ],
+  );
+  assert.equal(
+    spansEqual(
+      [{ start: 2, end: 2, imageId: "img-1" }],
+      [{ start: 2, end: 2, imageId: "img-2" }],
+    ),
+    false,
+  );
+});
+
 test("spansEqual 比较标签与标签时间点", () => {
   assert.equal(
     spansEqual(

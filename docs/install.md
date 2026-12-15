@@ -35,13 +35,13 @@
 
 **<https://github.com/Starsky227/starry-archive/releases/latest>**
 
-页面会显示最新版本（当前是 **0.3.0**）。往下滚，找到 **Assets**（中文界面叫「资源」）
+页面会显示最新版本（当前是 **0.4.1**）。往下滚，找到 **Assets**（中文界面叫「资源」）
 这一栏，里面有 2 个文件：
 
 | 文件名 | 大小 | 是什么 |
 | --- | --- | --- |
-| `StarryArchive_0.3.0_x64-setup.exe` | 约 2 MB | **安装版**（推荐大多数人用） |
-| `StarryArchive-0.3.0-portable.exe` | 约 6 MB | **便携版**（免安装） |
+| `StarryArchive_0.4.1_x64-setup.exe` | 约 2 MB | **安装版**（推荐大多数人用） |
+| `StarryArchive-0.4.1-portable.exe` | 约 6 MB | **便携版**（免安装） |
 
 > 页面打不开、或下载特别慢（几十 KB/s）？跳到最后的[附录](#附录下载太慢或打不开)。
 
@@ -63,7 +63,7 @@
 
 ## 第 4 步 A：安装版怎么装
 
-1. 在下载页面点 `StarryArchive_0.3.0_x64-setup.exe`，浏览器开始下载。
+1. 在下载页面点 `StarryArchive_0.4.1_x64-setup.exe`，浏览器开始下载。
 2. 如果浏览器提示「此文件不常见，可能有害」——这是**没买数字签名证书**的正常现象。
    点「保留」/ 右上角三个点 →「仍然保留」。
 3. 下载完成后**双击它**。
@@ -79,7 +79,7 @@
 
 ## 第 4 步 B：便携版怎么用
 
-1. 点 `StarryArchive-0.3.0-portable.exe` 下载。
+1. 点 `StarryArchive-0.4.1-portable.exe` 下载。
 2. **把它移到一个固定的文件夹**，例如 `D:\软件\星空档案馆\`。
    不要留在「下载」文件夹，也不要放临时目录——那里可能被清理系统删掉。
 3. 如果双击时被系统拦下：右键文件 → **属性** → 底部勾选 **「解除锁定」** → 确定，再双击。
@@ -151,13 +151,13 @@ GitHub 在国内经常连不上或很慢。可以在下载链接前面加一个�
 （把下面整行复制到浏览器地址栏）：
 
 ```
-https://ghproxy.net/https://github.com/Starsky227/starry-archive/releases/download/v0.3.0/StarryArchive_0.3.0_x64-setup.exe
+https://ghproxy.net/https://github.com/Starsky227/starry-archive/releases/download/v0.4.1/StarryArchive_0.4.1_x64-setup.exe
 ```
 
 便携版换成这个：
 
 ```
-https://ghproxy.net/https://github.com/Starsky227/starry-archive/releases/download/v0.3.0/StarryArchive-0.3.0-portable.exe
+https://ghproxy.net/https://github.com/Starsky227/starry-archive/releases/download/v0.4.1/StarryArchive-0.4.1-portable.exe
 ```
 
 如果加速站也慢，可以试着把 `ghproxy.net` 换成 `gh-proxy.com` 或 `ghfast.top`，

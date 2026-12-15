@@ -20,7 +20,9 @@ import {
 import type { Stamp, TimeUnit } from "../domain/types.ts";
 
 const MIN_PX = 0.002;
-const MAX_PX = 200;
+/** 手动缩放的上限；适配默认值单独用 FIT_MAX_PX，保证打开时还能继续放大。 */
+const MAX_PX = 400;
+const FIT_MAX_PX = 200;
 /** 主刻度之间至少留多少像素。 */
 const MAJOR_SPACING = 88;
 /** 细刻度（带短标签）之间至少留多少像素。 */
@@ -90,7 +92,6 @@ export class Timeline {
   private px = 14;
   private emittedKey = "";
   private frame = 0;
-  private snapTimer: number | undefined;
   private drag: { startX: number; startCenter: number } | null = null;
 
   constructor(els: TimelineElements, doc: TimelineDocument, onCursor: (stamp: Stamp) => void) {
@@ -114,10 +115,10 @@ export class Timeline {
     this.scheduleRender();
   }
 
-  /** 打开档案时调用：把视野对准指定时间点。 */
-  reset(doc: TimelineDocument, cursor: Stamp): void {
+  /** 打开档案时调用：把视野对准指定时间点；`maxPx` 可限制小浮窗的默认刻度宽度。 */
+  reset(doc: TimelineDocument, cursor: Stamp, maxPx: number = FIT_MAX_PX): void {
     this.doc = doc;
-    this.px = this.fitPx() ?? this.px;
+    this.px = this.fitPx(maxPx) ?? this.px;
     this.centerStamp = [...cursor];
     this.centerIndex = this.clampCenter(linearIndex(cursor, doc.axis));
     this.emittedKey = "";
@@ -161,12 +162,12 @@ export class Timeline {
       "wheel",
       (event) => {
         event.preventDefault();
-        // 向下滚 = 往未来走
-        this.centerIndex = this.clampCenter(
-          this.centerIndex + (event.deltaY + event.deltaX) / this.px,
-        );
+        // 滚轮只缩放时间轴（平移交给拖动）；缩放以播放头/中心为锚点，当前时间不变。
+        const delta = event.deltaY !== 0 ? event.deltaY : event.deltaX;
+        if (delta === 0) return;
+        const factor = Math.exp(-delta * 0.0015);
+        this.px = clamp(this.px * factor, MIN_PX, MAX_PX);
         this.scheduleRender();
-        this.scheduleSnap();
       },
       { passive: false },
     );
@@ -200,7 +201,7 @@ export class Timeline {
   }
 
   /** 关键帧跨度刚好铺满视口所需的缩放；关键帧少于两个时返回 null。 */
-  private fitPx(): number | null {
+  private fitPx(maxPx: number = FIT_MAX_PX): number | null {
     const indexes = this.keyIndexes();
     if (indexes.length < 2) return null;
 
@@ -208,7 +209,7 @@ export class Timeline {
     if (width <= 0) return null;
 
     const span = Math.max(1, Math.max(...indexes) - Math.min(...indexes));
-    return clamp(width / span / 1.15, MIN_PX, MAX_PX);
+    return clamp(width / span / 1.15, MIN_PX, maxPx);
   }
 
   /**
@@ -226,23 +227,10 @@ export class Timeline {
 
   /** 把游标吸附到最近的最小时间单位（季 / 日 / 秒……）。 */
   private snapToUnit(): void {
-    if (this.snapTimer !== undefined) {
-      window.clearTimeout(this.snapTimer);
-      this.snapTimer = undefined;
-    }
     const snapped = this.clampCenter(Math.round(this.centerIndex));
     if (snapped === this.centerIndex) return;
     this.centerIndex = snapped;
     this.scheduleRender();
-  }
-
-  /** 滚轮停下来之后才吸附，滚动途中不打断手感。 */
-  private scheduleSnap(): void {
-    if (this.snapTimer !== undefined) window.clearTimeout(this.snapTimer);
-    this.snapTimer = window.setTimeout(() => {
-      this.snapTimer = undefined;
-      this.snapToUnit();
-    }, 180);
   }
 
   private scheduleRender(): void {

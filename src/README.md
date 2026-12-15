@@ -83,11 +83,21 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - `panes` 是叶子状态，`paneLayout` 是递归树；`renderLayoutNode()` 递归生成 `.pane-split--row/column` + `.pane`，比例用 inline `flex`。
 - 每个分屏有自己的 `sectionId`、`frozen`/`frozenCursor`、`scrollTop`。未冻结用全局 `state.cursor`，冻结用 `frozenCursor`（`paneDisplayCursor()`）。
 - **分屏三角**：`.pane__split-handle` 用 Pointer Events；拖左/下超过 26px 分屏，拖右/上合并；拖动时 `#pane-split-preview` 显示落点，比例限制在 15%~85%。
-- **分屏**复制来源分屏的板块/冻结状态/滚动位置；**合并**去掉被拖动的那一块，保留相邻子树。
-- **冻结分屏只读**：`readOnlySectionCard()` 用 `renderRichText()` 渲染静态快照（保留格式/引用/标签），不创建编辑器；仍然按 `frozenCursor` 显示当时的草稿。取消冻结后回到可编辑的 `sectionCard()`。
+- **分屏边界**：`.pane-split__divider` 拖动改 `split.ratio` 并直接更新两侧 flex，双击恢复 1:1，方向键微调；拖动结束刷新富文本高度。合并反向拖动时给**即将关闭的相邻分屏**加 `.is-merge-target`，显示浅蓝 `.pane__merge-mask` 和「即将关闭」；被拖动的那块保留。
+- **分屏**复制来源分屏的板块/冻结状态/滚动位置；**合并**保留被拖动的那一块并占满父区域，相邻分屏（可能是子树）关闭。
+- **冻结分屏可编辑**：与未冻结共用 `sectionCard()` / `mapSectionCard()`，只是投影时间换成 `frozenCursor`；编辑函数都必须显式带 `at`，草稿按 `(entryId, stamp)` 缓冲，保存时写回各自时间点。`❄ 时间点` 徽标打开 `#frozen-time-popover`（迷你 `Timeline`），只改 `pane.frozenCursor`，不碰主时间线。取消冻结后回到全局 `state.cursor`。
 - **滚动**：`pane.scrollTop` 在滚动事件里持续记录，`renderView()` 后逐个恢复；刚打开板块的分屏用 `scrollReset` 跳过旧位置回到顶部。
 - **拖板块**：`boardEl` 的 drag/drop 用 `closest(".pane")` 找目标分屏，`openSectionInPane()` 只改那一个分屏。
 - **DOM id 带 pane 前缀**（`section-<pane>-<section>` / `entry-<pane>-<entry>`），同一板块开在两个分屏不会撞 id；查找一律限定在对应 `.pane` 内。
+
+### 图片与地图模型
+
+- `ImageAsset` = `{ id, data, width, height, name }`，`data` 是 `data:image/...;base64,...`，直接内嵌进 `.stararchive`；`src/media/image.ts` 负责文件选择、`canvas` 缩放和 WebP 编码（条目图长边 2000px，底图 4096px）。
+- 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。
+- 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；地图条目取 `Revision.images[0]`，坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。
+- `mapSectionCard()` 渲染 `.map-viewport`（固定裁剪）+ `.map-world`（底图像素世界层，`translate/scale`）；标记绝对定位在 world 里。滚轮围绕鼠标缩放、拖拽/WASD 平移、双击复位，状态按 `paneId::sectionId` 存在模块级 `mapViewStates`，不写存档。
+- 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/拖动条目写入冻结时间点。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
+- 导出 PNG 用 canvas 按底图自然尺寸重画（标记宽 = 底图宽 × 8%），Tauri 通过 `write_binary_file` 写盘；冻结分屏导出时用 `frozenCursor` 投影。
 
 ## 渲染管线
 
@@ -107,7 +117,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 分屏后不存在单一的 `boardEl.scrollTop`：每个 `.pane__scroll` 自己的滚动位置保存在 `PaneState.scrollTop`。CSS 里 `.pane__scroll { overflow-anchor: none }`，避免浏览器滚动锚定二次修正。
 
-`renderBoard()` 现在递归 `PaneLayout`；每个 `renderPane()` 内部再分支：没有板块 → 未选板块 → 板块已失效 → 冻结只读卡 / 正常 `sectionCard()`。
+`renderBoard()` 现在递归 `PaneLayout`；每个 `renderPane()` 内部再分支：没有板块 → 未选板块 → 板块已失效 → 同一 `sectionCard()`（冻结只是换投影时间，不是只读卡）。
 
 ## 界面组件清单
 
@@ -127,8 +137,14 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 全部标签 `#tags-popover` | 原生 popover，左上角对准按钮右上角、宽度=侧栏宽、向右展开；空查询按 `Intl.Collator("zh-Hans-CN")` 拼音排序，搜索为「包含 + 子序列」模糊匹配；点标签加入/移出筛选且不关浮层 |
 | 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。单击只选（和右侧展示解耦），拖到任意分屏或 Enter 打开；标签筛选只影响排序和高亮；`.is-active` = 任一分屏已打开，`.is-active-pane` = 活动分屏正在显示 |
 | 板块右键 `#section-context-menu` | 打开板块 / 复制板块（复制全部版本，选中副本但不切换版面）；点外部、`Esc`、侧栏滚动、resize、重绘时关闭；右键同时屏蔽 WebView2 原生菜单 |
-| 分屏 `#board .pane` / `.pane-split` | 递归分屏树；`.pane__scroll` 各自滚动；`.pane__split-handle` 是右上角三角；`.pane.is-frozen` 是只读快照 + 浅蓝光晕 |
+| 分屏 `#board .pane` / `.pane-split` | 递归分屏树；`.pane__scroll` 各自滚动；`.pane__split-handle` 是右上角三角；`.pane.is-frozen` 是浅蓝光晕的冻结分屏（仍可编辑） |
+| 冻结时间浮窗 `#frozen-time-popover` | `❄ 时间点` 徽标打开；迷你 `Timeline`（默认刻度 ≤90px）调整当前分屏的 `frozenCursor`，右上角 `− / ＋` 缩放，不重复显示时间；renderView 不关闭 |
 | 分屏三角 `.pane__split-handle` | Pointer Events：拖左/下超过 26px 分屏，拖右/上合并；`#pane-split-preview` 预览落点 |
+| 分屏边界 `.pane-split__divider` | 拖动调整两侧比例，双击恢复 1:1，方向键微调；合并时 `.pane.is-merge-target` 显示「即将关闭」浅蓝遮罩 |
+| 地图板块 `.section-card--map` | `.map-viewport` + `.map-world`；滚轮缩放、拖拽/WASD 平移、双击复位；⋮ 菜单导入底图/导出 PNG；拖动标记写位置关键帧 |
+| 地图视口 `.map-viewport` | `mapViewStates` 按 pane + section 保存 `{zoom,x,y}`；最小缩放=复位大小并居中锁定；不写存档 |
+| 行内图片 `.rich-editor__inline-image` | 正文里的原子图片（随文字排版）；点击 `#image-preview-dialog` 预览，Backspace/Delete 删除 |
+| 图片资产 `src/media/image.ts` | 文件选择、缩放、WebP 编码；`pickImageAsset()` / `loadImageElement()` |
 | 冻结按钮 `.section-card__freeze` | 板块头「跳转」右边的 ❄；冻结把 `frozenCursor` 锁在当前 `state.cursor`，取消冻结立即回到全局游标 |
 
 ### 对话框（`<dialog>`）
@@ -139,7 +155,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.3.0 · 存档格式 v3 · Tauri 2 · Vite 8 · TypeScript」） |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.1 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
@@ -235,7 +251,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 ## 待办
 
 - [ ] 「保存 (N)」把孤儿草稿（条目已被删）也算进计数，但实际提交会跳过，数字可能偏大。
-- [ ] 地图与全文搜索尚未实现（见根目录 `TODO.md` 的 0.4 计划）。
+- [ ] 地图区域/图层/时间点探索状态、全文搜索尚未实现（见根目录 `TODO.md` 的 0.5 计划）；地图缩放/平移已完成。
 - [ ] `Ctrl+N` 固定写到第一个板块，应改成当前板块。
 - [ ] 档案改名、板块排序已有领域函数（`renameArchive` / `moveSection`）但没有界面入口。
 - [ ] 撤销 / 重做（纯函数已就绪，缺命令栈；富文本换行/粘贴用 Range 直接插文本节点，浏览器原生撤销对这类操作可能不完整）。

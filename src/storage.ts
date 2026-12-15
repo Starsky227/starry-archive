@@ -93,6 +93,11 @@ export async function writeArchiveFile(path: string, doc: ArchiveDoc): Promise<v
   await invoke("write_text_file", { path, data: serializeArchive(doc) });
 }
 
+/** 写二进制文件（地图导出的 PNG）。 */
+export async function writeBinaryFile(path: string, bytes: Uint8Array): Promise<void> {
+  await invoke("write_binary_file", { path, data: Array.from(bytes) });
+}
+
 /** 启动参数里带的存档路径（双击关联文件时由系统传入）。 */
 export async function startupArchivePath(): Promise<string | null> {
   if (!inTauri) return null;

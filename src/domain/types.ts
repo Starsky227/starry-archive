@@ -12,11 +12,37 @@ export interface TimeUnit {
   max: number | null;
 }
 
-/**
- * 行内格式片段。`start`/`end` 是正文里的 UTF-16 区间 `[start, end)`，
+/** 行内格式片段。`start`/`end` 是正文里的 UTF-16 区间 `[start, end)`，
  * 同一段文字可以同时有加粗、斜体等属性；多个片段之间不重叠。
  */
 export type InlineTagKind = "temporary" | "pending";
+
+/**
+ * 一张图片。图片以 data URL 直接存进 `.stararchive`，保证单文件可移动。
+ * `width` / `height` 是像素尺寸，用来在地图/画廊里预留比例。
+ */
+export interface ImageAsset {
+  id: string;
+  /** `data:image/...;base64,...` */
+  data: string;
+  width: number;
+  height: number;
+  /** 原始文件名，仅用于 alt / 提示。 */
+  name: string;
+}
+
+/** 地图上的归一化坐标：0,0 是左上角，1,1 是右下角。 */
+export interface MapPosition {
+  x: number;
+  y: number;
+}
+
+export type SectionKind = "text" | "map";
+
+/** 地图板块的静态底图；不参与时间旅行。 */
+export interface SectionMap {
+  background: ImageAsset | null;
+}
 
 export interface TextSpan {
   start: number;
@@ -34,6 +60,11 @@ export interface TextSpan {
   tag?: InlineTagKind;
   /** 标签写入时的时间点；`temporary` 用它派生待更新，`pending` 不依赖它。 */
   tagAt?: Stamp;
+  /**
+   * 原子行内图片：引用 `Revision.images` 里的图片 id。图片不占正文文字，
+   * 和标签一样是零宽片段（`start === end`），位置就是插入位置。
+   */
+  imageId?: string;
 }
 
 export interface ArchiveMeta {
@@ -52,12 +83,16 @@ export interface ArchiveMeta {
   updatedAt: number;
 }
 
-/** 板块只有一种：名称 + 标签 + 备注，不参与时间旅行。 */
+/** 板块：文字板块（`kind` 缺省）或地图板块；名称/标签/备注不参与时间旅行。 */
 export interface Section {
   id: string;
   name: string;
   tags: string[];
   note: string;
+  /** 缺省为普通文字板块；`map` 是地图板块。 */
+  kind?: SectionKind;
+  /** 地图板块的底图；普通板块没有这个字段。 */
+  map?: SectionMap;
   /** 最后一次编辑的现实时间（毫秒），用于侧栏默认按最近编辑排序；旧存档可缺省。 */
   updatedAt?: number;
   /** 板块备注里的行内格式；为空时省略。 */
@@ -74,6 +109,10 @@ export interface Revision {
   body: string;
   /** 正文里的行内格式；为空时省略。 */
   spans?: TextSpan[];
+  /** 条目附带的图片；普通板块按 `spans[].imageId` 内联在正文里，地图板块取第一张作为标记。 */
+  images?: ImageAsset[];
+  /** 地图板块里的归一化位置；普通条目没有这个字段。 */
+  mapPos?: MapPosition;
   /** 该时间点起条目被移除。 */
   removed: boolean;
 }
@@ -86,7 +125,8 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  version: 3;
+  /** v4 起加入图片资产、地图板块与地图坐标；v2/v3 读档时自动升级。 */
+  version: 4;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];

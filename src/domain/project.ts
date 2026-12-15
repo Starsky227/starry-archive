@@ -5,7 +5,16 @@
  * 每个条目取其中最新的一个；一条都还没出现的条目不出现在版面上。
  */
 
-import type { ArchiveDoc, Entry, Revision, Section, Stamp, TextSpan } from "./types.ts";
+import type {
+  ArchiveDoc,
+  Entry,
+  ImageAsset,
+  MapPosition,
+  Revision,
+  Section,
+  Stamp,
+  TextSpan,
+} from "./types.ts";
 import { compareStamps } from "./time.ts";
 
 export interface ProjectedEntry {
@@ -15,6 +24,10 @@ export interface ProjectedEntry {
   body: string;
   /** 当前版本正文的行内格式。 */
   spans: TextSpan[];
+  /** 当前版本的图片；地图板块取第一张作为标记。 */
+  images: ImageAsset[];
+  /** 地图板块的归一化坐标；普通条目没有。 */
+  mapPos?: MapPosition;
   revisionId: string;
   /** 当前生效版本的 stamp。 */
   stamp: Stamp;
@@ -78,6 +91,8 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
       title: revision.title,
       body: revision.body,
       spans: revision.spans ?? [],
+      images: revision.images ?? [],
+      ...(revision.mapPos ? { mapPos: { ...revision.mapPos } } : {}),
       revisionId: revision.id,
       stamp: revision.stamp,
       firstStamp: first ? first.stamp : revision.stamp,

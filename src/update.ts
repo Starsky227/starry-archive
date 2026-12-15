@@ -5,7 +5,7 @@
  * 不引入自动下载/安装，只在有新版本时打开发布页。
  */
 
-export const APP_VERSION = "0.3.0";
+export const APP_VERSION = "0.4.1";
 export const RELEASES_PAGE = "https://github.com/Starsky227/starry-archive/releases";
 
 const LATEST_RELEASE_API =

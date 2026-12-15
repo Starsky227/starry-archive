@@ -97,10 +97,17 @@ export function normalizeSpans(
   if (!raw || raw.length === 0) return [];
 
   const styleSpans: TextSpan[] = [];
-  const tags: TextSpan[] = [];
+  const atoms: TextSpan[] = [];
 
   for (const item of raw) {
     if (typeof item !== "object" || item === null) continue;
+
+    const imageId = typeof item.imageId === "string" ? item.imageId.trim() : "";
+    if (imageId) {
+      const at = clampOffset(item.start, length);
+      atoms.push({ start: at, end: at, imageId });
+      continue;
+    }
 
     const tagKind = tagKindOf(item.tag);
     if (tagKind) {
@@ -108,7 +115,7 @@ export function normalizeSpans(
       const tag: TextSpan = { start: at, end: at, tag: tagKind };
       const tagAt = stampOf(item.tagAt);
       if (tagAt) tag.tagAt = tagAt;
-      tags.push(tag);
+      atoms.push(tag);
       continue;
     }
 
@@ -120,16 +127,16 @@ export function normalizeSpans(
     styleSpans.push(makeSpan(start, end, flags));
   }
 
-  tags.sort((a, b) => a.start - b.start);
+  atoms.sort((a, b) => a.start - b.start);
 
   const points = [
     ...new Set([
       ...styleSpans.flatMap((span) => [span.start, span.end]),
-      ...tags.map((tag) => tag.start),
+      ...atoms.map((atom) => atom.start),
     ]),
   ].sort((a, b) => a - b);
 
-  const tagPositions = new Set(tags.map((tag) => tag.start));
+  const atomPositions = new Set(atoms.map((atom) => atom.start));
   const styleResult: TextSpan[] = [];
 
   for (let index = 0; index < points.length - 1; index += 1) {
@@ -152,7 +159,7 @@ export function normalizeSpans(
     if (
       previous &&
       previous.end === start &&
-      !tagPositions.has(start) &&
+      !atomPositions.has(start) &&
       sameFlags(flagsOf(previous), flags)
     ) {
       previous.end = end;
@@ -161,18 +168,18 @@ export function normalizeSpans(
     }
   }
 
-  // 标签在同一个位置上排在文字前面；其余片段按 start 升序。
+  // 标签/图片在同一个位置上排在文字前面；其余片段按 start 升序。
   const result: TextSpan[] = [];
   let styleIndex = 0;
-  let tagIndex = 0;
+  let atomIndex = 0;
 
-  while (styleIndex < styleResult.length || tagIndex < tags.length) {
+  while (styleIndex < styleResult.length || atomIndex < atoms.length) {
     const style = styleResult[styleIndex];
-    const tag = tags[tagIndex];
+    const atom = atoms[atomIndex];
 
-    if (tag && (!style || tag.start <= style.start)) {
-      result.push(tag);
-      tagIndex += 1;
+    if (atom && (!style || atom.start <= style.start)) {
+      result.push(atom);
+      atomIndex += 1;
     } else if (style) {
       result.push(style);
       styleIndex += 1;
@@ -201,6 +208,7 @@ export function spansEqual(
     if ((one.strike === true) !== (two.strike === true)) return false;
     if (one.sectionId !== two.sectionId) return false;
     if ((one.tag ?? null) !== (two.tag ?? null)) return false;
+    if ((one.imageId ?? null) !== (two.imageId ?? null)) return false;
     if (!sameStampArray(one.tagAt, two.tagAt)) return false;
   }
   return true;

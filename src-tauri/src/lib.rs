@@ -281,6 +281,13 @@ fn write_text_file(path: String, data: String) -> Result<(), String> {
     write_atomic(&target, &data)
 }
 
+/// 写二进制文件（地图导出的 PNG 等）。
+#[tauri::command]
+fn write_binary_file(path: String, data: Vec<u8>) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    fs::write(&target, data).map_err(|err| format!("写入文件失败：{err}"))
+}
+
 /// 读取 Word 文档，返回 Heading 1 分组的条目和首个标题前的文字。
 #[tauri::command]
 async fn import_docx(path: String) -> Result<docx::DocxContent, String> {
@@ -321,6 +328,7 @@ pub fn run() {
             open_url,
             read_text_file,
             write_text_file,
+            write_binary_file,
             import_docx,
             export_docx
         ])

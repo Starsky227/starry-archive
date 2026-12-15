@@ -11,7 +11,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `src/main.rs` | 程序入口，release 下隐藏控制台窗口，调用 `starry_archive_lib::run()` |
-| `src/lib.rs` | 应用装配 + 10 个命令 + 原子写 + 最近列表 |
+| `src/lib.rs` | 应用装配 + 11 个命令 + 原子写 + 最近列表 |
 | `src/docx.rs` | `.docx` 解析与生成（`docx-rs`） |
 | `Cargo.toml` | 依赖与 release 优化配置 |
 | `tauri.conf.json` | 窗口、打包、文件关联配置 |
@@ -39,6 +39,7 @@
 | `open_url` | `url` | — | 用默认浏览器打开 http/https 链接（检查更新用），走 `rundll32 url.dll,FileProtocolHandler` |
 | `read_text_file` | `path` | `string` | 读任意路径的 `.stararchive` |
 | `write_text_file` | `path`, `data` | — | 原子写任意路径 |
+| `write_binary_file` | `path`, `data: number[]` | — | 写二进制文件（地图导出的 PNG）；JS 侧传 `Array.from(Uint8Array)` |
 | `import_docx` | `path` | `DocxContent` | 在 `spawn_blocking` 里解析 Word，避免卡 UI |
 | `export_docx` | `path`, `content` | — | 在 `spawn_blocking` 里生成 Word |
 
