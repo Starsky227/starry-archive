@@ -2227,6 +2227,15 @@ body.is-entry-dragging * {
   text-align: center;
 }
 
+#link-open {
+  cursor: grab;
+  user-select: none;
+}
+
+#link-open:active {
+  cursor: grabbing;
+}
+
 .link-preview__foot {
   display: flex;
   justify-content: flex-end;

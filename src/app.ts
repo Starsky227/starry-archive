@@ -499,6 +499,8 @@ const state: State = {
 
 /** 正在拖拽的板块 id（HTML5 DnD 的 dragover 阶段读不到 dataTransfer）。 */
 let draggingSectionId: string | null = null;
+/** 正在从「链接预览 → 打开板块」按钮拖出板块。 */
+let linkSectionDrag = false;
 /** 拖拽结束时间：紧跟着的 click 不要误当成「选择」。 */
 let lastSectionDragAt = 0;
 
@@ -1402,6 +1404,7 @@ function setActivePane(paneId: string): void {
 
 function finishSectionDrag(): void {
   draggingSectionId = null;
+  linkSectionDrag = false;
   lastSectionDragAt = Date.now();
   document.body.classList.remove("is-section-dragging");
   boardEl.classList.remove("is-section-drop-target");
@@ -1747,10 +1750,10 @@ function closeLinkPreview(): void {
 
 function scheduleLinkPreviewClose(): void {
   clearLinkPreviewTimer();
-  if (state.linkPreview?.pinned) return;
+  if (state.linkPreview?.pinned || linkSectionDrag) return;
   linkPreviewTimer = window.setTimeout(() => {
     linkPreviewTimer = undefined;
-    if (!state.linkPreview?.pinned) closeLinkPreview();
+    if (!state.linkPreview?.pinned && !linkSectionDrag) closeLinkPreview();
   }, 180);
 }
 
@@ -2178,7 +2181,8 @@ function openLinkDialog(
 
   state.linkPicker = { ...selection, mode, currentSectionId };
   state.linkPickerTags = [];
-  linkSearchEl.value = "";
+  const selected = mode === "insert" ? selectedTextOf(selection).trim() : "";
+  linkSearchEl.value = selected;
   linkListEl.scrollTop = 0;
   linkDialogTitle.textContent = mode === "change" ? "更改引用目标" : "引用板块";
   renderLinkPicker();
@@ -2220,8 +2224,8 @@ function renderLinkPicker(): void {
 
   linkTagFilterEl.replaceChildren();
   const tags = collectTags(doc)
-    .map((item) => item.tag)
-    .sort((a, b) => tagCollator.compare(a, b));
+    .sort((a, b) => b.count - a.count || tagCollator.compare(a.tag, b.tag))
+    .map((item) => item.tag);
 
   for (const tag of tags) {
     const chip = document.createElement("button");
@@ -7347,7 +7351,27 @@ function bindEvents(): void {
   });
   window.addEventListener("blur", stopLinkPreviewDrag);
   linkCloseBtn.addEventListener("click", closeLinkPreview);
+  linkOpenBtn.addEventListener("dragstart", (event) => {
+    const sectionId = state.linkPreview?.sectionId;
+    if (!sectionId) {
+      event.preventDefault();
+      return;
+    }
+    linkSectionDrag = true;
+    clearLinkPreviewTimer();
+    draggingSectionId = sectionId;
+    document.body.classList.add("is-section-dragging");
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", sectionId);
+    }
+  });
+  linkOpenBtn.addEventListener("dragend", () => {
+    finishSectionDrag();
+    if (!state.linkPreview?.pinned) scheduleLinkPreviewClose();
+  });
   linkOpenBtn.addEventListener("click", () => {
+    if (Date.now() - lastSectionDragAt < 250) return;
     const preview = state.linkPreview;
     if (preview) jumpToSection(preview.sectionId, paneIdForElement(preview.anchor));
   });

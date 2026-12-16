@@ -24,7 +24,7 @@
 - `src/domain/`：`types.ts` 文档模型（板块 + 条目版本链 + 行内格式 `TextSpan` + `ImageAsset`/地图坐标）、`marks.ts` 格式区间归一化、`match.ts` Word 标题精确/相似匹配、`time.ts` 时间数学、`project.ts` 更新制投影、`mutations.ts` 纯函数改写、`serialize.ts` 存档校验。`src/media/image.ts` 负责图片选择、缩放和 WebP 编码。
 - `src/editor/rich-text.ts`：正文/板块备注的富文本编辑端。`contenteditable` 内部用 `strong/em/u/s` 承载粗体/斜体/下划线/删除线，序列化成 `{ text, spans }`；`TextSpan` 是不重叠的 UTF-16 半开区间，`sectionId` 表示这段是跳转到板块的行内引用。格式工具栏 `#format-toolbar` 是全局单例，只在选区非空且落在同一个 `.rich-editor` 内时出现。链接是带 `data-section-id` 的 `.ref` span，长这样：`<span class="ref" data-section-id="sec-…">显示文字</span>`。
 - **存档格式 v4**：在 v3 基础上加入 `ImageAsset`（data URL + 宽高）、`Section.kind = "map"` / `Section.map.background`、`Revision.images` / `Revision.mapPos`（归一化 0~1）。`parseArchive` 接受 v2/v3/v4 并升级到 v4，`serializeArchive` 写 v4。0.3.0 及更早打不开 v4。
-- **行内引用交互**：`app.ts` 在 `boardEl` 上做事件委托；右键 `.rich-editor` 打开 `#context-menu`（`[引用…]` / 链接操作 / 剪贴板），选板块用 `#link-dialog`，悬停 `.ref` 用 `#link-preview` 展示整个板块（名称/标签/备注/当前时间点全部条目）。浮窗默认放在链接右侧，放不下翻左侧；`Ctrl+点击` 调 `jumpToSection()`，双击选中链接文字改名，图钉固定后鼠标离开不关闭，并且可拖动标题栏移动（位置 clamp 在窗口内）。链接目标只能是 `doc.sections[].id`；目标被删后 `.ref--broken` 红色虚线，右键可改目标/解除。
+- **行内引用交互**：`app.ts` 在 `boardEl` 上做事件委托；右键 `.rich-editor` 打开 `#context-menu`（`[引用…]` / 链接操作 / 剪贴板），选板块用 `#link-dialog`，悬停 `.ref` 用 `#link-preview` 展示整个板块（名称/标签/备注/当前时间点全部条目）。插入引用时若编辑器里有选中文字，`openLinkDialog()` 会把选中文本预填到 `#link-search`；引用弹窗的标签 chips 仍用 `collectTags()` 统计使用板块数，但展示顺序明确为 **count 降序 → tagCollator 字母升序**（不能只按字母重排）。浮窗默认放在链接右侧，放不下翻左侧；`Ctrl+点击` 调 `jumpToSection()`，双击选中链接文字改名，图钉固定后鼠标离开不关闭，并且可拖动标题栏移动（位置 clamp 在窗口内）。预览底部的 `#link-open` 是 `draggable="true"` 的按钮：`dragstart` 设置 `draggingSectionId` + `linkSectionDrag`，复用 `boardEl` 的 HTML5 分屏拖放；拖动期间 `scheduleLinkPreviewClose()` 被拦截，`dragend` 调 `finishSectionDrag()`；普通点击仍走 `jumpToSection()`，并用 `lastSectionDragAt` 防止拖完后的 click 误触。链接目标只能是 `doc.sections[].id`；目标被删后 `.ref--broken` 红色虚线，右键可改目标/解除。
 - **行内标签**：`TextSpan.tag = "temporary" | "pending"` + `tagAt`，是 `start === end` 的零长度标记；标签本身不进 `body`，编辑器里渲染成 `.inline-tag` chip，chip 里是真实文字 `临时` / `待更新`（不是 CSS `::before`）。`temporary` 在 `tagAt` 之后显示待更新（游标相等还是临时）；`pending` 一直待更新；状态由 `compareStamps` / tag 类型派生，不往存档写结果。侧栏板块行/板块内跳转列表的橙色圆点由 `entryHasPendingTag()` 算；离屏跳转按钮 `#pending-jump` 查 DOM 里的 `.inline-tag--pending`。复制含标签的选区时，`copy` 事件把 chip 文字写回纯文本（粘贴不会还原成 chip）。
 - **两种时间轴**（`TimeAxis.kind`）：
   - `calendar`：单位是 年-月-日 或 年-月-日-时-分-秒 → 真实公历（Hinnant 算法），闰年与月长正确，非法日期夹到当月最后一天。
@@ -98,13 +98,13 @@
 
 ## 项目
 
-- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.4.1**（条目行内图片 + 地图板块 + 冻结可编辑 + 滚轮缩放；存档 v4），0.4.0 未单独发布。0.3.0 是上一个已发布包（2026-12-12），0.3.0 起不再读写库内 `archives\*.json`。
+- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.4.2**（条目行内图片 + 地图板块 + 冻结可编辑 + 滚轮缩放 + 引用弹窗/链接预览拖拽；存档 v4），0.4.0 未单独发布。0.3.0 是上一个已发布包（2026-12-12），0.3.0 起不再读写库内 `archives\*.json`。
 - **0.3.0 已于 2026-12-12 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.3.0>；资产 `StarryArchive_0.3.0_x64-setup.exe` + `StarryArchive-0.3.0-portable.exe`，tag `v0.3.0` 指向提交 `9644d90`。发布用 GitHub REST API 创建 release 后，用 `uploads.github.com/.../assets?name=...` 上传资产。
 - **0.4.1 已于 2026-12-15 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.1>；资产 `StarryArchive_0.4.1_x64-setup.exe` + `StarryArchive-0.4.1-portable.exe`，tag `v0.4.1` 指向提交 `9189522`（0.4.0 未单独发布）。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
-- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.1.0 读不了 v3**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.1_x64-setup.exe /S` 可静默覆盖安装。
+- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.1.0 读不了 v3**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.2_x64-setup.exe /S` 可静默覆盖安装。
 - 下一步候选：地图进阶（区域/图层/时间点探索状态）、全文搜索、撤销/重做、Word 列表编号文本化、Word 导入还原行内格式、表格。
 
 ## 文档
