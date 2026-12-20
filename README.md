@@ -2,7 +2,7 @@
 
 以**时间轴**为核心的本地档案工具：所有内容围绕一条可自定义的时间轴展开，拖动时间轴就能看到「那一刻」的版面快照。全程离线，不联网。
 
-> **当前发布：0.4.2（图片 / 地图板块 / 行内图片）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
+> **当前发布：0.4.3（支持应用内自动更新）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
 >
 > 设计目标见仓库里的 `星空档案馆软件规划.txt`。
 
@@ -34,7 +34,7 @@
 ### 1. 档案库（最近打开）
 
 - 启动后是**档案库**：列出最近打开过的 `.stararchive` 文件，卡片上显示名称、路径与最后修改时间，方便快速跳转。
-- 顶栏「检查更新」读取 GitHub 上这个项目的最新 release，和当前版本比较；有新版本时会提示并打开发布页（只跳转浏览器，不自动下载或安装）。
+- 顶栏「检查更新」读取带签名的更新清单并和当前版本比较；有新版本时可选择「立刻更新软件」（下载、校验、安装并重启）或「前往发布页手动下载」。0.4.2 及更早版本没有内置更新器，需要先手动装一次 0.4.3。
 - 列表只记录**路径**：文件被移动或改名后，卡片会标成「文件已移动或删除」，点「定位」重新选一次位置即可；「✕」只从列表移除记录，**不会删除文件**。
 - 多份档案各自独立，每份档案有自己的**时间格式**：从粗到细若干级，每级可设上限（`∞` 表示无上限）
   - 预设：年-月-日、精确到时分秒、笔记本页码（页）、纯时长（时-分-秒）
@@ -273,6 +273,7 @@ npm run app:build      # 打包；加 --bundles nsis 只出 Windows 安装包
   - `%LOCALAPPDATA%\StarryArchive\target\release\starry-archive.exe`（便携版，`npm run app:build -- --no-bundle`）
   - `%LOCALAPPDATA%\StarryArchive\target\release\bundle\nsis\StarryArchive_<版本>_x64-setup.exe`（安装包，`node scripts/tauri.mjs build --bundles nsis`）
 - 发布记录见 [CHANGELOG.md](CHANGELOG.md)；GitHub Release 的安装包只随发布上传，不提交进仓库。
+- 自动更新发布：必须设置 `TAURI_SIGNING_PRIVATE_KEY`（本机密钥在 `%USERPROFILE%\.tauri\starry-archive.key`），用 `node scripts/tauri.mjs build --bundles nsis` 生成安装包及其 `.exe.sig`，再发布 `latest.json`（`windows-x86_64.url` 指安装包、`signature` 取 `.exe.sig` 内容）和更新签名。公钥已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
 
 ## 已做 / 未做
 

@@ -23,7 +23,7 @@
 
 1. 启动时把命令行参数里第一个形如 `*.stararchive` / `*.json` 的路径存进 `STARTUP_PATH`（`OnceLock`），前端用 `startup_path` 取走 —— 这就是「双击存档打开」的入口。
 2. **`tauri-plugin-single-instance` 必须第一个注册**：再次双击存档时不新开窗口，而是把路径通过 `open-file` 事件发给已有窗口并聚焦。
-3. 注册 `tauri-plugin-dialog`（文件选择/保存对话框由前端调）。
+3. 注册 `tauri-plugin-dialog`（文件选择/保存对话框由前端调）和 `tauri-plugin-updater`（自动更新，读取 `plugins.updater` 的签名清单）。
 4. `invoke_handler` 注册全部命令。
 5. `run(generate_context!())`。
 
@@ -56,8 +56,9 @@
 
 ## 权限与配置
 
-- `capabilities/default.json` 只开：`core:default`、`dialog:default`、`core:window:allow-close`、`core:window:allow-destroy`。
+- `capabilities/default.json` 只开：`core:default`、`dialog:default`、`updater:default`、`core:window:allow-close`、`core:window:allow-destroy`。
   - **`core:window:allow-close` / `allow-destroy` 不能省**：`core:window:default` 不含它们，缺了会让「点 X 关闭窗口」静默失败（关闭流程是先 `preventDefault()` 再落盘再 `destroy()`）。
+  - `updater:default` 允许前端检查、下载、安装自动更新。`tauri.conf.json` 的 `plugins.updater` 写入公钥和 `latest.json` 端点，`bundle.createUpdaterArtifacts = true` 让 NSIS 构建同时生成安装包的 `.exe.sig`。
 - `tauri.conf.json`：`productName` 保持 ASCII `StarryArchive`，窗口标题是中文；最小窗口 760×480；`bundle.fileAssociations` 注册 `.stararchive`（**只有安装版生效**，便携版没有注册表项）。窗口设了 `dragDropEnabled: false`：Tauri 默认替换 WebView2 的拖放处理器，不关掉侧栏 HTML5 拖拽不工作；文件拖入由前端全局 `preventDefault` 兜底。
 - `Cargo.toml` 的 release 配置：`lto`、`codegen-units = 1`、`opt-level = 3`、`strip`、`panic = "abort"`。注意崩溃时只剩 `0xc0000409`，要堆栈得用 `--debug` 编。
 
@@ -102,10 +103,11 @@ cargo test
 
 ```powershell
 npm.cmd run app:build -- --no-bundle     # 便携 exe
-node scripts/tauri.mjs build --bundles nsis   # NSIS 安装包
+$env:TAURI_SIGNING_PRIVATE_KEY="$env:USERPROFILE\.tauri\starry-archive.key"
+node scripts/tauri.mjs build --bundles nsis   # NSIS 安装包 + .exe.sig
 ```
 
-产物在 `%LOCALAPPDATA%\StarryArchive\target\release\`（`scripts/tauri.mjs` 设置的 `CARGO_TARGET_DIR`）。**不要**把 target 放回工作区目录：那会让 WebView2 启动失败（`HRESULT 0x800700AA`），原因见根目录 `NOTES.md`。
+自动更新构建必须带私钥环境变量；私钥在仓库外（`%USERPROFILE%\.tauri\starry-archive.key`），丢失后无法再给已安装用户发布更新。产物在 `%LOCALAPPDATA%\StarryArchive\target\release\`（`scripts/tauri.mjs` 设置的 `CARGO_TARGET_DIR`）。**不要**把 target 放回工作区目录：那会让 WebView2 启动失败（`HRESULT 0x800700AA`），原因见根目录 `NOTES.md`。
 
 ## 待办
 

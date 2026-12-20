@@ -14,7 +14,7 @@
 | `app.ts` | 主控：状态、渲染、事件、草稿、保存、对话框、浮层、Word 流程 |
 | `editor/rich-text.ts` | 富文本编辑端：`contenteditable`、行内格式（粗体/斜体/下划线/删除线）↔ `TextSpan`、板块行内链接/行内标签渲染、浮动格式工具栏 |
 | `storage.ts` | 存取桥：`.stararchive` 文件 / 最近打开列表（`recent.json`）/ 打开外部链接 / 浏览器预览降级 |
-| `update.ts` | 检查更新：`APP_VERSION`、GitHub 最新 release 的 `fetch`、版本比较 |
+| `update.ts` | 检查更新：`APP_VERSION`、`releaseTagUrl`、GitHub 最新 release 的 `fetch`、版本比较 |
 | `docx.ts` | Word 桥：`import_docx` / `export_docx` 两个 `invoke` 的类型化包装 |
 | `styles.css` | 全部样式（菜单、版面、卡片、浮层、富文本、时间轴） |
 | `../index.html` | 菜单栏、两个屏幕、4 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
@@ -42,7 +42,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 10. **行内标签**：右键正文 → `插入标签` 打开小浮窗，可选「临时」或「待更新」；临时标签在游标晚于写入时间点时自动变待更新。`app.ts` 在侧栏板块行和板块内跳转列表上加橙色圆点，并在当前板块有看不到的待更新标签时显示顶部/底部快速跳转按钮。
 11. **Word 导入导出**：选文件 → 解析 → （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出）。
 12. **落盘调度与关窗**：`persist()`（250ms 防抖）/ `flush()` / 未命名档案的首次保存 / `onCloseRequested` 三选一。
-13. **检查更新**：`checkForUpdates()` 用 `update.ts` 拉 GitHub 最新 release，`compareVersions` 比较后只打开发布页；入口是档案库顶栏按钮 `#btn-check-update`。
+13. **检查更新**：`checkForUpdates()` 在 Tauri 里优先用 `@tauri-apps/plugin-updater` 读取 `latest.json`，发现新版本时用 `askChoice()` 给出「立刻更新软件 / 前往发布页手动下载 / 稍后」；选择立即更新会调用 `downloadAndInstall({restartAfterInstall:true})` 并显示下载进度，失败或浏览器预览时回退到 GitHub release API 的手动下载路径。入口是档案库顶栏按钮 `#btn-check-update`。
 
 ## 状态模型
 
@@ -155,7 +155,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.2 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.3 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 

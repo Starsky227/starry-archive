@@ -12,6 +12,7 @@
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { check as checkUpdater, type Update } from "@tauri-apps/plugin-updater";
 
 import {
   NEW_MAP_SECTION_NAME,
@@ -107,7 +108,7 @@ import {
   writeBinaryFile,
   type RecentArchive,
 } from "./storage.ts";
-import { APP_VERSION, RELEASES_PAGE, fetchLatestRelease } from "./update.ts";
+import { APP_VERSION, RELEASES_PAGE, fetchLatestRelease, releaseTagUrl } from "./update.ts";
 
 /* ---------- 取元素 ---------- */
 
@@ -980,14 +981,8 @@ async function openReleasePage(url: string): Promise<void> {
   }
 }
 
-/** 读 GitHub 最新 release 和当前版本比较；只打开发布页，不自动下载安装。 */
-async function checkForUpdates(): Promise<void> {
-  if (checkingUpdate) return;
-
-  checkingUpdate = true;
-  btnCheckUpdate.disabled = true;
-  btnCheckUpdate.textContent = "检查中…";
-
+/** 读 GitHub 最新 release 和当前版本比较；只打开发布页，作为自动更新不可用时的兜底。 */
+async function checkForUpdatesManual(): Promise<void> {
   try {
     const release = await fetchLatestRelease();
     if (!release) {
@@ -1003,7 +998,7 @@ async function checkForUpdates(): Promise<void> {
     if (cmp > 0) {
       const detail = release.name && release.name !== release.tag ? `${release.name}\n\n` : "";
       const open = await askConfirm(
-        `发现新版本 ${release.tag}（当前 ${APP_VERSION}）。\n\n${detail}要打开发布页下载吗？`,
+        `发现新版本 ${release.tag}（当前 ${APP_VERSION}）。\n\n${detail}自动更新服务暂时不可用，可以前往发布页手动下载。\n\n要打开发布页吗？`,
         "打开发布页",
       );
       if (open) await openReleasePage(release.url);
@@ -1022,6 +1017,115 @@ async function checkForUpdates(): Promise<void> {
       "打开发布页",
     );
     if (open) await openReleasePage(RELEASES_PAGE);
+  }
+}
+
+function updateNotesText(notes: string | undefined, limit = 700): string {
+  const text = (notes ?? "").trim();
+  if (!text) return "";
+  return text.length > limit ? `${text.slice(0, limit).trimEnd()}\n…` : text;
+}
+
+/** 自动更新：下载签名更新包并安装；Windows NSIS 默认安装完后重启应用。 */
+async function installUpdate(update: Update): Promise<void> {
+  if (hasUnsavedChanges()) {
+    const proceed = await askConfirm(
+      "当前档案还有未保存的改动。自动更新会重启软件，未保存的改动会丢失。\n继续更新？",
+      "继续更新",
+    );
+    if (!proceed) {
+      await update.close();
+      return;
+    }
+  }
+
+  btnCheckUpdate.disabled = true;
+  btnCheckUpdate.textContent = "正在下载更新…";
+  try {
+    let total = 0;
+    let downloaded = 0;
+    await update.downloadAndInstall(
+      (event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+          downloaded = 0;
+          btnCheckUpdate.textContent = "正在下载更新…";
+        } else if (event.event === "Progress") {
+          downloaded += event.data.chunkLength;
+          if (total > 0) {
+            const percent = Math.min(100, Math.round((downloaded / total) * 100));
+            btnCheckUpdate.textContent = `正在下载更新 ${percent}%`;
+          }
+        } else {
+          btnCheckUpdate.textContent = "正在安装更新…";
+        }
+      },
+      { restartAfterInstall: true },
+    );
+    btnCheckUpdate.textContent = "正在重启…";
+  } catch (err) {
+    console.error("自动更新失败", err);
+    await update.close().catch(() => undefined);
+    const open = await askConfirm(
+      `自动更新失败：${String(err)}\n\n可以前往发布页手动下载更新。`,
+      "打开发布页",
+    );
+    if (open) await openReleasePage(releaseTagUrl(update.version));
+  }
+}
+
+/** 读更新清单，展示「立刻更新 / 手动去发布页」两个入口。 */
+async function checkForUpdates(): Promise<void> {
+  if (checkingUpdate) return;
+
+  checkingUpdate = true;
+  btnCheckUpdate.disabled = true;
+  btnCheckUpdate.textContent = "检查中…";
+
+  try {
+    if (isTauri) {
+      let update: Update | null = null;
+      let updaterWorked = false;
+      try {
+        update = await checkUpdater({ timeout: 15000 });
+        updaterWorked = true;
+      } catch (err) {
+        console.error("自动更新检查失败", err);
+      }
+
+      if (updaterWorked) {
+        if (!update) {
+          await askConfirm(`已是最新版本（${APP_VERSION}）。`, "知道了");
+          return;
+        }
+
+        const releaseUrl = releaseTagUrl(update.version);
+        const notes = updateNotesText(update.body);
+        const choice = await askChoice(
+          `发现新版本 ${update.version}（当前 ${update.currentVersion}）。\n\n` +
+            (notes ? `${notes}\n\n` : "") +
+            `发布页：${releaseUrl}\n\n` +
+            "可以直接下载并安装，也可以前往发布页手动下载。",
+          {
+            ok: "立刻更新软件",
+            okTone: "primary",
+            alt: "前往发布页手动下载",
+            altTone: "normal",
+            cancel: "稍后",
+          },
+        );
+
+        if (choice === "ok") {
+          await installUpdate(update);
+          return;
+        }
+        await update.close();
+        if (choice === "alt") await openReleasePage(releaseUrl);
+        return;
+      }
+    }
+
+    await checkForUpdatesManual();
   } finally {
     checkingUpdate = false;
     btnCheckUpdate.disabled = false;

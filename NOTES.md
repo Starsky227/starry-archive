@@ -84,7 +84,7 @@
 - **未命名档案不落盘**（2026-12-11）：`docPath === null` 时 `persist()` 必须直接返回、`flush()` 返回 `false`，否则会往空路径写；脏判断不能只看草稿（`hasUnsavedDrafts()`），还要比较 `serializeArchive(doc)` 与 `savedSnapshot`，否则新建档案只改板块/标签就会被当成「没有改动」。关闭流程里 `saveEverything()` 返回 `false`（取消选位置/写盘失败）必须中止关窗。
 - **Rust 构建在工作区沙箱里会失败**（2026-12-11）：`cargo check` / `npm run app:build` 要写 `%LOCALAPPDATA%\StarryArchive\target`，workspace-write 下报 `failed to open ... .cargo-build-lock: os error 5`；用 `danger-full-access` 跑（`npm.cmd run app:build -- --no-bundle`）。
 - **最近打开列表只记路径**（2026-12-11）：`recent.json` 里路径按 `path_key()`（斜杠统一、去尾、转小写）去重；文件缺失时保留条目并返回 `exists: false`，让用户「定位」或手动移除，不要自动清理。`touch_recent` 只在打开/保存时调用，别放进 250ms 自动落盘里，否则 `openedAt` 会随打字乱跳。
-- **检查更新走公开 GitHub API**（2026-12-11）：仓库是公开的，前端直接 `fetch("https://api.github.com/repos/Starsky227/starry-archive/releases/latest")` 即可（GitHub 带 CORS，WebView2 的 CSP 是 null），不要在客户端放 token；请求用 `cache: "no-store"`，403 当成限流/网络失败提示。打开链接用 `rundll32 url.dll,FileProtocolHandler`，不要拼 `cmd /C start`（URL 里的 `&` 会被当成命令分隔符）。
+- **检查更新走公开 GitHub API**（2026-12-11）：在旧版/浏览器预览里仍用 `fetch("https://api.github.com/repos/Starsky227/starry-archive/releases/latest")` 作为兜底；0.4.3+ 的桌面版优先使用 `@tauri-apps/plugin-updater` 读取 `releases/latest/download/latest.json`。前端不能放 token；请求用 `cache: "no-store"`，403 当成限流/网络失败提示。打开链接用 `rundll32 url.dll,FileProtocolHandler`，不要拼 `cmd /C start`（URL 里的 `&` 会被当成命令分隔符）。
 - **参考存档回归测试**（2026-12-11）：`$env:STARRY_REFERENCE_ARCHIVE="<path>"` 后跑 `node src/domain/archive.test.ts`，会额外执行「参考存档读出并往返」；不设环境变量时自动跳过。桌面版 `蛮荒纪年.stararchive` 用它验证过 17 个板块 / 88 个条目。
 - **Word 匹配导入不要退回「删了重建」**（2026-12-11）：已有条目必须用 `saveRevision` 在同一个 entry id 上写当前时间点的新版本，否则版本链断开；左侧只取当前时间点投影（不取全部历史条目），未连接的条目和 Word 条目都原样保留。自动匹配歧义（同名、标题只差一个字、数量不等）不要猜，交给手动配对和「＋ 空条目」。
 - **冻结分屏可编辑，但必须显式传 `at`**（2026-12-15）：冻结不再用静态只读卡；`sectionCard()` / `entryCard()` / `entryMenu` / `entryPicker` / `sectionMenu` / `mapEntry` / 匹配导入等都从 `paneDisplayCursor(pane)` 取时间点，不能在这些编辑路径里读全局 `state.cursor`，否则编辑会写到主时间线。冻结徽标 `#frozen-time-popover` 的迷你 Timeline 只改 `pane.frozenCursor`，渲染后弹窗保持打开，`renderView()` 不要关闭它（只在 pane 消失/解冻时关）；小窗默认刻度用 `Timeline.reset` 的 `maxPx` 参数压到 90px，避免沿用底部时间轴的 200px 导致小窗只看到一两格。取消冻结后草稿仍按各自 stamp 保留。
@@ -98,14 +98,14 @@
 
 ## 项目
 
-- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.4.2**（条目行内图片 + 地图板块 + 冻结可编辑 + 滚轮缩放 + 引用弹窗/链接预览拖拽；存档 v4），0.4.0 未单独发布。0.3.0 是上一个已发布包（2026-12-12），0.3.0 起不再读写库内 `archives\*.json`。
+- 需求见 `星空档案馆软件规划.txt`；对外版本是 **0.4.3**（支持应用内自动更新；存档 v4），0.4.0 未单独发布。0.3.0 是 2026-12-12 的旧发布包，0.3.0 起不再读写库内 `archives\*.json`。
 - **0.3.0 已于 2026-12-12 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.3.0>；资产 `StarryArchive_0.3.0_x64-setup.exe` + `StarryArchive-0.3.0-portable.exe`，tag `v0.3.0` 指向提交 `9644d90`。发布用 GitHub REST API 创建 release 后，用 `uploads.github.com/.../assets?name=...` 上传资产。
 - **0.4.1 已于 2026-12-15 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.1>；资产 `StarryArchive_0.4.1_x64-setup.exe` + `StarryArchive-0.4.1-portable.exe`，tag `v0.4.1` 指向提交 `9189522`（0.4.0 未单独发布）。
 - **0.4.2 已于 2026-12-16 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.2>；资产 `StarryArchive_0.4.2_x64-setup.exe` + `StarryArchive-0.4.2-portable.exe`，tag `v0.4.2` 指向提交 `9fd10ed`。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
-- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.1.0 读不了 v3**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.2_x64-setup.exe /S` 可静默覆盖安装。
+- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.1.0 读不了 v3**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.3_x64-setup.exe /S` 可静默覆盖安装。
 - 下一步候选：地图进阶（区域/图层/时间点探索状态）、全文搜索、撤销/重做、Word 列表编号文本化、Word 导入还原行内格式、表格。
 
 ## 文档
@@ -125,4 +125,8 @@
   - `starry-archive.exe` 便携版
   - `bundle\nsis\StarryArchive_<版本>_x64-setup.exe` 安装包（注册 `.stararchive` 关联）
 - 不把 exe/安装包提交进 Git，只作为 release 资产上传。
+- **应用内自动更新**（2026-12-20）：Rust 注册 `tauri_plugin_updater::Builder::new().build()`；权限需要 `updater:default`；`Cargo.toml` 加 `tauri-plugin-updater = "2"`，JS 包 `@tauri-apps/plugin-updater`。公钥已写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，私钥在仓库外：`%USERPROFILE%\.tauri\starry-archive.key`（**不要提交、不要丢；丢了现有用户无法再自动更新**）。本机私钥无密码。
+- 自动更新构建：`$env:TAURI_SIGNING_PRIVATE_KEY="$env:USERPROFILE\.tauri\starry-archive.key"`，再 `node scripts/tauri.mjs build --bundles nsis`；本机 Tauri 2.12 的 `createUpdaterArtifacts: true` 会直接给 NSIS 安装包签名，生成 `bundle\nsis\StarryArchive_<版本>_x64-setup.exe.sig`（不是旧文档里的 `.nsis.zip`）。
+- 发布 `latest.json`：`version`=新版本、`notes`、`pub_date`（RFC3339）、`platforms["windows-x86_64"] = { signature: <安装包 .exe.sig 文件内容>, url: <GitHub release 里 NSIS 安装包的下载地址> }`。上传到 GitHub release，和 installer/portable/sig 一起；应用端点是 `https://github.com/Starsky227/starry-archive/releases/latest/download/latest.json`，所以新版本必须带 `latest.json` 才能被更新器发现。
+- 更新器默认用 Windows NSIS 的 passive 安装模式并自动重启；`downloadAndInstall({restartAfterInstall:true})` 后应用退出，不需要再调 process 插件 relaunch。0.4.2 及更早版本没有更新器，必须手动安装一次 0.4.3。
 

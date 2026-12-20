@@ -5,8 +5,14 @@
  * 不引入自动下载/安装，只在有新版本时打开发布页。
  */
 
-export const APP_VERSION = "0.4.2";
+export const APP_VERSION = "0.4.3";
 export const RELEASES_PAGE = "https://github.com/Starsky227/starry-archive/releases";
+
+/** 某个版本对应的 GitHub release 标签页地址。 */
+export function releaseTagUrl(version: string): string {
+  const normalized = version.trim().replace(/^v/i, "");
+  return `${RELEASES_PAGE}/tag/v${normalized}`;
+}
 
 const LATEST_RELEASE_API =
   "https://api.github.com/repos/Starsky227/starry-archive/releases/latest";

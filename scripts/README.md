@@ -39,3 +39,17 @@ node scripts/tauri.mjs build --bundles nsis   # 只出 Windows 安装包
 
 - [ ] 增加一个 `npm run release:prepare`，一次性完成「前端构建 + 便携 exe + NSIS 安装包 + 版本号一致性检查」。
 - [ ] 版本号目前散落在 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处，缺一个统一校验脚本。
+
+## 自动更新发布
+
+`bundle.createUpdaterArtifacts` 已开启，NSIS 构建会给安装包生成 `.exe.sig`：
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY="$env:USERPROFILE\.tauri\starry-archive.key"
+node scripts/tauri.mjs build --bundles nsis
+```
+
+- 公钥已写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`；私钥只在本机仓库外，**不能丢**。
+- 发布时在 GitHub release 里除了 installer/portable，还要上传 `latest.json`；其中 `platforms["windows-x86_64"].url` 指向本次签名的 NSIS 安装包，`signature` 填 `StarryArchive_<版本>_x64-setup.exe.sig` 的内容。
+- 应用检查更新的端点是 `https://github.com/Starsky227/starry-archive/releases/latest/download/latest.json`；没有 `latest.json` 的新版本无法被自动更新器发现。
+- 从 0.4.3 起才支持应用内自动更新；0.4.2 及更早版本需要手动安装一次 0.4.3。
