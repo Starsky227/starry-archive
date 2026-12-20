@@ -102,6 +102,7 @@
 - **0.3.0 已于 2026-12-12 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.3.0>；资产 `StarryArchive_0.3.0_x64-setup.exe` + `StarryArchive-0.3.0-portable.exe`，tag `v0.3.0` 指向提交 `9644d90`。发布用 GitHub REST API 创建 release 后，用 `uploads.github.com/.../assets?name=...` 上传资产。
 - **0.4.1 已于 2026-12-15 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.1>；资产 `StarryArchive_0.4.1_x64-setup.exe` + `StarryArchive-0.4.1-portable.exe`，tag `v0.4.1` 指向提交 `9189522`（0.4.0 未单独发布）。
 - **0.4.2 已于 2026-12-16 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.2>；资产 `StarryArchive_0.4.2_x64-setup.exe` + `StarryArchive-0.4.2-portable.exe`，tag `v0.4.2` 指向提交 `9fd10ed`。
+- **0.4.3 已于 2026-12-20 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.3>；资产 `StarryArchive_0.4.3_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.3-portable.exe` + `latest.json`，tag `v0.4.3` 指向提交 `52e0012`。本机已安装 0.4.3 实测检查更新会读取 `latest.json` 并提示「已是最新版本（0.4.3）」，自动下载安装要等下一个发布验证。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
