@@ -40,8 +40,8 @@
 
 | 文件名 | 大小 | 是什么 |
 | --- | --- | --- |
-| `StarryArchive_0.4.3_x64-setup.exe` | 约 2 MB | **安装版**（推荐大多数人用） |
-| `StarryArchive-0.4.3-portable.exe` | 约 6 MB | **便携版**（免安装） |
+| `StarryArchive_0.4.3_x64-setup.exe` | 约 3 MB | **安装版**（推荐大多数人用） |
+| `StarryArchive-0.4.3-portable.exe` | 约 8 MB | **便携版**（免安装） |
 
 > 页面打不开、或下载特别慢（几十 KB/s）？跳到最后的[附录](#附录下载太慢或打不开)。
 
