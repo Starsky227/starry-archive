@@ -276,6 +276,29 @@ fn join_import_lines(lines: &[ImportLine]) -> (String, Vec<DocxImagePlacement>) 
     (text, images)
 }
 
+/// 标题行里的图片不能留在标题里；按原顺序挪到该条目正文开头。
+fn entry_with_heading_images(
+    title: String,
+    heading_images: Vec<String>,
+    body: String,
+    images: Vec<DocxImagePlacement>,
+) -> DocxEntry {
+    let mut all_images: Vec<DocxImagePlacement> = heading_images
+        .into_iter()
+        .map(|media_id| DocxImagePlacement {
+            offset: 0,
+            media_id,
+        })
+        .collect();
+    all_images.extend(images);
+    DocxEntry {
+        title,
+        body,
+        runs: Vec::new(),
+        images: all_images,
+    }
+}
+
 pub fn read_content(path: &str) -> Result<DocxContent, String> {
     let meta = fs::metadata(path).map_err(|err| format!("读取文件失败：{err}"))?;
     if meta.len() > MAX_BYTES {
@@ -289,6 +312,7 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
     let mut entries: Vec<DocxEntry> = Vec::new();
     let mut preface_lines: Vec<ImportLine> = Vec::new();
     let mut current_title: Option<String> = None;
+    let mut current_heading_images: Vec<String> = Vec::new();
     let mut current_body: Vec<ImportLine> = Vec::new();
     let mut has_tables = false;
 
@@ -299,19 +323,26 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
                 if is_heading1(paragraph) {
                     if let Some(title) = current_title.take() {
                         let (body, images) = join_import_lines(&current_body);
-                        entries.push(DocxEntry {
+                        let heading_images = std::mem::take(&mut current_heading_images);
+                        entries.push(entry_with_heading_images(
                             title,
+                            heading_images,
                             body,
-                            runs: Vec::new(),
                             images,
-                        });
+                        ));
                         current_body.clear();
                     }
-                    current_title = Some(if line.text.trim().is_empty() {
+                    let title = if line.text.trim().is_empty() {
                         String::from(EMPTY_TITLE)
                     } else {
                         line.text.trim().to_string()
-                    });
+                    };
+                    current_title = Some(title);
+                    current_heading_images = line
+                        .images
+                        .into_iter()
+                        .map(|(_, media_id)| media_id)
+                        .collect();
                 } else if current_title.is_some() {
                     current_body.push(line);
                 } else {
@@ -327,12 +358,13 @@ pub fn read_content(path: &str) -> Result<DocxContent, String> {
 
     if let Some(title) = current_title.take() {
         let (body, images) = join_import_lines(&current_body);
-        entries.push(DocxEntry {
+        let heading_images = std::mem::take(&mut current_heading_images);
+        entries.push(entry_with_heading_images(
             title,
+            heading_images,
             body,
-            runs: Vec::new(),
             images,
-        });
+        ));
     }
 
     let (preface, preface_images) = join_import_lines(&preface_lines);
@@ -864,6 +896,48 @@ mod tests {
         assert_eq!(read.entries[0].images[0].offset, 3);
         assert_eq!(read.media.len(), 1);
         assert!(read.media[0].data_url.starts_with("data:image/png;base64,"));
+        assert!(read.has_images);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn heading_images_move_to_body_start() {
+        let path = std::env::temp_dir().join(format!(
+            "starry-docx-heading-image-test-{}-{}.docx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let path_text = path.to_string_lossy().to_string();
+        let png = BASE64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAARSURBVBhXY/jPwPAfhBlgDABHygf5POQJCgAAAABJRU5ErkJggg==")
+            .expect("decode test png");
+
+        let heading = Paragraph::new()
+            .style("Heading1")
+            .outline_lvl(0)
+            .add_run(Run::new().add_image(Pic::new_with_dimensions(png, 2, 2)))
+            .add_run(Run::new().add_text("带图标题"));
+        let doc = Docx::new()
+            .add_style(normal_style())
+            .add_style(heading_style())
+            .add_paragraph(heading)
+            .add_paragraph(Paragraph::new().style("Normal").add_run(Run::new().add_text("正文")));
+        {
+            let file = File::create(&path).expect("create docx");
+            doc.pack(file).expect("pack docx");
+        }
+
+        let read = read_content(&path_text).expect("read heading image docx");
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.entries[0].title, "带图标题");
+        assert_eq!(read.entries[0].body, "正文");
+        assert_eq!(read.entries[0].images.len(), 1);
+        assert_eq!(read.entries[0].images[0].offset, 0);
+        assert_eq!(read.media.len(), 1);
         assert!(read.has_images);
 
         let _ = fs::remove_file(path);

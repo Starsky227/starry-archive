@@ -37,7 +37,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 5. **版面渲染**：`renderArchive()` / `renderView()` 及其子过程（见下）。
 6. **时间轴联动**：构造 `Timeline`，`onCursor` 回调里只做 `state.cursor = stamp; renderView()`；反向操作（跳转/缩放/适配/步进）调 `Timeline` 的方法。
 7. **草稿与保存**：见「草稿模型」和「落盘调度」。
-8. **对话框与浮层**：4 个 `<dialog>` 用 `showModal()` / `close()`；7 个 `popover` 用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
+8. **对话框与浮层**：对话框用 `showModal()` / `close()`（新建档案、确认、引用/放置物件、Word 匹配、地图图片、板块头像、图片预览、关于等）；侧栏/标签浮层用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、地图右键菜单 `#map-context-menu`、板块物件菜单 `#map-marker-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
 9. **富文本编辑**：正文与板块备注使用 `editor/rich-text.ts`；每次输入把 DOM 序列化成 `{ text, spans }`，再交给草稿或 `updateSection`。格式工具栏是全局单例，按选区显示。行内引用由 `app.ts` 做事件委托：右键 `[引用]` 打开板块选择器（选中文字会预填搜索；标签按使用板块数降序、同次数按字母排序），`Ctrl+点击` 跳转，双击选中链接文字改名，悬停显示整个板块内容并可图钉固定；预览里的「打开板块」可拖到任意分屏。行内图片按住可拖到正文其他位置（同一 DOM img 移动后重新序列化），双击打开预览；预览视口支持滚轮缩放、拖动平移、双击复位。
 10. **行内标签**：右键正文 → `插入标签` 打开小浮窗，可选「临时」或「待更新」；临时标签在游标晚于写入时间点时自动变待更新。`app.ts` 在侧栏板块行和板块内跳转列表上加橙色圆点，并在当前板块有看不到的待更新标签时显示顶部/底部快速跳转按钮。
 11. **Word 导入导出**：选文件 → 解析（图片 data URL 在应用层转成 WebP）→ （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出；导出前把图片转 PNG 放进 `DocxRun.image`）。
@@ -93,10 +93,11 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 ### 图片与地图模型
 
 - `ImageAsset` = `{ id, data, width, height, name }`，`data` 是 `data:image/...;base64,...`，直接内嵌进 `.stararchive`；`src/media/image.ts` 负责文件选择、`canvas` 缩放和 WebP 编码（条目图长边 2000px，底图 4096px）。
+- 板块头像在 `Section.avatar`（可选）：`{ sourceImageId, x, y, size, data, width, height, name }`，显示用 `data` 是 192×192 WebP 缩略图；`x/y/size` 记录原图裁剪（中心归一化 + 正方形边长占短边比例），便于再次打开时定位原图和裁剪。候选源图片 = 地图底图 + 本板块所有条目所有版本的图片（按 id 去重），不扫侧栏/其它板块。
 - 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。编辑器拖拽图片时移动 DOM 节点后重新序列化，不手工改 spans。
-- 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；地图条目取 `Revision.images[0]`，坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。
+- 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。新板块物件用 `Revision.mapTargetSectionId` 指向目标板块，另有 `Revision.mapRotation`（0~360）、`Revision.mapScale`（0.25~3）、`Revision.mapLayer`（越大越靠上）和 `Revision.mapShowLabel`（缺省 true）；旧图片条目没有 `mapTargetSectionId`，仍按 `images[0]` 显示。
 - `mapSectionCard()` 渲染 `.map-viewport`（固定裁剪）+ `.map-world`（底图像素世界层，`translate/scale`）；标记绝对定位在 world 里。滚轮围绕鼠标缩放、拖拽/WASD 平移、双击复位，状态按 `paneId::sectionId` 存在模块级 `mapViewStates`，不写存档。
-- 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/拖动条目写入冻结时间点。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
+- 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/选中/拖动/旋转/缩放/调图层/标题开关写入冻结时间点。未选中时首次 pointerdown 只选中、不开始拖动。右键空白 →「放置板块物件」复用引用板块弹窗选目标板块；物件悬停预览复用 `linkPreviewHit()`；`Ctrl+Z` 使用 `mapUndoStack` 快照撤销地图物件操作（连续移动同一物件按 key 合并）。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
 - 导出 PNG 用 canvas 按底图自然尺寸重画（标记宽 = 底图宽 × 8%），Tauri 通过 `write_binary_file` 写盘；冻结分屏导出时用 `frozenCursor` 投影。
 
 ## 渲染管线
@@ -141,9 +142,15 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 冻结时间浮窗 `#frozen-time-popover` | `❄ 时间点` 徽标打开；迷你 `Timeline`（默认刻度 ≤90px）调整当前分屏的 `frozenCursor`，右上角 `− / ＋` 缩放，不重复显示时间；renderView 不关闭 |
 | 分屏三角 `.pane__split-handle` | Pointer Events：拖左/下超过 26px 分屏，拖右/上合并；`#pane-split-preview` 预览落点 |
 | 分屏边界 `.pane-split__divider` | 拖动调整两侧比例，双击恢复 1:1，方向键微调；合并时 `.pane.is-merge-target` 显示「即将关闭」浅蓝遮罩 |
-| 地图板块 `.section-card--map` | `.map-viewport` + `.map-world`；滚轮缩放、拖拽/WASD 平移、双击复位；⋮ 菜单导入底图/导出 PNG；拖动标记写位置关键帧 |
+| 地图板块 `.section-card--map` | `.map-viewport` + `.map-world`；滚轮缩放、拖拽/WASD 平移、双击复位；⋮ 菜单导入底图/导出 PNG；右键空白放置板块物件，拖动标记写位置关键帧 |
+| 板块物件 `.map-marker--section` | `.map-marker__object` 单独旋转/缩放，目标头像（无头像用首字），标签不旋转；单击选中，悬停复用 `#link-preview`；拖动/变换期间抑制预览 |
+| 板块物件调整框 `.map-selection` | 选中后挂在 `.map-world`；四角等比例缩放、顶部圆点旋转（Shift/Ctrl 吸附 22.5°）；地图缩放下随 world 缩放，不写存档 |
+| 板块物件菜单 `#map-marker-menu` | 右键物件：选择（附近/重叠的其它物件）、调整图层（顶层/上一层/下一层/底层）、开启/关闭标题显示、删除关键帧、删除；Delete 键=删除版本链 |
+| 地图右键菜单 `#map-context-menu` | 右键地图空白处：放置板块物件…；选中目标后按右键位置 `addEntry` |
+| 地图图片标记 `.map-marker`（旧版） | 兼容旧存档的图片条目（不能新建）；拖动/单击仍用 `#map-entry-dialog` |
 | 地图视口 `.map-viewport` | `mapViewStates` 按 pane + section 保存 `{zoom,x,y}`；最小缩放=复位大小并居中锁定；不写存档 |
 | 行内图片 `.rich-editor__inline-image` | 正文里的原子图片（随文字排版，可拖拽调整位置）；双击 `#image-preview-dialog` 预览（视口滚轮缩放/拖动平移/双击复位），Backspace/Delete 删除 |
+| 板块头像 `.section-card__avatar` | 标题左侧圆形头像；无头像显示板块名首字；点击打开 `#section-avatar-dialog`；不显示在侧栏 |
 | 图片资产 `src/media/image.ts` | 文件选择、缩放、WebP 编码；`pickImageAsset()` / `loadImageElement()`；Word 用 `imageAssetFromDataUrl()` / `imagePngDataUrl()` |
 | 冻结按钮 `.section-card__freeze` | 板块头「跳转」右边的 ❄；冻结把 `frozenCursor` 锁在当前 `state.cursor`，取消冻结立即回到全局游标 |
 
@@ -155,7 +162,9 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.4 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
+| 板块头像 `#section-avatar-dialog` | 候选图片列表 + 正方形裁剪视口（圆形遮罩）；拖动平移、滚轮缩放、双击复位；保存生成 192×192 WebP 并写 `Section.avatar`；可恢复默认 |
+| 地图图片条目 `#map-entry-dialog` | 旧版图片条目的兼容编辑弹窗：标题、换图、移除当前时间点/彻底删除 |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.5 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
@@ -245,8 +254,8 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 ## Word 流程（本层侧）
 
 - **匹配导入**：板块 ⋮ → 用 Word 匹配导入… → 解析 Word → 弹出 `#match-dialog`：左侧当前时间点可见条目、右侧 Word 条目；`autoMatchTitles()` 先精确后相似自动连接，用户可点击两栏手动连接/解除，也可用两侧「＋ 空条目」加槽位（左=新建条目，右=保持不变）→ 确认框写明更新/新建/保持/未连接条数 → 先确保有保存路径、`flush()` 并备份 `<存档路径>.bak` → 应用前在浏览器里把 Word 图片转成 WebP 资产、生成零宽 image span → `applyMatchedImport()`：已有条目 `saveRevision`（entry id 不变，spans/images 一并写入），新槽位 `addEntry`；**不调用 `removeEntryAt`**。
-- **新建板块导入**：＋ 板块 → 从 Word 导入为新板块 → 文件名作板块名、前言作备注、条目写在当前时间点（带行内图片）；缺 Heading 1、含表格或前言含图片时额外确认，前言图片会跳过。
-- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的内容不包含这些草稿」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；正文图片按原位置写成 inline 图片（前端先用 `imagePngDataUrl()` 转 PNG），超宽图片按正文宽度缩放；首个标题前/板块备注图片、地图图片不导出。
+- **新建板块导入**：＋ 板块 → 从 Word 导入为新板块 → 文件名作板块名、前言作备注、条目写在当前时间点（带行内图片）；Heading 1 标题行里的图片会由 Rust 侧挪到该条目正文开头；缺 Heading 1、含表格或前言含图片时额外确认，前言图片会跳过。
+- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的内容不包含这些草稿」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；正文图片按原位置写成 inline 图片（前端先用 `imagePngDataUrl()` 转 PNG），超宽图片按正文宽度缩放；首个标题前/板块备注图片、地图物件/图片不导出。
 
 ## 待办
 

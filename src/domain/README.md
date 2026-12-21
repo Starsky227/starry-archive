@@ -22,9 +22,9 @@
 | `ArchiveMeta` | `id / name / units / pinnedTags / tagPool / createdAt / updatedAt` | `createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
 | `ImageAsset` | `{ id, data, width, height, name }` | 图片以 data URL 内嵌（单文件存档）；`width`/`height` 是像素尺寸 |
 | `MapPosition` | `{ x, y }` | 地图归一化坐标，0~1，`{0,0}` 左上、`{1,1}` 右下 |
-| `Section` | `{ id, name, tags, note, kind?, map?, updatedAt?, noteSpans? }` | `kind` 缺省是文字板块；`kind:"map"` 时 `map.background` 是静态底图。`updatedAt` 用于侧栏倒序；**板块本身不参与时间旅行** |
+| `Section` | `{ id, name, tags, note, kind?, map?, updatedAt?, noteSpans?, avatar? }` | `kind` 缺省是文字板块；`kind:"map"` 时 `map.background` 是静态底图。`updatedAt` 用于侧栏倒序；`avatar` 是板块级圆形头像（`sourceImageId + 裁剪坐标 + 192×192 WebP data`），**不参与时间旅行** |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
-| `Revision` | `{ id, stamp, at, title, body, spans?, images?, mapPos?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记；`images` 是条目图片（文字板块用 `spans[].imageId` 内联在正文里，地图取第一张），`mapPos` 是地图位置 |
+| `Revision` | `{ id, stamp, at, title, body, spans?, images?, mapPos?, mapTargetSectionId?, mapRotation?, mapScale?, mapLayer?, mapShowLabel?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记；`images` 是条目图片（文字板块用 `spans[].imageId` 内联在正文里，旧版地图取第一张），`mapPos` 是地图位置；`mapTargetSectionId` 有值时是地图上的板块物件，`mapRotation`（0~360°）/`mapScale`（0.25~3）是物件的旋转/缩放，`mapLayer`（越大越靠上）是图层，`mapShowLabel` 控制下方标题是否显示（缺省 true） |
 | `ArchiveDoc` | `{ version: 4, meta, sections, entries }` | 一份档案一个 JSON；v2/v3 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
 
 模型里有两个**有序数组**，语义不同，改动时别混：
@@ -131,9 +131,9 @@
 | 函数 | 语义 |
 | --- | --- |
 | `addSection(doc, {name, tags, note, noteSpans?, kind?, map?})` | 追加板块；文字板块缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；`kind:"map"` 时名为「新地图」并带 `map.background`；标签并入池；`noteSpans` 会按备注长度归一 |
-| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式/地图底图，并更新 `Section.updatedAt`；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
+| `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式/地图底图/头像，并更新 `Section.updatedAt`；`patch.avatar = null` 恢复默认头像；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
-| `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/全部条目的全部版本深拷贝并换新 id；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
+| `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/头像/全部条目的全部版本深拷贝并换新 id；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
 | `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位；同时更新板块 `updatedAt` |
 
 `addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
@@ -142,10 +142,10 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addEntry(doc, sectionId, stamp, {title, body, spans?, images?, mapPos?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`spans` 按 `body` 长度归一，图片/位置按输入保存 |
-| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`images`/`mapPos` 不传时继承该时间点可见的上一版（Word 导入用），传 `[]` 才是清空 |
+| `addEntry(doc, sectionId, stamp, {title, body, spans?, images?, mapPos?, mapTargetSectionId?, mapRotation?, mapScale?, mapLayer?, mapShowLabel?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`spans` 按 `body` 长度归一，图片/位置按输入保存；`mapTargetSectionId` 用于地图板块物件 |
+| `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`images`/`mapPos`/`mapTargetSectionId`/`mapRotation`/`mapScale`/`mapLayer`/`mapShowLabel` 不传时继承该时间点可见的上一版（Word 导入用），传 `[]` 才是清空图片 |
 | `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body/spans，因此能原样找回 |
-| `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式） |
+| `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式，并保留地图目标/位置/旋转/缩放/图层/标题显示状态） |
 | `deleteRevisionAt(doc, entryId, stamp)` | 只删一个 stamp 的关键帧；删空则整个条目消失 |
 | `deleteEntryForever(doc, entryId)` | 彻底删除条目的全部版本（不可找回，UI 会二次确认） |
 | `applyMatchedImport(doc, sectionId, stamp, plan)` | Word 匹配导入的落点：`note?` 更新备注、`updates` 逐条 `saveRevision`（entry id 不变）、`additions` 逐条 `addEntry`；**从不删/隐藏条目** |
@@ -164,11 +164,13 @@
 
 - `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段；写入 `version: 3`。
 - `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
-  - 必须是 JSON 对象且 `version` 是 2 或 3、`meta.id` 是字符串，否则返回 `null`；v2 读入后统一升级为 v3；
+  - 必须是 JSON 对象且 `version` 是 2、3 或 4、`meta.id` 是字符串，否则返回 `null`；v2/v3 读入后统一升级为 v4；
   - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
   - 旧的 `folders`/`section.folderId` 字段直接忽略（文件夹功能已移除），不影响旧 v2/v3 存档读入；
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
   - `spans` / `noteSpans` 缺失或损坏时按 `normalizeSpans()` 裁剪；空数组不写回对象（保持旧存档的干净形状）；
+  - `section.avatar` 仅在 `data` 为 `data:image/` 且宽高有效时保留；`x/y` 夹到 0~1、`size` 夹到 0.05~1，`sourceImageId` 缺失时置空；损坏则丢弃头像，不拒绝整份存档；
+  - `revision.mapRotation` 夹到 0~360、`revision.mapScale` 夹到 0.25~3、`revision.mapLayer` 取 >=0 的整数；非法则忽略（投影默认 0/1/0）；`mapShowLabel` 必须是布尔值才保留（投影默认 true）；`mapTargetSectionId` 必须是字符串且非空；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
   - 旧存档里的未知字段（例如更旧版本的 `section.tags`）被静默忽略；`kind` 不是 `"map"` 一律按文字板块处理。
 
@@ -185,14 +187,14 @@ npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
 | `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、备注/正文格式随版本保留、临时标签转待更新、直接待更新标签、Word 匹配导入写新关键帧且不删条目、复制板块保留全部版本并深拷贝、参考存档往返（`STARRY_REFERENCE_ARCHIVE`） |
 | `match.test.ts` | 标题归一化（NFKC/空白/大小写）、包含关系、相似度阈值、精确优先、1:1 与重名 |
 | `version.test.ts` | 版本号按数字比较、前缀/后缀/无效段 |
-| `serialize.test.ts` | 序列化往返一致、v2/v3→v4 迁移、格式/引用/标签区间往返、图片/地图底图/坐标往返、图片继承与清空、隐藏/找回保留图片、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错 |
+| `serialize.test.ts` | 序列化往返一致、v2/v3→v4 迁移、格式/引用/标签区间往返、图片/地图底图/坐标/板块物件（目标/旋转/缩放/图层/标题显示）往返、图片继承与清空、隐藏/找回保留地图字段、旧字段忽略、标签池回填、损坏存档拒绝、缺字段容错 |
 
 ## 待办
 
 领域层相关的待办（完整清单见 [`../../TODO.md`](../../TODO.md)）：
 
 - [ ] 撤销 / 重做：改写函数已是纯函数，还缺一层命令栈与快照策略。
-- [ ] 富文本继续扩展：字号、颜色、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。地图目前只有静态底图 + 图片坐标，缩放/平移/区域待做。
+- [ ] 富文本继续扩展：字号、颜色、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。地图目前有静态底图 + 板块物件（目标/位置/旋转/缩放），区域/图层待做。
 - [ ] Word 列表编号：导入时把自动编号固化成正文文本（属于 `docx.rs`，但会影响条目正文的表示）。
 - [ ] 更细的校验错误反馈：现在只有「整份拒绝 / 给默认值」两档，没有逐字段错误说明。
 

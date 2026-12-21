@@ -28,6 +28,14 @@ export interface ProjectedEntry {
   images: ImageAsset[];
   /** 地图板块的归一化坐标；普通条目没有。 */
   mapPos?: MapPosition;
+  /** 地图板块物件指向的板块 id；旧版图片条目没有。 */
+  mapTargetSectionId?: string;
+  /** 地图板块物件的旋转/缩放/图层；普通条目固定为 0 / 1 / 0。 */
+  mapRotation: number;
+  mapScale: number;
+  mapLayer: number;
+  /** 地图板块物件下方是否显示标题；旧图片条目也按 true 处理。 */
+  mapShowLabel: boolean;
   revisionId: string;
   /** 当前生效版本的 stamp。 */
   stamp: Stamp;
@@ -93,6 +101,13 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
       spans: revision.spans ?? [],
       images: revision.images ?? [],
       ...(revision.mapPos ? { mapPos: { ...revision.mapPos } } : {}),
+      ...(revision.mapTargetSectionId
+        ? { mapTargetSectionId: revision.mapTargetSectionId }
+        : {}),
+      mapRotation: revision.mapRotation ?? 0,
+      mapScale: revision.mapScale ?? 1,
+      mapLayer: revision.mapLayer ?? 0,
+      mapShowLabel: revision.mapShowLabel ?? true,
       revisionId: revision.id,
       stamp: revision.stamp,
       firstStamp: first ? first.stamp : revision.stamp,

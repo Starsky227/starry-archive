@@ -7,6 +7,7 @@ import type {
   MapPosition,
   Revision,
   Section,
+  SectionAvatar,
   SectionMap,
   Stamp,
   TextSpan,
@@ -30,6 +31,21 @@ function normalizeMapPosition(pos: MapPosition): MapPosition {
     x: Math.min(1, Math.max(0, pos.x)),
     y: Math.min(1, Math.max(0, pos.y)),
   };
+}
+
+function normalizeMapRotation(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(360, Math.max(0, Math.round(value * 10) / 10));
+}
+
+function normalizeMapScale(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(3, Math.max(0.25, Math.round(value * 100) / 100));
+}
+
+function normalizeMapLayer(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.round(value));
 }
 
 function cloneMap(map: SectionMap | undefined, background?: ImageAsset | null): SectionMap {
@@ -143,10 +159,17 @@ export function addSection(
   });
 }
 
+export type SectionPatch = Partial<
+  Pick<Section, "name" | "tags" | "note" | "noteSpans" | "map">
+> & {
+  /** `null` 表示恢复默认头像（没有图片）。 */
+  avatar?: SectionAvatar | null;
+};
+
 export function updateSection(
   doc: ArchiveDoc,
   sectionId: string,
-  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans" | "map">>,
+  patch: SectionPatch,
 ): ArchiveDoc {
   const meta = patch.tags
     ? { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, patch.tags) }
@@ -157,7 +180,10 @@ export function updateSection(
     sections: doc.sections.map((section) => {
       if (section.id !== sectionId) return section;
 
-      const next: Section = { ...section, ...patch, updatedAt: Date.now() };
+      const { avatar, ...rest } = patch;
+      const next: Section = { ...section, ...rest, updatedAt: Date.now() };
+      if (avatar === null) delete next.avatar;
+      else if (avatar !== undefined) next.avatar = { ...avatar };
       if (patch.map !== undefined) {
         next.map = cloneMap(patch.map);
         next.kind = "map";
@@ -217,6 +243,7 @@ export function duplicateSection(
     copy.kind = "map";
     copy.map = cloneMap(source.map);
   }
+  if (source.avatar) copy.avatar = { ...source.avatar };
   const noteSpans = cloneSpans(source.noteSpans);
   if (noteSpans) copy.noteSpans = noteSpans;
 
@@ -345,6 +372,16 @@ export interface RevisionInput {
   images?: ImageAsset[];
   /** 地图上的位置；`undefined` 表示沿用已有版本。 */
   mapPos?: MapPosition;
+  /** 地图板块物件指向的板块 id；`undefined` 表示沿用已有版本。 */
+  mapTargetSectionId?: string;
+  /** 地图板块物件旋转角度；`undefined` 表示沿用已有版本。 */
+  mapRotation?: number;
+  /** 地图板块物件缩放倍数；`undefined` 表示沿用已有版本。 */
+  mapScale?: number;
+  /** 地图板块物件图层；`undefined` 表示沿用已有版本。 */
+  mapLayer?: number;
+  /** 地图板块物件是否显示标题；`undefined` 表示沿用已有版本。 */
+  mapShowLabel?: boolean;
 }
 
 /** 新建条目，并在指定时间点写入第一个版本。 */
@@ -367,6 +404,13 @@ export function addEntry(
   const images = cloneImages(input.images);
   if (images) revision.images = images;
   if (input.mapPos) revision.mapPos = normalizeMapPosition(input.mapPos);
+  if (input.mapTargetSectionId) revision.mapTargetSectionId = input.mapTargetSectionId;
+  if (input.mapRotation !== undefined) {
+    revision.mapRotation = normalizeMapRotation(input.mapRotation);
+  }
+  if (input.mapScale !== undefined) revision.mapScale = normalizeMapScale(input.mapScale);
+  if (input.mapLayer !== undefined) revision.mapLayer = normalizeMapLayer(input.mapLayer);
+  if (input.mapShowLabel !== undefined) revision.mapShowLabel = input.mapShowLabel;
 
   const entry: Entry = {
     id: newId("ent"),
@@ -433,6 +477,23 @@ export function saveRevision(
       if (images) next.images = images;
       if (input.mapPos !== undefined) next.mapPos = normalizeMapPosition(input.mapPos);
       else if (inherited?.mapPos) next.mapPos = { ...inherited.mapPos };
+      if (input.mapTargetSectionId !== undefined) {
+        if (input.mapTargetSectionId) next.mapTargetSectionId = input.mapTargetSectionId;
+        else delete next.mapTargetSectionId;
+      } else if (inherited?.mapTargetSectionId) {
+        next.mapTargetSectionId = inherited.mapTargetSectionId;
+      }
+      if (input.mapRotation !== undefined) {
+        next.mapRotation = normalizeMapRotation(input.mapRotation);
+      } else if (inherited?.mapRotation !== undefined) {
+        next.mapRotation = inherited.mapRotation;
+      }
+      if (input.mapScale !== undefined) next.mapScale = normalizeMapScale(input.mapScale);
+      else if (inherited?.mapScale !== undefined) next.mapScale = inherited.mapScale;
+      if (input.mapLayer !== undefined) next.mapLayer = normalizeMapLayer(input.mapLayer);
+      else if (inherited?.mapLayer !== undefined) next.mapLayer = inherited.mapLayer;
+      if (input.mapShowLabel !== undefined) next.mapShowLabel = input.mapShowLabel;
+      else if (inherited?.mapShowLabel !== undefined) next.mapShowLabel = inherited.mapShowLabel;
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -526,6 +587,11 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
       const images = cloneImages(source?.images);
       if (images) next.images = images;
       if (source?.mapPos) next.mapPos = { ...source.mapPos };
+      if (source?.mapTargetSectionId) next.mapTargetSectionId = source.mapTargetSectionId;
+      if (source?.mapRotation !== undefined) next.mapRotation = source.mapRotation;
+      if (source?.mapScale !== undefined) next.mapScale = source.mapScale;
+      if (source?.mapLayer !== undefined) next.mapLayer = source.mapLayer;
+      if (source?.mapShowLabel !== undefined) next.mapShowLabel = source.mapShowLabel;
 
       if (existing >= 0) revisions[existing] = next;
       else revisions.push(next);
@@ -603,6 +669,11 @@ export function restoreEntryAt(
     spans: source.spans,
     images: source.images,
     mapPos: source.mapPos,
+    mapTargetSectionId: source.mapTargetSectionId,
+    mapRotation: source.mapRotation,
+    mapScale: source.mapScale,
+    mapLayer: source.mapLayer,
+    mapShowLabel: source.mapShowLabel,
   });
 }
 

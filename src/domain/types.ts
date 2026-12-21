@@ -44,6 +44,22 @@ export interface SectionMap {
   background: ImageAsset | null;
 }
 
+/** 板块头像：显示用的小方形缩略图 + 来源图片/裁剪信息（便于之后重新调整）。 */
+export interface SectionAvatar {
+  /** 来源图片在板块条目版本或地图底图里的 ImageAsset.id；仅用于再次编辑定位。 */
+  sourceImageId: string;
+  /** 裁剪中心在原图里的归一化位置（0~1）。 */
+  x: number;
+  y: number;
+  /** 裁剪正方形边长占原图短边的比例（0.05~1）。 */
+  size: number;
+  /** 实际显示用的方形缩略图（通常是 WebP data URL）。 */
+  data: string;
+  width: number;
+  height: number;
+  name: string;
+}
+
 export interface TextSpan {
   start: number;
   end: number;
@@ -97,6 +113,8 @@ export interface Section {
   updatedAt?: number;
   /** 板块备注里的行内格式；为空时省略。 */
   noteSpans?: TextSpan[];
+  /** 板块头像；不参与时间旅行，也不显示在侧栏列表。 */
+  avatar?: SectionAvatar;
 }
 
 /** 条目的一次写入，在时间轴的某个点上生效。 */
@@ -113,6 +131,16 @@ export interface Revision {
   images?: ImageAsset[];
   /** 地图板块里的归一化位置；普通条目没有这个字段。 */
   mapPos?: MapPosition;
+  /** 地图板块物件指向的板块 id；有值时是板块物件，没有时按旧版图片条目处理。 */
+  mapTargetSectionId?: string;
+  /** 地图板块物件的旋转角度（0~360，顺时针，默认 0）。 */
+  mapRotation?: number;
+  /** 地图板块物件的缩放倍数（0.25~3，默认 1）。 */
+  mapScale?: number;
+  /** 地图板块物件的图层顺序；数字越大越靠上，默认 0。 */
+  mapLayer?: number;
+  /** 地图板块物件下方是否显示标题；缺省 true。 */
+  mapShowLabel?: boolean;
   /** 该时间点起条目被移除。 */
   removed: boolean;
 }

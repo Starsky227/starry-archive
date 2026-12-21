@@ -288,6 +288,33 @@
     <!-- ========== 右键菜单 ========== -->
     <div id="context-menu" class="context-menu" role="menu" aria-label="文本操作" hidden></div>
     <div id="section-context-menu" class="context-menu" role="menu" aria-label="板块操作" hidden></div>
+    <div id="map-context-menu" class="context-menu" role="menu" aria-label="地图操作" hidden>
+      <button id="map-context-place" type="button">放置板块物件…</button>
+    </div>
+    <div id="map-marker-menu" class="context-menu map-marker-menu" role="menu" aria-label="板块物件操作" hidden>
+      <div id="map-marker-menu-title" class="map-marker-menu__title"></div>
+      <div class="map-marker-menu__item has-submenu">
+        <button type="button" class="map-marker-menu__toggle" aria-haspopup="menu">
+          选择<span class="map-marker-menu__caret" aria-hidden="true">▸</span>
+        </button>
+        <div id="map-marker-select-submenu" class="context-submenu map-marker-menu__submenu" role="menu" aria-label="附近的板块物件"></div>
+      </div>
+      <div class="map-marker-menu__item has-submenu">
+        <button type="button" class="map-marker-menu__toggle" aria-haspopup="menu">
+          调整图层<span class="map-marker-menu__caret" aria-hidden="true">▸</span>
+        </button>
+        <div id="map-marker-layer-submenu" class="context-submenu map-marker-menu__submenu" role="menu" aria-label="调整图层">
+          <button type="button" data-marker-layer="top">上升到顶层</button>
+          <button type="button" data-marker-layer="up">上升一层</button>
+          <button type="button" data-marker-layer="down">下降一层</button>
+          <button type="button" data-marker-layer="bottom">下降到底层</button>
+        </div>
+      </div>
+      <button id="map-marker-toggle-label" type="button" data-marker-action="toggle-label">关闭标题显示</button>
+      <div class="context-menu__sep"></div>
+      <button id="map-marker-delete-keyframe" type="button" data-marker-action="delete-keyframe">删除关键帧</button>
+      <button id="map-marker-delete" type="button" class="is-danger" data-marker-action="delete">删除</button>
+    </div>
 
     <!-- ========== 引用板块选择 ========== -->
     <dialog id="link-dialog" class="dialog dialog--wide">
@@ -461,6 +488,30 @@
           <button id="map-entry-cancel" class="btn" type="button">取消</button>
           <button id="map-entry-save" class="btn btn--primary" type="button">保存</button>
         </div>
+      </div>
+    </dialog>
+
+    <!-- ========== 板块头像 ========== -->
+    <dialog id="section-avatar-dialog" class="dialog section-avatar-dialog">
+      <h2 id="section-avatar-title" class="dialog__title">板块头像</h2>
+      <p class="dialog__text">从板块里的图片中选择一张，拖动图片或滚轮缩放，圈出要作为头像的部分。</p>
+      <div class="avatar-editor">
+        <div class="avatar-editor__sources">
+          <div id="avatar-source-list" class="avatar-source-list"></div>
+          <button id="avatar-clear" class="btn" type="button">恢复默认头像</button>
+        </div>
+        <div class="avatar-editor__crop">
+          <div id="avatar-crop-viewport" class="avatar-crop">
+            <img id="avatar-crop-img" alt="" />
+            <div class="avatar-crop__ring"></div>
+          </div>
+          <p id="avatar-crop-hint" class="avatar-crop__hint"></p>
+        </div>
+      </div>
+      <div class="dialog__actions">
+        <div class="spacer"></div>
+        <button id="avatar-dialog-cancel" class="btn" type="button">取消</button>
+        <button id="avatar-dialog-save" class="btn btn--primary" type="button">保存头像</button>
       </div>
     </dialog>
 

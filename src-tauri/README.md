@@ -70,6 +70,7 @@
 - **Heading 1 判定**：段落 `outline_lvl == 0`，或样式名（小写去空格）是 `heading1` / `heading 1` / `标题1` / `标题 1` / `h1` / `1`。
 - 一个 Heading 1 开一个条目，其后段落（含 Heading 2 以下、列表、空行）按行拼进 `body`；`join_lines` 只裁首尾空行，保留中间空行。
 - 正文里的 DrawingML 图片按段落顺序记录为 `{ offset, mediaId }`；`offset` 按 UTF-16 码元计，和前端 `TextSpan` 对齐。`docx.images` 的 PNG 预览优先作为图片数据，返回顶层去重后的 `media` 数组。没有文字的图片段落也会保留。
+- Heading 1 标题行里的图片不进入标题：标题段只取文字，图片按原顺序暂存到该条目正文开头（偏移 0）；若条目没有正文，就作为条目正文里的图片。
 - 首个 Heading 1 之前的文字进 `preface`，前端写进板块备注；该区域的图片返回 `prefaceImages`，因备注没有图片容器，前端提示跳过。
 - 没有 Heading 1 时 `entries` 为空、`preface` 是全文 —— 前端把整篇写进板块内容区。
 - 只处理段落文字和行内图片：表格、页眉页脚、脚注、批注、修订、编号、字体格式仍忽略，但会把 `hasTables` / `hasImages` 报给前端用于提示。漂浮图片也按行内位置处理。

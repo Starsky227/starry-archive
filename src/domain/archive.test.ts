@@ -501,6 +501,36 @@ test("复制板块：新 id、全部版本保留、条目紧随原板块", () =>
   assert.equal(duplicateSection(doc, "sec-missing").sectionId, null);
 });
 
+test("板块头像是可选字段：读写、复制和恢复默认", () => {
+  const { doc, section1 } = sampleDoc();
+  const avatar = {
+    sourceImageId: "img-source",
+    x: 0.4,
+    y: 0.6,
+    size: 0.5,
+    data: "data:image/webp;base64,AAAA",
+    width: 192,
+    height: 192,
+    name: "source.png",
+  };
+  const withAvatar = updateSection(doc, section1, { avatar });
+  const parsed = parseArchive(serializeArchive(withAvatar));
+  assert.ok(parsed);
+  assert.deepEqual(parsed.sections.find((section) => section.id === section1)?.avatar, avatar);
+
+  const duplicated = duplicateSection(withAvatar, section1);
+  assert.ok(duplicated.sectionId);
+  const copy = duplicated.doc.sections.find((section) => section.id === duplicated.sectionId);
+  assert.deepEqual(copy?.avatar, avatar);
+  assert.notEqual(copy?.avatar, parsed.sections.find((section) => section.id === section1)?.avatar);
+
+  const cleared = updateSection(withAvatar, section1, { avatar: null });
+  assert.equal(
+    cleared.sections.find((section) => section.id === section1)?.avatar,
+    undefined,
+  );
+});
+
 test("参考存档（环境变量 STARRY_REFERENCE_ARCHIVE）仍能读出并往返", () => {
   const path = process.env.STARRY_REFERENCE_ARCHIVE ?? "";
   if (!path || !existsSync(path)) return; // 没提供参考存档时跳过（和 Word 参考文档同样的做法）

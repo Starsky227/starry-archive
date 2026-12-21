@@ -35,6 +35,7 @@ import {
   saveRevision,
   togglePinnedTag,
   updateSection,
+  type SectionPatch,
 } from "./domain/mutations.ts";
 import {
   collectTags,
@@ -68,6 +69,7 @@ import type {
   ImageAsset,
   MapPosition,
   Section,
+  SectionAvatar,
   Stamp,
   TextSpan,
   TimeUnit,
@@ -177,6 +179,24 @@ const mapEntryRemoveBtn = must<HTMLButtonElement>("#map-entry-remove");
 const mapEntryDeleteBtn = must<HTMLButtonElement>("#map-entry-delete");
 const mapEntryCancelBtn = must<HTMLButtonElement>("#map-entry-cancel");
 const mapEntrySaveBtn = must<HTMLButtonElement>("#map-entry-save");
+const mapContextMenu = must<HTMLElement>("#map-context-menu");
+const mapContextPlaceBtn = must<HTMLButtonElement>("#map-context-place");
+const mapMarkerMenu = must<HTMLElement>("#map-marker-menu");
+const mapMarkerMenuTitle = must<HTMLElement>("#map-marker-menu-title");
+const mapMarkerSelectSubmenu = must<HTMLElement>("#map-marker-select-submenu");
+const mapMarkerLayerSubmenu = must<HTMLElement>("#map-marker-layer-submenu");
+const mapMarkerToggleLabelBtn = must<HTMLButtonElement>("#map-marker-toggle-label");
+const mapMarkerDeleteKeyframeBtn = must<HTMLButtonElement>("#map-marker-delete-keyframe");
+const sectionAvatarDialog = must<HTMLDialogElement>("#section-avatar-dialog");
+const sectionAvatarTitle = must<HTMLElement>("#section-avatar-title");
+const avatarSourceList = must<HTMLElement>("#avatar-source-list");
+const avatarCropViewport = must<HTMLElement>("#avatar-crop-viewport");
+const avatarCropImg = must<HTMLImageElement>("#avatar-crop-img");
+const avatarCropHint = must<HTMLElement>("#avatar-crop-hint");
+const avatarClearBtn = must<HTMLButtonElement>("#avatar-clear");
+const avatarDialogCancel = must<HTMLButtonElement>("#avatar-dialog-cancel");
+const avatarDialogSave = must<HTMLButtonElement>("#avatar-dialog-save");
+
 const imagePreviewDialog = must<HTMLDialogElement>("#image-preview-dialog");
 const imagePreviewViewport = must<HTMLElement>("#image-preview-viewport");
 const imagePreviewImg = must<HTMLImageElement>("#image-preview-img");
@@ -284,6 +304,13 @@ interface MapEntryEditState {
   mapPos: MapPosition;
 }
 
+/** 地图上的「板块物件」选中状态（只活在本次界面，不写存档）。 */
+interface MapSelection {
+  paneId: string;
+  sectionId: string;
+  entryId: string;
+}
+
 /** 地图标记的显示宽度 = 底图宽度的 8%，导出 PNG 也用同一比例。 */
 const MAP_MARKER_RATIO = 0.08;
 /** 复位（fit）时四周留 4% 边距；这也是地图允许的最小缩放。 */
@@ -306,6 +333,17 @@ interface LinkPickerState extends LinkSelection {
   mode: "insert" | "change";
   currentSectionId: string | null;
 }
+
+/** 从地图右键「放置板块物件」复用的板块选择弹窗。 */
+interface MapPlacePickerState {
+  mode: "map-place";
+  ownerSectionId: string;
+  at: Stamp;
+  x: number;
+  y: number;
+}
+
+type AnyLinkPickerState = LinkPickerState | MapPlacePickerState;
 
 interface LinkPreviewState {
   sectionId: string;
@@ -448,7 +486,7 @@ interface State {
   /** 地图图片条目的编辑弹窗。 */
   mapEntry: MapEntryEditState | null;
   /** 正在等待选择板块的引用操作。 */
-  linkPicker: LinkPickerState | null;
+  linkPicker: AnyLinkPickerState | null;
   /** 引用板块弹窗里的标签筛选（局部状态，不改侧栏筛选）。 */
   linkPickerTags: string[];
   /** 当前悬停/固定的板块浮窗。 */
@@ -1158,6 +1196,10 @@ async function openDocument(doc: ArchiveDoc, docPath: string | null): Promise<vo
   state.textMenu = null;
   state.cursor = initialCursor(doc);
 
+  clearMapSelection();
+  clearMapUndoHistory();
+  closeMapContextMenu();
+  closeMapMarkerMenu();
   draggingSectionId = null;
   document.body.classList.remove("is-section-dragging");
   boardEl.classList.remove("is-section-drop-target");
@@ -1240,6 +1282,8 @@ function renderView(): void {
   closeSectionTagPicker();
   closeSectionMenu();
   closeNewSectionMenu();
+  closeMapContextMenu();
+  closeMapMarkerMenu();
   closeEntryJump();
   closeEntryMenu();
   closeEntryPicker();
@@ -1257,6 +1301,7 @@ function renderView(): void {
   refreshPendingJump();
 
   restorePaneScrolls();
+  applyMapSelection();
 }
 
 function renderHeader(doc: ArchiveDoc): void {
@@ -1588,6 +1633,363 @@ function openSectionContextMenu(sectionId: string, x: number, y: number): void {
 
   sectionContextMenu.style.left = `${Math.round(left)}px`;
   sectionContextMenu.style.top = `${Math.round(top)}px`;
+}
+
+interface MapContextTarget {
+  sectionId: string;
+  at: Stamp;
+  x: number;
+  y: number;
+}
+
+let mapContextTarget: MapContextTarget | null = null;
+
+interface MapMarkerMenuTarget {
+  paneId: string;
+  sectionId: string;
+  entryId: string;
+  at: Stamp;
+  x: number;
+  y: number;
+  targetName: string;
+}
+
+let mapMarkerMenuTarget: MapMarkerMenuTarget | null = null;
+
+function closeMapContextMenu(): void {
+  mapContextMenu.hidden = true;
+  mapContextTarget = null;
+}
+
+function openMapContextMenu(
+  target: MapContextTarget,
+  x: number,
+  y: number,
+): void {
+  closeMapMarkerMenu();
+  mapContextTarget = target;
+  mapContextMenu.hidden = false;
+
+  const width = mapContextMenu.offsetWidth;
+  const height = mapContextMenu.offsetHeight;
+  const margin = 8;
+  let left = x;
+  let top = y;
+  if (left + width > window.innerWidth - margin) left = window.innerWidth - width - margin;
+  if (top + height > window.innerHeight - margin) top = y - height;
+  left = Math.max(margin, left);
+  top = Math.max(margin, top);
+  mapContextMenu.style.left = `${Math.round(left)}px`;
+  mapContextMenu.style.top = `${Math.round(top)}px`;
+}
+
+function closeMapMarkerMenu(): void {
+  mapMarkerMenu.hidden = true;
+  mapMarkerMenuTarget = null;
+  mapMarkerMenu.classList.remove("map-marker-menu--submenu-left");
+  for (const item of mapMarkerMenu.querySelectorAll<HTMLElement>(
+    ".map-marker-menu__item.is-open",
+  )) {
+    item.classList.remove("is-open");
+  }
+}
+
+function orderedMapObjectEntries(sectionId: string, at: Stamp): ProjectedEntry[] {
+  const doc = state.doc;
+  if (!doc) return [];
+  const projected = projectSections(doc, at).find(
+    (item) => item.section.id === sectionId,
+  );
+  if (!projected) return [];
+  return projected.entries
+    .map((entry, index) => ({ entry, index }))
+    .filter((item) => item.entry.mapTargetSectionId)
+    .sort(
+      (a, b) =>
+        (a.entry.mapLayer ?? 0) - (b.entry.mapLayer ?? 0) || a.index - b.index,
+    )
+    .map((item) => item.entry);
+}
+
+function renderMapMarkerSelectSubmenu(target: MapMarkerMenuTarget): void {
+  mapMarkerSelectSubmenu.replaceChildren();
+  const card = document.getElementById(
+    `section-${target.paneId}-${target.sectionId}`,
+  );
+  if (!card) {
+    const empty = document.createElement("div");
+    empty.className = "map-marker-menu__empty";
+    empty.textContent = "附近没有其它板块物件";
+    mapMarkerSelectSubmenu.append(empty);
+    return;
+  }
+
+  const markers = [...card.querySelectorAll<HTMLElement>(".map-marker--section")];
+  const targetMarker = markers.find((marker) => marker.dataset.entryId === target.entryId);
+  const targetRect = targetMarker
+    ?.querySelector<HTMLElement>(".map-marker__object")
+    ?.getBoundingClientRect();
+  const radius = Math.max(120, (targetRect?.width ?? 60) * 0.85);
+
+  const candidates = markers
+    .filter((marker) => marker.dataset.entryId !== target.entryId)
+    .map((marker) => {
+      const rect = marker
+        .querySelector<HTMLElement>(".map-marker__object")
+        ?.getBoundingClientRect();
+      const centerX = (rect?.left ?? 0) + (rect?.width ?? 0) / 2;
+      const centerY = (rect?.top ?? 0) + (rect?.height ?? 0) / 2;
+      return {
+        marker,
+        distance: Math.hypot(centerX - target.x, centerY - target.y),
+        threshold: Math.max(radius, (rect?.width ?? 60) * 0.8),
+      };
+    })
+    .filter((item) => item.distance <= item.threshold)
+    .sort((a, b) => a.distance - b.distance);
+
+  if (candidates.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "map-marker-menu__empty";
+    empty.textContent = "附近没有其它板块物件";
+    mapMarkerSelectSubmenu.append(empty);
+    return;
+  }
+
+  for (const { marker } of candidates) {
+    const entryId = marker.dataset.entryId;
+    if (!entryId) continue;
+    const targetSection = state.doc?.sections.find(
+      (section) => section.id === marker.dataset.targetSectionId,
+    );
+    const name =
+      targetSection?.name.trim() ||
+      marker.querySelector<HTMLElement>(".map-marker__label")?.textContent ||
+      "板块物件";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "map-marker-menu__candidate";
+    button.role = "menuitem";
+    button.title = `选择《${name}》`;
+
+    const avatar = document.createElement("span");
+    avatar.className = "map-marker-menu__candidate-avatar";
+    if (targetSection?.avatar) {
+      const image = document.createElement("img");
+      image.src = targetSection.avatar.data;
+      image.alt = "";
+      image.draggable = false;
+      avatar.append(image);
+    } else {
+      avatar.textContent = targetSection ? sectionAvatarInitial(targetSection.name) : "?";
+    }
+
+    const label = document.createElement("span");
+    label.className = "map-marker-menu__candidate-name";
+    label.textContent = name;
+    button.append(avatar, label);
+    button.addEventListener("click", () => {
+      setMapSelection(target.paneId, target.sectionId, entryId);
+      closeMapMarkerMenu();
+      document
+        .getElementById(`section-${target.paneId}-${target.sectionId}`)
+        ?.querySelector<HTMLElement>(".map-viewport")
+        ?.focus({ preventScroll: true });
+    });
+    mapMarkerSelectSubmenu.append(button);
+  }
+}
+
+function setMapMarkerLayerMenuState(target: MapMarkerMenuTarget): void {
+  const ordered = orderedMapObjectEntries(target.sectionId, target.at);
+  const index = ordered.findIndex((entry) => entry.entryId === target.entryId);
+  const canUp = index >= 0 && index < ordered.length - 1;
+  const canDown = index > 0;
+
+  for (const button of mapMarkerLayerSubmenu.querySelectorAll<HTMLButtonElement>(
+    "[data-marker-layer]",
+  )) {
+    const action = button.dataset.markerLayer;
+    button.disabled = action === "up" || action === "top" ? !canUp : !canDown;
+  }
+}
+
+function openMapMarkerMenu(target: MapMarkerMenuTarget): void {
+  closeTextContextMenu();
+  closeSectionContextMenu();
+  closeSectionMenu();
+  closeNewSectionMenu();
+  closeMapContextMenu();
+  closeLinkPreview();
+  closeMapMarkerMenu();
+
+  mapMarkerMenuTarget = target;
+  mapMarkerMenuTitle.textContent = target.targetName || "板块物件";
+  renderMapMarkerSelectSubmenu(target);
+  setMapMarkerLayerMenuState(target);
+
+  const visibleEntry = orderedMapObjectEntries(target.sectionId, target.at).find(
+    (entry) => entry.entryId === target.entryId,
+  );
+  const showLabel = visibleEntry?.mapShowLabel !== false;
+  mapMarkerToggleLabelBtn.disabled = !visibleEntry;
+  mapMarkerToggleLabelBtn.textContent = showLabel ? "关闭标题显示" : "开启标题显示";
+  mapMarkerToggleLabelBtn.title = visibleEntry
+    ? showLabel
+      ? "隐藏物件下方的标题"
+      : "显示物件下方的标题"
+    : "当前物件不可见";
+
+  const doc = state.doc;
+  const entry = doc?.entries.find((item) => item.id === target.entryId);
+  const hasRevision = entry?.revisions.some((revision) =>
+    sameStamp(revision.stamp, target.at),
+  );
+  mapMarkerDeleteKeyframeBtn.disabled = !hasRevision;
+  mapMarkerDeleteKeyframeBtn.title = hasRevision
+    ? `删除 ${formatStamp(target.at, doc?.meta.units ?? defaultUnits(), " ")} 的关键帧`
+    : "当前时间点没有这条写入的关键帧";
+
+  mapMarkerMenu.hidden = false;
+  const width = mapMarkerMenu.offsetWidth;
+  const height = mapMarkerMenu.offsetHeight;
+  const margin = 8;
+  let left = target.x;
+  let top = target.y;
+  if (left + width > window.innerWidth - margin) left = window.innerWidth - width - margin;
+  if (top + height > window.innerHeight - margin) top = target.y - height;
+  left = Math.max(margin, left);
+  top = Math.max(margin, top);
+  mapMarkerMenu.classList.toggle(
+    "map-marker-menu--submenu-left",
+    left + width + 190 > window.innerWidth - margin,
+  );
+  mapMarkerMenu.style.left = `${Math.round(left)}px`;
+  mapMarkerMenu.style.top = `${Math.round(top)}px`;
+}
+
+function adjustMapObjectLayer(
+  target: MapMarkerMenuTarget,
+  action: string,
+): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const ordered = orderedMapObjectEntries(target.sectionId, target.at);
+  const index = ordered.findIndex((entry) => entry.entryId === target.entryId);
+  if (index < 0) return;
+
+  let newIndex = index;
+  if (action === "up") newIndex = Math.min(ordered.length - 1, index + 1);
+  else if (action === "down") newIndex = Math.max(0, index - 1);
+  else if (action === "top") newIndex = ordered.length - 1;
+  else if (action === "bottom") newIndex = 0;
+  if (newIndex === index) return;
+
+  const nextOrder = [...ordered];
+  const [moved] = nextOrder.splice(index, 1);
+  if (!moved) return;
+  nextOrder.splice(newIndex, 0, moved);
+
+  let nextDoc = doc;
+  nextOrder.forEach((entry, layer) => {
+    if ((entry.mapLayer ?? 0) === layer) return;
+    nextDoc = saveRevision(
+      nextDoc,
+      entry.entryId,
+      target.at,
+      mapObjectRevisionInput(entry, { mapLayer: layer }),
+    );
+  });
+  state.doc = nextDoc;
+  recordMapUndo(newId("undo"), "调整板块物件图层", doc, state.doc);
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast("图层已调整");
+}
+
+function toggleMapObjectLabel(target: MapMarkerMenuTarget): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const entry = orderedMapObjectEntries(target.sectionId, target.at).find(
+    (item) => item.entryId === target.entryId,
+  );
+  if (!entry) return;
+  const showLabel = entry.mapShowLabel !== false;
+  state.doc = saveRevision(
+    doc,
+    entry.entryId,
+    target.at,
+    mapObjectRevisionInput(entry, { mapShowLabel: !showLabel }),
+  );
+  recordMapUndo(newId("undo"), "切换板块物件标题显示", doc, state.doc);
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast(showLabel ? "已关闭标题显示" : "已开启标题显示");
+}
+
+async function deleteMapObjectKeyframe(target: MapMarkerMenuTarget): Promise<void> {  const doc = state.doc;
+  if (!doc) return;
+  const entry = doc.entries.find((item) => item.id === target.entryId);
+  const revision = entry?.revisions.find((item) => sameStamp(item.stamp, target.at));
+  if (!entry || !revision) return;
+  const only = entry.revisions.length === 1;
+  const ok = await askConfirm(
+    `删除 ${formatStamp(target.at, doc.meta.units, " ")} 的关键帧？` +
+      (only
+        ? "\n这是这个板块物件唯一的关键帧，删除后它会从地图上消失。"
+        : "\n删除后，这个时间点会改用前一个版本。"),
+    "删除关键帧",
+  );
+  if (!ok) return;
+
+  state.doc = deleteRevisionAt(doc, target.entryId, target.at);
+  recordMapUndo(newId("undo"), "删除板块物件关键帧", doc, state.doc);
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast("已删除关键帧");
+}
+
+async function deleteMapObjectEntry(target: MapMarkerMenuTarget): Promise<void> {
+  const doc = state.doc;
+  if (!doc) return;
+  const ok = await askConfirm(
+    `彻底删除板块物件《${target.targetName}》？\n它在整个时间线上的所有版本都会被删除，无法找回。`,
+    "彻底删除",
+  );
+  if (!ok) return;
+
+  closeMapMarkerMenu();
+  if (mapSelection?.entryId === target.entryId) clearMapSelection();
+  state.doc = deleteEntryForever(doc, target.entryId);
+  recordMapUndo(newId("undo"), "删除板块物件", doc, state.doc);
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast("板块物件已彻底删除");
+}
+
+async function deleteSelectedMapObject(): Promise<void> {
+  const selection = mapSelection;
+  const doc = state.doc;
+  if (!selection || !doc) return;
+  const marker = findMapSelectionMarker(selection)?.marker;
+  const targetName =
+    marker?.querySelector<HTMLElement>(".map-marker__label")?.textContent?.trim() ||
+    "板块物件";
+  closeMapMarkerMenu();
+  await deleteMapObjectEntry({
+    paneId: selection.paneId,
+    sectionId: selection.sectionId,
+    entryId: selection.entryId,
+    at: [...paneDisplayCursor(paneById(selection.paneId) ?? activePane())],
+    x: 0,
+    y: 0,
+    targetName,
+  });
 }
 
 /** 复制板块：保留全部版本，选中副本但不切换右侧版面。 */
@@ -2106,8 +2508,29 @@ function renderLinkPreview(): void {
   linkOpenBtn.disabled = false;
 }
 
-function showLinkPreview(sectionId: string, anchor: HTMLElement): void {
-  if (!state.doc) return;
+/** 行内引用和地图板块物件共用悬停预览；地图物件以头像圆形作为锚点。 */
+function linkPreviewHit(
+  element: Element | null,
+): { sectionId: string; root: HTMLElement; anchor: HTMLElement } | null {
+  if (element?.closest(".map-selection")) return null;
+
+  const ref = element?.closest<HTMLElement>(".ref") ?? null;
+  if (ref) {
+    const sectionId = ref.dataset.sectionId;
+    return sectionId ? { sectionId, root: ref, anchor: ref } : null;
+  }
+
+  const marker = element?.closest<HTMLElement>(".map-marker[data-target-section-id]") ?? null;
+  if (marker) {
+    const sectionId = marker.dataset.targetSectionId;
+    if (!sectionId) return null;
+    const anchor = marker.querySelector<HTMLElement>(".map-marker__object") ?? marker;
+    return { sectionId, root: marker, anchor };
+  }
+  return null;
+}
+
+function showLinkPreview(sectionId: string, anchor: HTMLElement): void {  if (!state.doc) return;
   if (state.linkPreview?.pinned) return;
 
   state.linkPreview = { sectionId, pinned: false, anchor };
@@ -2278,7 +2701,7 @@ function closeLinkDialog(restoreSelection = true): void {
   state.linkPickerTags = [];
   if (linkDialog.open) linkDialog.close();
 
-  if (restoreSelection && picker) {
+  if (restoreSelection && picker && picker.mode !== "map-place") {
     picker.editor.focus();
     picker.editor.setSelection(picker.start, picker.end);
   }
@@ -2302,6 +2725,38 @@ function openLinkDialog(
   linkSearchEl.value = selected;
   linkListEl.scrollTop = 0;
   linkDialogTitle.textContent = mode === "change" ? "更改引用目标" : "引用板块";
+  renderLinkPicker();
+  linkDialog.showModal();
+  linkSearchEl.focus();
+}
+
+/** 右侧地图右键 → 放置板块物件：复用引用板块弹窗来选目标板块。 */
+function openMapPlaceDialog(
+  ownerSectionId: string,
+  at: Stamp,
+  x: number,
+  y: number,
+): void {
+  if (!state.doc) return;
+
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  closeMapContextMenu();
+  closeMapMarkerMenu();
+  if (linkDialog.open) linkDialog.close();
+
+  state.linkPicker = {
+    mode: "map-place",
+    ownerSectionId,
+    at: [...at],
+    x,
+    y,
+  };
+  state.linkPickerTags = [];
+  linkSearchEl.value = "";
+  linkListEl.scrollTop = 0;
+  linkDialogTitle.textContent = "放置板块物件";
   renderLinkPicker();
   linkDialog.showModal();
   linkSearchEl.focus();
@@ -2332,8 +2787,9 @@ function renderLinkPicker(): void {
   const query = linkSearchEl.value.trim();
   const tokens = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const selectedTags = state.linkPickerTags;
+  const countAt = picker.mode === "map-place" ? picker.at : paneDisplayCursor(activePane());
   const counts = new Map(
-    projectSections(doc, paneDisplayCursor(activePane())).map((item) => [
+    projectSections(doc, countAt).map((item) => [
       item.section.id,
       item.entries.length,
     ]),
@@ -2364,7 +2820,11 @@ function renderLinkPicker(): void {
 
   const candidates = doc.sections
     .map((section, index) => ({ section, index }))
-    .filter(({ section }) => selectedTags.every((tag) => section.tags.includes(tag)))
+    .filter(
+      ({ section }) =>
+        selectedTags.every((tag) => section.tags.includes(tag)) &&
+        (picker.mode !== "map-place" || section.id !== picker.ownerSectionId),
+    )
     .map(({ section, index }) => ({
       section,
       index,
@@ -2377,11 +2837,18 @@ function renderLinkPicker(): void {
   }
 
   linkListEl.replaceChildren();
+  const candidateTotal =
+    picker.mode === "map-place"
+      ? doc.sections.filter((section) => section.id !== picker.ownerSectionId).length
+      : doc.sections.length;
 
-  if (doc.sections.length === 0) {
+  if (candidateTotal === 0) {
     const empty = document.createElement("li");
     empty.className = "link-list__empty";
-    empty.textContent = "还没有板块，先新建一个板块再引用。";
+    empty.textContent =
+      picker.mode === "map-place"
+        ? "还没有其它可放置的板块。"
+        : "还没有板块，先新建一个板块再引用。";
     linkListEl.append(empty);
   } else if (candidates.length === 0) {
     const empty = document.createElement("li");
@@ -2441,8 +2908,8 @@ function renderLinkPicker(): void {
 
   linkCountEl.textContent =
     tokens.length > 0 || selectedTags.length > 0
-      ? `匹配 ${candidates.length} / ${doc.sections.length}`
-      : `共 ${doc.sections.length} 个`;
+      ? `匹配 ${candidates.length} / ${candidateTotal}`
+      : `共 ${candidateTotal} 个`;
 }
 
 function chooseLinkTarget(sectionId: string): void {
@@ -2452,6 +2919,21 @@ function chooseLinkTarget(sectionId: string): void {
 
   const section = doc.sections.find((item) => item.id === sectionId);
   if (!section) return;
+
+  if (picker.mode === "map-place") {
+    state.linkPicker = null;
+    state.linkPickerTags = [];
+    if (linkDialog.open) linkDialog.close();
+    closeLinkPreview();
+    placeMapSectionObject(
+      picker.ownerSectionId,
+      section.id,
+      picker.at,
+      picker.x,
+      picker.y,
+    );
+    return;
+  }
 
   state.linkPicker = null;
   state.linkPickerTags = [];
@@ -4044,6 +4526,80 @@ interface MapMarkerDrag {
 
 let mapMarkerDrag: MapMarkerDrag | null = null;
 
+interface MapTransformDrag {
+  paneId: string;
+  section: Section;
+  entry: ProjectedEntry;
+  at: Stamp;
+  marker: HTMLElement;
+  overlay: HTMLElement;
+  world: HTMLElement;
+  captureTarget: HTMLElement;
+  pointerId: number;
+  mode: "rotate" | "scale";
+  centerX: number;
+  centerY: number;
+  startAngle: number;
+  startDistance: number;
+  startRotation: number;
+  startScale: number;
+  rotation: number;
+  scale: number;
+  changed: boolean;
+}
+
+let mapTransformDrag: MapTransformDrag | null = null;
+let mapSelection: MapSelection | null = null;
+let mapPreviewSuppressedUntil = 0;
+
+interface MapUndoEntry {
+  key: string;
+  label: string;
+  before: ArchiveDoc;
+  after: ArchiveDoc;
+}
+
+const MAP_UNDO_LIMIT = 80;
+const mapUndoStack: MapUndoEntry[] = [];
+
+function clearMapUndoHistory(): void {
+  mapUndoStack.length = 0;
+}
+
+function recordMapUndo(
+  key: string,
+  label: string,
+  before: ArchiveDoc,
+  after: ArchiveDoc,
+): void {
+  if (before === after) return;
+  const top = mapUndoStack[mapUndoStack.length - 1];
+  if (top && top.key === key && top.after === before) {
+    top.label = label;
+    top.after = after;
+    return;
+  }
+  mapUndoStack.push({ key, label, before, after });
+  if (mapUndoStack.length > MAP_UNDO_LIMIT) {
+    mapUndoStack.splice(0, mapUndoStack.length - MAP_UNDO_LIMIT);
+  }
+}
+
+function undoMapAction(): boolean {
+  const top = mapUndoStack[mapUndoStack.length - 1];
+  if (!top || state.doc !== top.after) return false;
+  mapUndoStack.pop();
+  closeMapMarkerMenu();
+  closeMapContextMenu();
+  closeLinkPreview();
+  state.doc = top.before;
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast(`已撤销：${top.label}`);
+  return true;
+}
+
 function mapEntryTitle(entry: ProjectedEntry): string {
   return entry.title.trim() || "（空标题）";
 }
@@ -4054,6 +4610,175 @@ function mapEntryImage(entry: ProjectedEntry): ImageAsset | null {
 
 function mapPositionOf(entry: ProjectedEntry): MapPosition {
   return entry.mapPos ?? { x: 0.5, y: 0.5 };
+}
+
+function mapObjectRevisionInput(
+  entry: ProjectedEntry,
+  overrides: {
+    mapPos?: MapPosition;
+    mapRotation?: number;
+    mapScale?: number;
+    mapLayer?: number;
+    mapShowLabel?: boolean;
+  } = {},
+) {
+  return {
+    title: entry.title,
+    body: entry.body,
+    spans: entry.spans,
+    images: entry.images,
+    mapPos: overrides.mapPos ?? mapPositionOf(entry),
+    mapTargetSectionId: entry.mapTargetSectionId,
+    mapRotation: overrides.mapRotation ?? entry.mapRotation,
+    mapScale: overrides.mapScale ?? entry.mapScale,
+    mapLayer: overrides.mapLayer ?? entry.mapLayer,
+    mapShowLabel: overrides.mapShowLabel ?? entry.mapShowLabel,
+  };
+}
+
+function applyMapObjectTransform(
+  marker: HTMLElement,
+  rotation: number,
+  scale: number,
+): void {
+  const object = marker.querySelector<HTMLElement>(".map-marker__object");
+  if (object) object.style.transform = `rotate(${rotation}deg) scale(${scale})`;
+  const label = marker.querySelector<HTMLElement>(".map-marker__label");
+  if (label) label.style.top = `calc(${((1 + scale) * 50).toFixed(1)}% + 3px)`;
+  marker.dataset.mapRotation = String(rotation);
+  marker.dataset.mapScale = String(scale);
+}
+
+function updateMapSelectionOverlayGeometry(
+  marker: HTMLElement,
+  overlay: HTMLElement,
+  rotation: number,
+  scale: number,
+): void {
+  const baseWidth = marker.offsetWidth || 44;
+  overlay.style.width = `${baseWidth * scale}px`;
+  overlay.style.height = `${baseWidth * scale}px`;
+  overlay.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
+}
+
+function findMapSelectionMarker(
+  selection: MapSelection,
+): { marker: HTMLElement; card: HTMLElement } | null {
+  const card = document.getElementById(`section-${selection.paneId}-${selection.sectionId}`);
+  if (!card) return null;
+  const marker = [...card.querySelectorAll<HTMLElement>(".map-marker--section")].find(
+    (item) => item.dataset.entryId === selection.entryId,
+  );
+  return marker ? { marker, card } : null;
+}
+
+function removeMapSelectionOverlay(): void {
+  for (const overlay of boardEl.querySelectorAll<HTMLElement>(".map-selection")) {
+    overlay.remove();
+  }
+  for (const marker of boardEl.querySelectorAll<HTMLElement>(".map-marker.is-selected")) {
+    marker.classList.remove("is-selected");
+  }
+}
+
+function createMapSelectionOverlay(
+  marker: HTMLElement,
+  pane: PaneState,
+  section: Section,
+  entry: ProjectedEntry,
+  at: Stamp,
+): HTMLElement | null {
+  const world = marker.closest<HTMLElement>(".map-world");
+  if (!world) return null;
+
+  const overlay = document.createElement("div");
+  overlay.className = "map-selection";
+  overlay.dataset.entryId = entry.entryId;
+  overlay.style.left = marker.style.left;
+  overlay.style.top = marker.style.top;
+  updateMapSelectionOverlayGeometry(marker, overlay, entry.mapRotation, entry.mapScale);
+
+  for (const token of ["nw", "ne", "sw", "se"] as const) {
+    const handle = document.createElement("div");
+    handle.className = `map-selection__handle map-selection__handle--${token}`;
+    handle.dataset.mapTransform = "scale";
+    handle.title = "拖动等比例缩放";
+    handle.addEventListener("pointerdown", (event) => {
+      startMapTransformDrag(event, pane, section, entry, at, marker, overlay, world, "scale");
+    });
+    overlay.append(handle);
+  }
+
+  const rotate = document.createElement("div");
+  rotate.className = "map-selection__rotate";
+  rotate.dataset.mapTransform = "rotate";
+  rotate.title = "拖动旋转；按住 Shift 或 Ctrl 吸附到 22.5°";
+  rotate.addEventListener("pointerdown", (event) => {
+    startMapTransformDrag(event, pane, section, entry, at, marker, overlay, world, "rotate");
+  });
+  overlay.append(rotate);
+
+  world.append(overlay);
+  return overlay;
+}
+
+/** 选中状态只活在当前界面；重绘后如果物件还在就重新挂上调整框。 */
+function applyMapSelection(): void {
+  removeMapSelectionOverlay();
+  if (!mapSelection) return;
+
+  const found = findMapSelectionMarker(mapSelection);
+  const doc = state.doc;
+  const pane = paneById(mapSelection.paneId);
+  if (!found || !doc || !pane) {
+    mapSelection = null;
+    return;
+  }
+
+  const section = doc.sections.find((item) => item.id === mapSelection?.sectionId);
+  if (!section) {
+    mapSelection = null;
+    return;
+  }
+  const at = paneDisplayCursor(pane);
+  const projected = projectSections(doc, at).find((item) => item.section.id === section.id);
+  const entry = projected?.entries.find((item) => item.entryId === mapSelection?.entryId);
+  if (!entry) {
+    mapSelection = null;
+    return;
+  }
+
+  found.marker.classList.add("is-selected");
+  createMapSelectionOverlay(found.marker, pane, section, entry, at);
+}
+
+function setMapSelection(paneId: string, sectionId: string, entryId: string): void {
+  mapSelection = { paneId, sectionId, entryId };
+  applyMapSelection();
+}
+
+function isMapObjectSelected(paneId: string, sectionId: string, entryId: string): boolean {
+  return (
+    mapSelection?.paneId === paneId &&
+    mapSelection.sectionId === sectionId &&
+    mapSelection.entryId === entryId
+  );
+}
+
+function clearMapSelection(): void {
+  mapSelection = null;
+  removeMapSelectionOverlay();
+}
+
+function syncMapSelectionPosition(marker: HTMLElement): void {
+  const world = marker.closest<HTMLElement>(".map-world");
+  if (!world) return;
+  const overlay = [...world.querySelectorAll<HTMLElement>(".map-selection")].find(
+    (item) => item.dataset.entryId === marker.dataset.entryId,
+  );
+  if (!overlay) return;
+  overlay.style.left = marker.style.left;
+  overlay.style.top = marker.style.top;
 }
 
 /* ---------- 地图视口：缩放 / 平移 ---------- */
@@ -4172,6 +4897,8 @@ function setupMapViewport(
       event.preventDefault();
       event.stopPropagation();
       setActivePane(pane.id);
+      closeMapContextMenu();
+      closeMapMarkerMenu();
 
       const rect = viewport.getBoundingClientRect();
       const px = event.clientX - rect.left;
@@ -4208,6 +4935,10 @@ function setupMapViewport(
     if (!view) return;
     event.preventDefault();
     setActivePane(pane.id);
+    closeMapContextMenu();
+    closeMapMarkerMenu();
+    clearMapSelection();
+    mapPreviewSuppressedUntil = performance.now() + 300;
     viewport.focus({ preventScroll: true });
 
     mapPanDrag = {
@@ -4297,13 +5028,83 @@ function panActiveMap(dx: number, dy: number): boolean {
   return true;
 }
 
+function createMapSectionMarker(
+  doc: ArchiveDoc,
+  ownerSection: Section,
+  entry: ProjectedEntry,
+  pane: PaneState,
+  world: HTMLElement,
+  readOnly: boolean,
+): HTMLElement | null {
+  const targetId = entry.mapTargetSectionId;
+  if (!targetId) return null;
+
+  const target = doc.sections.find((item) => item.id === targetId);
+  const targetName = target ? target.name.trim() || "未命名板块" : "板块已删除";
+  const rotation = entry.mapRotation ?? 0;
+  const scale = entry.mapScale ?? 1;
+
+  const marker = document.createElement("div");
+  marker.className = "map-marker map-marker--section";
+  marker.dataset.entryId = entry.entryId;
+  marker.dataset.targetSectionId = targetId;
+  marker.dataset.mapLayer = String(entry.mapLayer ?? 0);
+  marker.dataset.mapRotation = String(rotation);
+  marker.dataset.mapScale = String(scale);
+  const pos = mapPositionOf(entry);
+  marker.style.left = `${pos.x * 100}%`;
+  marker.style.top = `${pos.y * 100}%`;
+  marker.title = readOnly
+    ? `${targetName}（悬停预览）`
+    : "拖动改变位置；单击选择；悬停预览";
+
+  const object = document.createElement("div");
+  object.className = "map-marker__object";
+
+  if (target?.avatar) {
+    const image = document.createElement("img");
+    image.className = "map-marker__avatar";
+    image.src = target.avatar.data;
+    image.alt = targetName;
+    image.draggable = false;
+    image.loading = "lazy";
+    object.append(image);
+  } else {
+    const placeholder = document.createElement("span");
+    placeholder.className = "map-marker__avatar map-marker__avatar--placeholder";
+    placeholder.textContent = target ? sectionAvatarInitial(target.name) : "?";
+    object.append(placeholder);
+  }
+  marker.append(object);
+
+  const label = document.createElement("span");
+  label.className = "map-marker__label";
+  label.textContent = targetName;
+  label.hidden = entry.mapShowLabel === false;
+  marker.append(label);
+  applyMapObjectTransform(marker, rotation, scale);
+
+  if (!readOnly) {
+    marker.addEventListener("pointerdown", (event) => {
+      startMapMarkerDrag(event, pane, ownerSection, entry, marker, world);
+    });
+  }
+
+  return marker;
+}
+
 function createMapMarker(
+  doc: ArchiveDoc,
   section: Section,
   entry: ProjectedEntry,
   pane: PaneState,
   world: HTMLElement,
   readOnly: boolean,
 ): HTMLElement | null {
+  if (entry.mapTargetSectionId) {
+    return createMapSectionMarker(doc, section, entry, pane, world, readOnly);
+  }
+
   const image = mapEntryImage(entry);
   if (!image) return null;
 
@@ -4363,6 +5164,8 @@ function mapSectionCard(
 
   const head = document.createElement("header");
   head.className = "section-card__head";
+
+  head.append(createSectionAvatarButton(section));
 
   if (readOnly) {
     const name = document.createElement("span");
@@ -4466,16 +5269,30 @@ function mapSectionCard(
     base.loading = "eager";
     world.append(base);
 
+    const sectionObjectRanks = new Map(
+      projected.entries
+        .map((entry, index) => ({ entry, index }))
+        .filter((item) => item.entry.mapTargetSectionId)
+        .sort(
+          (a, b) =>
+            (a.entry.mapLayer ?? 0) - (b.entry.mapLayer ?? 0) || a.index - b.index,
+        )
+        .map((item, rank) => [item.entry.entryId, rank] as const),
+    );
     for (const entry of projected.entries) {
-      const marker = createMapMarker(section, entry, pane, world, readOnly);
-      if (marker) world.append(marker);
+      const marker = createMapMarker(doc, section, entry, pane, world, readOnly);
+      if (!marker) continue;
+      if (entry.mapTargetSectionId) {
+        marker.style.zIndex = String(2 + (sectionObjectRanks.get(entry.entryId) ?? 0));
+      }
+      world.append(marker);
     }
 
     viewport.append(world);
 
     const hint = document.createElement("div");
     hint.className = "map-viewport__hint";
-    hint.textContent = "滚轮缩放 · 放大后拖拽 / WASD 平移 · 双击复位";
+    hint.textContent = "滚轮缩放 · 放大后拖拽 / WASD 平移 · 双击复位 · 右键放置板块物件";
     viewport.append(hint);
 
     stage.append(viewport);
@@ -4489,28 +5306,19 @@ function mapSectionCard(
   if (readOnly) {
     foot.textContent = "冻结中 · 只读；⋮ 可导出当前时间点的 PNG";
   } else if (background) {
-    const add = document.createElement("button");
-    add.type = "button";
-    add.className = "btn btn--primary";
-    add.textContent = "＋ 图片条目";
-    add.addEventListener("click", () => {
-      void addMapEntry(section, at);
-    });
-    foot.append(add);
-
     if (recoverableEntriesAt(doc, section.id, at).length > 0) {
       const recover = document.createElement("button");
       recover.type = "button";
       recover.className = "chip";
       recover.textContent = "找回条目…";
-      recover.title = "找回当前时间点被隐藏、但时间线上还存在的图片条目";
+      recover.title = "找回当前时间点被隐藏、但时间线上还存在的板块物件/图片条目";
       recover.addEventListener("click", () => openEntryPicker(section.id, recover, at));
       foot.append(recover);
     }
 
     const hint = document.createElement("span");
     hint.className = "map-card__hint";
-    hint.textContent = "拖动图片改位置，单击编辑；⋮ 里可换底图 / 导出 PNG。";
+    hint.textContent = "单击选中；拖动移位置；拖角缩放、拖圆点旋转（Shift / Ctrl 吸附 22.5°）；右键物件菜单 / 右键空白放置。";
     foot.append(hint);
   } else {
     const hint = document.createElement("span");
@@ -4536,38 +5344,6 @@ async function importMapBackground(section: Section): Promise<void> {
     showToast("底图已导入；地图底图不随时间线变化");
   } catch (err) {
     await askConfirm(`导入底图失败：${String(err)}`, "知道了");
-  }
-}
-
-function mapImageTitle(image: ImageAsset): string {
-  return image.name.replace(/\.[^.]+$/, "").trim() || "地图图片";
-}
-
-async function addMapEntry(section: Section, at: Stamp): Promise<void> {
-  const doc = state.doc;
-  if (!doc) return;
-  if (!section.map?.background) {
-    showToast("先导入底图，再添加图片条目");
-    return;
-  }
-
-  try {
-    const image = await pickImageAsset(INLINE_MAX_SIZE);
-    if (!image) return;
-    const next = addEntry(doc, section.id, at, {
-      title: mapImageTitle(image),
-      body: "",
-      spans: [],
-      images: [image],
-      mapPos: { x: 0.5, y: 0.5 },
-    });
-    state.doc = next.doc;
-    persist();
-    renderArchive();
-    refreshArchiveSaveButton();
-    showToast("图片条目已放在地图中心，拖动它调整位置");
-  } catch (err) {
-    await askConfirm(`添加图片条目失败：${String(err)}`, "知道了");
   }
 }
 
@@ -4679,6 +5455,42 @@ async function deleteMapEntryForever(): Promise<void> {
   showToast("地图图片条目已彻底删除");
 }
 
+function placeMapSectionObject(
+  ownerSectionId: string,
+  targetSectionId: string,
+  at: Stamp,
+  x: number,
+  y: number,
+): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const owner = doc.sections.find((item) => item.id === ownerSectionId);
+  if (!owner || owner.kind !== "map" || owner.id === targetSectionId) return;
+  const target = doc.sections.find((item) => item.id === targetSectionId);
+  if (!target) return;
+
+  const projected = projectSections(doc, at).find((item) => item.section.id === owner.id);
+  const topLayer = (projected?.entries ?? [])
+    .filter((item) => item.mapTargetSectionId)
+    .reduce((max, item) => Math.max(max, item.mapLayer ?? 0), -1);
+
+  const next = addEntry(doc, owner.id, at, {
+    title: target.name,
+    body: "",
+    mapPos: { x, y },
+    mapTargetSectionId: target.id,
+    mapRotation: 0,
+    mapScale: 1,
+    mapLayer: topLayer + 1,
+  });
+  state.doc = next.doc;
+  recordMapUndo(newId("undo"), "放置板块物件", doc, state.doc);
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast(`已放置板块物件《${target.name}》；单击选中后可拖动、缩放和旋转`);
+}
+
 function startMapMarkerDrag(
   event: PointerEvent,
   pane: PaneState,
@@ -4691,6 +5503,18 @@ function startMapMarkerDrag(
   event.preventDefault();
   event.stopPropagation();
   setActivePane(pane.id);
+  if (!state.linkPreview?.pinned) closeLinkPreview();
+  closeMapMarkerMenu();
+  mapPreviewSuppressedUntil = performance.now() + 500;
+
+  if (entry.mapTargetSectionId) {
+    if (!isMapObjectSelected(pane.id, section.id, entry.entryId)) {
+      setMapSelection(pane.id, section.id, entry.entryId);
+      marker.closest<HTMLElement>(".map-viewport")?.focus({ preventScroll: true });
+      return;
+    }
+  }
+  marker.closest<HTMLElement>(".map-viewport")?.focus({ preventScroll: true });
 
   const pos = mapPositionOf(entry);
   mapMarkerDrag = {
@@ -4737,6 +5561,7 @@ function onMapMarkerMove(event: PointerEvent): void {
   }
   drag.marker.style.left = `${x * 100}%`;
   drag.marker.style.top = `${y * 100}%`;
+  if (drag.entry.mapTargetSectionId) syncMapSelectionPosition(drag.marker);
 }
 
 function onMapMarkerEnd(event: PointerEvent): void {
@@ -4746,8 +5571,10 @@ function onMapMarkerEnd(event: PointerEvent): void {
   const x = drag.x;
   const y = drag.y;
   cleanupMapMarkerDrag();
+  mapPreviewSuppressedUntil = performance.now() + 500;
 
   if (!moved) {
+    if (drag.entry.mapTargetSectionId) return;
     openMapEntryDialog(drag.section, drag.entry, drag.paneId, drag.at);
     return;
   }
@@ -4760,16 +5587,33 @@ function onMapMarkerEnd(event: PointerEvent): void {
     spans: drag.entry.spans,
     images: drag.entry.images,
     mapPos: { x, y },
+    mapTargetSectionId: drag.entry.mapTargetSectionId,
+    mapRotation: drag.entry.mapRotation,
+    mapScale: drag.entry.mapScale,
+    mapLayer: drag.entry.mapLayer,
+    mapShowLabel: drag.entry.mapShowLabel,
   });
+  recordMapUndo(
+    `move:${drag.entry.entryId}:${drag.at.join("-")}`,
+    drag.entry.mapTargetSectionId ? "移动板块物件" : "移动地图图片",
+    doc,
+    state.doc,
+  );
   persist();
   renderArchive();
   refreshArchiveSaveButton();
-  showToast("图片位置已写入当前时间点");
+  showToast(
+    drag.entry.mapTargetSectionId
+      ? "板块物件位置已写入当前时间点"
+      : "图片位置已写入当前时间点",
+  );
   void event;
 }
 
 function onMapMarkerCancel(): void {
+  const moved = mapMarkerDrag?.moved ?? false;
   cleanupMapMarkerDrag();
+  if (moved) renderArchive();
 }
 
 function cleanupMapMarkerDrag(): void {
@@ -4788,8 +5632,152 @@ function cleanupMapMarkerDrag(): void {
   }
 }
 
-function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
-  return new Promise((resolve, reject) => {
+function startMapTransformDrag(
+  event: PointerEvent,
+  pane: PaneState,
+  section: Section,
+  entry: ProjectedEntry,
+  at: Stamp,
+  marker: HTMLElement,
+  overlay: HTMLElement,
+  world: HTMLElement,
+  mode: "rotate" | "scale",
+): void {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setActivePane(pane.id);
+  if (!state.linkPreview?.pinned) closeLinkPreview();
+  closeMapMarkerMenu();
+  mapPreviewSuppressedUntil = performance.now() + 500;
+
+  const rect = marker.getBoundingClientRect();
+  const centerX = rect.left + rect.width / 2;
+  const centerY = rect.top + rect.height / 2;
+  mapTransformDrag = {
+    paneId: pane.id,
+    section,
+    entry,
+    at: [...at],
+    marker,
+    overlay,
+    world,
+    captureTarget:
+      event.currentTarget instanceof HTMLElement ? event.currentTarget : marker,
+    pointerId: event.pointerId,
+    mode,
+    centerX,
+    centerY,
+    startAngle: (Math.atan2(event.clientY - centerY, event.clientX - centerX) * 180) / Math.PI,
+    startDistance: Math.max(1, Math.hypot(event.clientX - centerX, event.clientY - centerY)),
+    startRotation: entry.mapRotation ?? 0,
+    startScale: entry.mapScale ?? 1,
+    rotation: entry.mapRotation ?? 0,
+    scale: entry.mapScale ?? 1,
+    changed: false,
+  };
+
+  document.body.classList.add("is-map-transforming");
+  window.addEventListener("pointermove", onMapTransformMove);
+  window.addEventListener("pointerup", onMapTransformEnd);
+  window.addEventListener("pointercancel", onMapTransformCancel);
+  try {
+    mapTransformDrag.captureTarget.setPointerCapture(event.pointerId);
+  } catch {
+    // 不支持指针捕获时窗口级监听兜底
+  }
+}
+
+function onMapTransformMove(event: PointerEvent): void {
+  const drag = mapTransformDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  event.preventDefault();
+
+  if (drag.mode === "rotate") {
+    const angle =
+      (Math.atan2(event.clientY - drag.centerY, event.clientX - drag.centerX) * 180) /
+      Math.PI;
+    let rotation = drag.startRotation + angle - drag.startAngle;
+    rotation = ((rotation % 360) + 360) % 360;
+    if (event.shiftKey || event.ctrlKey) {
+      rotation = (Math.round(rotation / 22.5) * 22.5) % 360;
+    }
+    drag.rotation = rotation;
+  } else {
+    const distance = Math.hypot(
+      event.clientX - drag.centerX,
+      event.clientY - drag.centerY,
+    );
+    let scale = drag.startScale * (distance / drag.startDistance);
+    scale = Math.min(3, Math.max(0.25, Math.round(scale * 100) / 100));
+    drag.scale = scale;
+  }
+
+  drag.changed =
+    Math.abs(drag.rotation - drag.startRotation) > 0.01 ||
+    Math.abs(drag.scale - drag.startScale) > 0.001;
+  applyMapObjectTransform(drag.marker, drag.rotation, drag.scale);
+  updateMapSelectionOverlayGeometry(drag.marker, drag.overlay, drag.rotation, drag.scale);
+}
+
+function onMapTransformEnd(event: PointerEvent): void {
+  const drag = mapTransformDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  cleanupMapTransformDrag();
+  mapPreviewSuppressedUntil = performance.now() + 500;
+  if (!drag.changed) return;
+
+  const doc = state.doc;
+  if (!doc) return;
+  state.doc = saveRevision(
+    doc,
+    drag.entry.entryId,
+    drag.at,
+    mapObjectRevisionInput(drag.entry, {
+      mapRotation: drag.rotation,
+      mapScale: drag.scale,
+    }),
+  );
+  recordMapUndo(
+    `transform:${drag.mode}:${drag.entry.entryId}:${drag.at.join("-")}`,
+    drag.mode === "rotate" ? "旋转板块物件" : "缩放板块物件",
+    doc,
+    state.doc,
+  );
+  persist();
+  renderArchive();
+  refreshArchiveSaveButton();
+  showToast(
+    drag.mode === "rotate"
+      ? "板块物件旋转已写入当前时间点"
+      : "板块物件缩放已写入当前时间点",
+  );
+  void event;
+}
+
+function onMapTransformCancel(): void {
+  const changed = mapTransformDrag?.changed ?? false;
+  cleanupMapTransformDrag();
+  if (changed) renderArchive();
+}
+
+function cleanupMapTransformDrag(): void {
+  const drag = mapTransformDrag;
+  mapTransformDrag = null;
+  document.body.classList.remove("is-map-transforming");
+  window.removeEventListener("pointermove", onMapTransformMove);
+  window.removeEventListener("pointerup", onMapTransformEnd);
+  window.removeEventListener("pointercancel", onMapTransformCancel);
+  if (drag) {
+    try {
+      drag.captureTarget.releasePointerCapture(drag.pointerId);
+    } catch {
+      // 已释放
+    }
+  }
+}
+
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {  return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
       else reject(new Error("生成 PNG 失败"));
@@ -4822,10 +5810,43 @@ async function exportMapPng(section: Section, at: Stamp): Promise<void> {
     context.drawImage(base, 0, 0, background.width, background.height);
 
     const markerWidth = background.width * MAP_MARKER_RATIO;
-    for (const entry of projected.entries) {
+    const orderedEntries = projected.entries
+      .map((entry, index) => ({ entry, index }))
+      .sort(
+        (a, b) =>
+          (a.entry.mapLayer ?? 0) - (b.entry.mapLayer ?? 0) || a.index - b.index,
+      )
+      .map((item) => item.entry);
+    for (const entry of orderedEntries) {
+      const pos = mapPositionOf(entry);
+      if (entry.mapTargetSectionId) {
+        const target = doc.sections.find((item) => item.id === entry.mapTargetSectionId);
+        const diameter = markerWidth * (entry.mapScale ?? 1);
+        context.save();
+        context.translate(pos.x * background.width, pos.y * background.height);
+        context.rotate(((entry.mapRotation ?? 0) * Math.PI) / 180);
+        context.beginPath();
+        context.arc(0, 0, diameter / 2, 0, Math.PI * 2);
+        context.closePath();
+        context.clip();
+        if (target?.avatar) {
+          const avatar = await loadImageElement(target.avatar.data);
+          context.drawImage(avatar, -diameter / 2, -diameter / 2, diameter, diameter);
+        } else {
+          context.fillStyle = "#1b2945";
+          context.fillRect(-diameter / 2, -diameter / 2, diameter, diameter);
+          context.fillStyle = "#8ab4ff";
+          context.font = `700 ${Math.max(10, diameter * 0.4)}px "Microsoft YaHei", sans-serif`;
+          context.textAlign = "center";
+          context.textBaseline = "middle";
+          context.fillText(target ? sectionAvatarInitial(target.name) : "?", 0, diameter * 0.04);
+        }
+        context.restore();
+        continue;
+      }
+
       const image = mapEntryImage(entry);
       if (!image) continue;
-      const pos = mapPositionOf(entry);
       const element = await loadImageElement(image.data);
       const markerHeight = markerWidth * (image.height / image.width);
       context.drawImage(
@@ -4883,6 +5904,8 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection, pane: PaneSta
 
   const head = document.createElement("header");
   head.className = "section-card__head";
+
+  head.append(createSectionAvatarButton(section));
 
   const name = inlineInput("section-card__name", section.name, "板块名");
   name.maxLength = 40;
@@ -5225,6 +6248,319 @@ function openImagePreview(image: ImageAsset, caption: string): void {
   window.requestAnimationFrame(() => {
     if (imagePreviewDialog.open) resetImagePreviewView();
   });
+}
+
+/* ---------- 板块头像 ---------- */
+
+const AVATAR_THUMBNAIL_SIZE = 192;
+const AVATAR_MIN_CROP = 0.05;
+
+interface AvatarCrop {
+  x: number;
+  y: number;
+  size: number;
+}
+
+interface AvatarSource {
+  image: ImageAsset;
+  label: string;
+}
+
+interface AvatarEditorState {
+  sectionId: string;
+  sources: AvatarSource[];
+  selectedId: string | null;
+  crop: AvatarCrop;
+}
+
+interface AvatarPan {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  cropX: number;
+  cropY: number;
+  sidePx: number;
+  viewportWidth: number;
+  imageWidth: number;
+  imageHeight: number;
+}
+
+let avatarEditor: AvatarEditorState | null = null;
+let avatarPan: AvatarPan | null = null;
+
+function sectionAvatarInitial(name: string): string {
+  return Array.from(name.trim())[0] ?? "板";
+}
+
+function createSectionAvatarButton(section: Section): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "section-card__avatar";
+  button.title = section.avatar ? "更换板块头像" : "设置板块头像";
+  button.setAttribute("aria-label", button.title);
+  if (section.avatar) {
+    const image = document.createElement("img");
+    image.src = section.avatar.data;
+    image.alt = "";
+    image.draggable = false;
+    button.append(image);
+  } else {
+    button.textContent = sectionAvatarInitial(section.name);
+  }
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openSectionAvatarDialog(section.id);
+  });
+  return button;
+}
+
+/** 板块下的全部候选图片：地图底图 + 所有条目、所有版本的图片（按 id 去重）。 */
+function collectSectionAvatarSources(section: Section): AvatarSource[] {
+  const doc = state.doc;
+  if (!doc) return [];
+
+  const sources: AvatarSource[] = [];
+  const seen = new Set<string>();
+  const add = (image: ImageAsset | null | undefined, label: string): void => {
+    if (!image || seen.has(image.id)) return;
+    seen.add(image.id);
+    sources.push({ image, label });
+  };
+
+  if (section.kind === "map") add(section.map?.background, "地图底图");
+  for (const entry of doc.entries) {
+    if (entry.sectionId !== section.id) continue;
+    for (const revision of [...entry.revisions].reverse()) {
+      for (const image of revision.images ?? []) {
+        add(image, revision.title || "（空标题）");
+      }
+    }
+  }
+  return sources;
+}
+
+function selectedAvatarSource(editor: AvatarEditorState): AvatarSource | null {
+  if (!editor.selectedId) return null;
+  return editor.sources.find((source) => source.image.id === editor.selectedId) ?? null;
+}
+
+function clampAvatarCrop(crop: AvatarCrop, image: ImageAsset): void {
+  crop.size = Math.min(1, Math.max(AVATAR_MIN_CROP, crop.size));
+  const minSide = Math.max(1, Math.min(image.width, image.height));
+  const side = crop.size * minSide;
+  const halfX = side / (2 * image.width);
+  const halfY = side / (2 * image.height);
+  crop.x = Math.min(1 - halfX, Math.max(halfX, crop.x));
+  crop.y = Math.min(1 - halfY, Math.max(halfY, crop.y));
+}
+
+function renderAvatarCrop(): void {
+  const editor = avatarEditor;
+  const source = editor ? selectedAvatarSource(editor) : null;
+  if (!editor || !source) return;
+
+  clampAvatarCrop(editor.crop, source.image);
+  const viewportWidth = avatarCropViewport.clientWidth;
+  if (viewportWidth <= 0) return;
+
+  const minSide = Math.max(1, Math.min(source.image.width, source.image.height));
+  const side = Math.max(1, editor.crop.size * minSide);
+  const scale = viewportWidth / side;
+  const left = -(editor.crop.x * source.image.width - side / 2) * scale;
+  const top = -(editor.crop.y * source.image.height - side / 2) * scale;
+
+  if (avatarCropImg.dataset.sourceId !== source.image.id) {
+    avatarCropImg.src = source.image.data;
+    avatarCropImg.dataset.sourceId = source.image.id;
+    avatarCropImg.alt = source.image.name;
+  }
+  avatarCropImg.style.width = `${source.image.width * scale}px`;
+  avatarCropImg.style.height = `${source.image.height * scale}px`;
+  avatarCropImg.style.left = `${left}px`;
+  avatarCropImg.style.top = `${top}px`;
+  avatarCropHint.textContent = `${source.label} · 拖动平移，滚轮缩放`;
+}
+
+function renderAvatarEditor(): void {
+  const editor = avatarEditor;
+  if (!editor) return;
+  const section = state.doc?.sections.find((item) => item.id === editor.sectionId);
+  if (!section) {
+    closeSectionAvatarDialog();
+    return;
+  }
+
+  sectionAvatarTitle.textContent = `板块头像 · ${section.name}`;
+  avatarSourceList.replaceChildren();
+
+  if (editor.sources.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "avatar-source-list__empty";
+    empty.textContent = "这个板块里还没有图片。先在条目正文里插入图片，再回来设置头像。";
+    avatarSourceList.append(empty);
+  } else {
+    for (const source of editor.sources) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "avatar-source";
+      if (source.image.id === editor.selectedId) button.classList.add("is-selected");
+      button.title = `${source.label} · ${source.image.name}`;
+
+      const image = document.createElement("img");
+      image.src = source.image.data;
+      image.alt = "";
+      image.draggable = false;
+      image.loading = "lazy";
+      button.append(image);
+
+      const label = document.createElement("span");
+      label.textContent = source.label;
+      button.append(label);
+
+      button.addEventListener("click", () => {
+        if (editor.selectedId !== source.image.id) {
+          editor.selectedId = source.image.id;
+          editor.crop = { x: 0.5, y: 0.5, size: 1 };
+          avatarPan = null;
+          avatarCropViewport.classList.remove("is-panning");
+        }
+        renderAvatarEditor();
+      });
+      avatarSourceList.append(button);
+    }
+  }
+
+  const selected = selectedAvatarSource(editor);
+  avatarDialogSave.disabled = !selected;
+  avatarClearBtn.disabled = !section.avatar;
+  avatarCropViewport.hidden = !selected;
+  if (!selected) {
+    avatarCropImg.removeAttribute("src");
+    delete avatarCropImg.dataset.sourceId;
+    avatarCropHint.textContent = editor.sources.length
+      ? "选择一张图片开始裁剪"
+      : "板块里没有可用的图片";
+    return;
+  }
+
+  renderAvatarCrop();
+  window.requestAnimationFrame(() => {
+    if (avatarEditor === editor && sectionAvatarDialog.open) renderAvatarCrop();
+  });
+}
+
+function openSectionAvatarDialog(sectionId: string): void {
+  const section = state.doc?.sections.find((item) => item.id === sectionId);
+  if (!section) return;
+
+  const sources = collectSectionAvatarSources(section);
+  const existing = section.avatar;
+  const existingSource = existing
+    ? sources.find((source) => source.image.id === existing.sourceImageId)
+    : undefined;
+  const selectedId = existingSource?.image.id ?? sources[0]?.image.id ?? null;
+  const crop =
+    existingSource && existing
+      ? { x: existing.x, y: existing.y, size: existing.size }
+      : { x: 0.5, y: 0.5, size: 1 };
+
+  avatarEditor = { sectionId, sources, selectedId, crop };
+  avatarPan = null;
+  if (!sectionAvatarDialog.open) sectionAvatarDialog.showModal();
+  renderAvatarEditor();
+  window.requestAnimationFrame(() => {
+    if (avatarEditor && sectionAvatarDialog.open) renderAvatarCrop();
+  });
+}
+
+function closeSectionAvatarDialog(): void {
+  if (sectionAvatarDialog.open) {
+    sectionAvatarDialog.close();
+    return;
+  }
+  avatarEditor = null;
+  avatarPan = null;
+  avatarCropViewport.classList.remove("is-panning");
+  avatarCropImg.removeAttribute("src");
+  delete avatarCropImg.dataset.sourceId;
+}
+
+async function createAvatarThumbnail(
+  image: ImageAsset,
+  crop: AvatarCrop,
+): Promise<{ data: string; width: number; height: number }> {
+  const element = await loadImageElement(image.data);
+  const width = image.width || element.naturalWidth || element.width;
+  const height = image.height || element.naturalHeight || element.height;
+  if (width <= 0 || height <= 0) throw new Error("图片尺寸无效。");
+
+  const minSide = Math.max(1, Math.min(width, height));
+  const side = Math.max(1, Math.min(minSide, crop.size * minSide));
+  const sx = Math.max(0, Math.min(width - side, crop.x * width - side / 2));
+  const sy = Math.max(0, Math.min(height - side, crop.y * height - side / 2));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = AVATAR_THUMBNAIL_SIZE;
+  canvas.height = AVATAR_THUMBNAIL_SIZE;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("无法创建头像画布。");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(
+    element,
+    sx,
+    sy,
+    side,
+    side,
+    0,
+    0,
+    AVATAR_THUMBNAIL_SIZE,
+    AVATAR_THUMBNAIL_SIZE,
+  );
+
+  const data = canvas.toDataURL("image/webp", 0.9);
+  if (!data.startsWith("data:image/")) throw new Error("头像编码失败。");
+  return { data, width: AVATAR_THUMBNAIL_SIZE, height: AVATAR_THUMBNAIL_SIZE };
+}
+
+async function saveSectionAvatar(): Promise<void> {
+  const editor = avatarEditor;
+  const source = editor ? selectedAvatarSource(editor) : null;
+  if (!editor || !source) return;
+
+  avatarDialogSave.disabled = true;
+  try {
+    const crop = { ...editor.crop };
+    clampAvatarCrop(crop, source.image);
+    const thumbnail = await createAvatarThumbnail(source.image, crop);
+    const avatar: SectionAvatar = {
+      sourceImageId: source.image.id,
+      x: crop.x,
+      y: crop.y,
+      size: crop.size,
+      data: thumbnail.data,
+      width: thumbnail.width,
+      height: thumbnail.height,
+      name: source.image.name,
+    };
+    const sectionId = editor.sectionId;
+    closeSectionAvatarDialog();
+    patchSection(sectionId, { avatar });
+    renderArchive();
+  } catch (err) {
+    console.error("生成头像失败", err);
+    await askConfirm(`生成头像失败：${String(err)}`, "知道了");
+  } finally {
+    if (sectionAvatarDialog.open) avatarDialogSave.disabled = false;
+  }
+}
+
+function clearSectionAvatar(): void {
+  const editor = avatarEditor;
+  if (!editor) return;
+  const sectionId = editor.sectionId;
+  closeSectionAvatarDialog();
+  patchSection(sectionId, { avatar: null });
+  renderArchive();
 }
 
 async function addImageToDraft(
@@ -5683,10 +7019,7 @@ async function submitArchiveForm(): Promise<void> {
 /* ---------- 板块 ---------- */
 
 /** 板块不参与时间旅行：名称、标签、备注改了就写进文档。 */
-function patchSection(
-  sectionId: string,
-  patch: Partial<Pick<Section, "name" | "tags" | "note" | "noteSpans">>,
-): void {
+function patchSection(sectionId: string, patch: SectionPatch): void {
   const doc = state.doc;
   if (!doc) return;
   state.doc = updateSection(doc, sectionId, patch);
@@ -5703,6 +7036,10 @@ function syncSidebarSectionName(sectionId: string, name: string): void {
   for (const card of boardEl.querySelectorAll<HTMLElement>(
     `.section-card[data-section-id="${sectionId}"]`,
   )) {
+    const avatar = card.querySelector<HTMLElement>(".section-card__avatar");
+    if (avatar && !avatar.querySelector("img")) {
+      avatar.textContent = sectionAvatarInitial(name);
+    }
     const field = card.querySelector<HTMLElement>(".section-card__name");
     if (!field) continue;
     if (field instanceof HTMLInputElement) {
@@ -5712,6 +7049,16 @@ function syncSidebarSectionName(sectionId: string, name: string): void {
       field.textContent = name;
       field.title = name;
     }
+  }
+
+  // 地图上的板块物件用目标板块名作标签，重命名时一并刷新。
+  const markerLabel = name.trim() || "未命名板块";
+  for (const marker of boardEl.querySelectorAll<HTMLElement>(
+    ".map-marker[data-target-section-id]",
+  )) {
+    if (marker.dataset.targetSectionId !== sectionId) continue;
+    const label = marker.querySelector<HTMLElement>(".map-marker__label");
+    if (label) label.textContent = markerLabel;
   }
 }
 
@@ -7126,6 +8473,10 @@ async function backToPicker(): Promise<void> {
   state.linkPickerTags = [];
   state.linkPreview = null;
   state.textMenu = null;
+  clearMapSelection();
+  clearMapUndoHistory();
+  closeMapContextMenu();
+  closeMapMarkerMenu();
   closeLinkDialog(false);
   closeTextContextMenu();
   closeTagPicker();
@@ -7173,7 +8524,7 @@ function quickNewEntry(): void {
 
   const section = doc.sections.find((item) => item.id === sectionId);
   if (section?.kind === "map") {
-    void addMapEntry(section, at);
+    showToast("地图板块请在地图上右键 → 放置板块物件");
     return;
   }
   addDraftEntry(sectionId, pane.id, at);
@@ -7240,6 +8591,163 @@ function bindEvents(): void {
   mapEntryDialog.addEventListener("cancel", () => {
     state.mapEntry = null;
   });
+
+  mapContextPlaceBtn.addEventListener("click", () => {
+    const target = mapContextTarget;
+    if (!target) return;
+    closeMapContextMenu();
+    openMapPlaceDialog(target.sectionId, target.at, target.x, target.y);
+  });
+
+  mapMarkerMenu.addEventListener("click", (event) => {
+    const element = event.target as Element | null;
+    const toggle = element?.closest<HTMLButtonElement>(
+      ".map-marker-menu__item > .map-marker-menu__toggle",
+    );
+    if (toggle) {
+      event.preventDefault();
+      event.stopPropagation();
+      const item = toggle.parentElement;
+      for (const other of mapMarkerMenu.querySelectorAll<HTMLElement>(
+        ".map-marker-menu__item.is-open",
+      )) {
+        if (other !== item) other.classList.remove("is-open");
+      }
+      item?.classList.toggle("is-open");
+      return;
+    }
+
+    const layerButton = element?.closest<HTMLButtonElement>("[data-marker-layer]");
+    if (layerButton) {
+      if (layerButton.disabled) return;
+      const target = mapMarkerMenuTarget;
+      const action = layerButton.dataset.markerLayer;
+      closeMapMarkerMenu();
+      if (target && action) adjustMapObjectLayer(target, action);
+      return;
+    }
+
+    const actionButton = element?.closest<HTMLButtonElement>("[data-marker-action]");
+    if (!actionButton || actionButton.disabled) return;
+    const target = mapMarkerMenuTarget;
+    const action = actionButton.dataset.markerAction;
+    closeMapMarkerMenu();
+    if (!target || !action) return;
+    if (action === "delete-keyframe") void deleteMapObjectKeyframe(target);
+    else if (action === "delete") void deleteMapObjectEntry(target);
+    else if (action === "toggle-label") toggleMapObjectLabel(target);
+  });
+
+  mapMarkerMenu.addEventListener("mouseleave", () => {
+    for (const item of mapMarkerMenu.querySelectorAll<HTMLElement>(
+      ".map-marker-menu__item.is-open",
+    )) {
+      item.classList.remove("is-open");
+    }
+  });
+
+  avatarDialogCancel.addEventListener("click", () => sectionAvatarDialog.close());
+  avatarDialogSave.addEventListener("click", () => void saveSectionAvatar());
+  avatarClearBtn.addEventListener("click", clearSectionAvatar);
+  sectionAvatarDialog.addEventListener("close", () => {
+    avatarEditor = null;
+    avatarPan = null;
+    avatarCropViewport.classList.remove("is-panning");
+    avatarCropImg.removeAttribute("src");
+    delete avatarCropImg.dataset.sourceId;
+  });
+  avatarCropViewport.addEventListener(
+    "wheel",
+    (event) => {
+      const editor = avatarEditor;
+      const source = editor ? selectedAvatarSource(editor) : null;
+      if (!editor || !source) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const rect = avatarCropViewport.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const mx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      const my = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+      const minSide = Math.max(1, Math.min(source.image.width, source.image.height));
+      const oldSide = editor.crop.size * minSide;
+      const sourceX = editor.crop.x * source.image.width - oldSide / 2 + mx * oldSide;
+      const sourceY = editor.crop.y * source.image.height - oldSide / 2 + my * oldSide;
+      const factor = Math.exp(-event.deltaY * 0.0015);
+      const nextSize = Math.min(
+        1,
+        Math.max(AVATAR_MIN_CROP, editor.crop.size / factor),
+      );
+      const nextSide = nextSize * minSide;
+      editor.crop.size = nextSize;
+      editor.crop.x =
+        (sourceX + (0.5 - mx) * nextSide) / source.image.width;
+      editor.crop.y =
+        (sourceY + (0.5 - my) * nextSide) / source.image.height;
+      clampAvatarCrop(editor.crop, source.image);
+      renderAvatarCrop();
+    },
+    { passive: false },
+  );
+  avatarCropViewport.addEventListener("dblclick", (event) => {
+    const editor = avatarEditor;
+    if (!editor) return;
+    event.preventDefault();
+    editor.crop = { x: 0.5, y: 0.5, size: 1 };
+    renderAvatarCrop();
+  });
+  avatarCropViewport.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const editor = avatarEditor;
+    const source = editor ? selectedAvatarSource(editor) : null;
+    if (!editor || !source) return;
+    event.preventDefault();
+
+    const minSide = Math.max(1, Math.min(source.image.width, source.image.height));
+    avatarPan = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      cropX: editor.crop.x,
+      cropY: editor.crop.y,
+      sidePx: editor.crop.size * minSide,
+      viewportWidth: Math.max(1, avatarCropViewport.clientWidth),
+      imageWidth: source.image.width,
+      imageHeight: source.image.height,
+    };
+    avatarCropViewport.classList.add("is-panning");
+    try {
+      avatarCropViewport.setPointerCapture(event.pointerId);
+    } catch {
+      // 不支持指针捕获时窗口级监听仍可兜底
+    }
+  });
+  window.addEventListener("pointermove", (event) => {
+    const pan = avatarPan;
+    const editor = avatarEditor;
+    if (!pan || !editor || event.pointerId !== pan.pointerId) return;
+    const source = selectedAvatarSource(editor);
+    if (!source) return;
+    event.preventDefault();
+    editor.crop.x =
+      pan.cropX -
+      ((event.clientX - pan.startX) * (pan.sidePx / pan.viewportWidth)) /
+        pan.imageWidth;
+    editor.crop.y =
+      pan.cropY -
+      ((event.clientY - pan.startY) * (pan.sidePx / pan.viewportWidth)) /
+        pan.imageHeight;
+    clampAvatarCrop(editor.crop, source.image);
+    renderAvatarCrop();
+  });
+  const endAvatarPan = (event: PointerEvent): void => {
+    if (!avatarPan || event.pointerId !== avatarPan.pointerId) return;
+    avatarPan = null;
+    avatarCropViewport.classList.remove("is-panning");
+  };
+  window.addEventListener("pointerup", endAvatarPan);
+  window.addEventListener("pointercancel", endAvatarPan);
+
   imagePreviewClose.addEventListener("click", () => imagePreviewDialog.close());
   imagePreviewDialog.addEventListener("close", () => {
     imagePreviewImg.removeAttribute("src");
@@ -7407,11 +8915,20 @@ function bindEvents(): void {
   });
 
   window.addEventListener("resize", closeSectionContextMenu);
+  window.addEventListener("resize", closeMapContextMenu);
+  window.addEventListener("resize", closeMapMarkerMenu);
   window.addEventListener("blur", () => {
     if (paneSplitDrag) cleanupPaneSplit();
     if (mapMarkerDrag) cleanupMapMarkerDrag();
+    if (mapTransformDrag) onMapTransformCancel();
     if (mapPanDrag) endMapPan();
     if (splitDividerDrag) endSplitDividerDrag();
+    if (avatarPan) {
+      avatarPan = null;
+      avatarCropViewport.classList.remove("is-panning");
+    }
+    closeMapContextMenu();
+    closeMapMarkerMenu();
   });
 
   // tauri.conf.json 关掉了 WebView2 原生拖放处理器，HTML5 拖拽才能用；
@@ -7691,6 +9208,8 @@ function bindEvents(): void {
       if (entryJump.matches(":popover-open")) closeEntryJump();
       if (entryMenu.matches(":popover-open")) closeEntryMenu();
       if (entryPicker.matches(":popover-open")) closeEntryPicker();
+      closeMapContextMenu();
+      closeMapMarkerMenu();
       if (state.textMenu) closeTextContextMenu();
       if (state.inlineTagPicker) closeTagPicker();
       if (state.linkPreview && !state.linkPreview.pinned) closeLinkPreview();
@@ -7859,45 +9378,125 @@ function bindEvents(): void {
     });
   });
 
+  boardEl.addEventListener("contextmenu", (event) => {
+    const target = event.target as Element | null;
+    const viewport = target?.closest<HTMLElement>(".map-viewport");
+    const paneEl = target?.closest<HTMLElement>(".pane");
+    const doc = state.doc;
+    if (!viewport || !paneEl || !doc) return;
+
+    const pane = state.panes.find((item) => item.id === paneEl.dataset.paneId);
+    const section = doc.sections.find((item) => item.id === pane?.sectionId);
+    if (!pane || !section || section.kind !== "map") return;
+
+    const marker = target?.closest<HTMLElement>(
+      ".map-marker--section[data-entry-id]",
+    );
+    if (marker) {
+      const entryId = marker.dataset.entryId;
+      if (!entryId) return;
+      event.preventDefault();
+      closeTextContextMenu();
+      closeSectionContextMenu();
+      closeSectionMenu();
+      closeNewSectionMenu();
+      closeMapContextMenu();
+      closeLinkPreview();
+      setActivePane(pane.id);
+      setMapSelection(pane.id, section.id, entryId);
+      viewport.focus({ preventScroll: true });
+      openMapMarkerMenu({
+        paneId: pane.id,
+        sectionId: section.id,
+        entryId,
+        at: [...paneDisplayCursor(pane)],
+        x: event.clientX,
+        y: event.clientY,
+        targetName:
+          marker.querySelector<HTMLElement>(".map-marker__label")?.textContent?.trim() ||
+          "板块物件",
+      });
+      return;
+    }
+
+    const world = viewport.querySelector<HTMLElement>(".map-world");
+    if (!world) return;
+
+    const rect = world.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    event.preventDefault();
+    closeTextContextMenu();
+    closeSectionContextMenu();
+    closeSectionMenu();
+    closeNewSectionMenu();
+    closeLinkPreview();
+    closeMapMarkerMenu();
+
+    openMapContextMenu(
+      {
+        sectionId: section.id,
+        at: [...paneDisplayCursor(pane)],
+        x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+        y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+      },
+      event.clientX,
+      event.clientY,
+    );
+  });
+
   boardEl.addEventListener("mouseover", (event) => {
-    if (!contextMenu.hidden || linkDialog.open) return;
+    if (
+      !contextMenu.hidden ||
+      !mapContextMenu.hidden ||
+      !mapMarkerMenu.hidden ||
+      linkDialog.open
+    ) {
+      return;
+    }
 
     const target = event.target as Element | null;
-    const link = target?.closest<HTMLElement>(".ref");
-    if (!link || !boardEl.contains(link)) return;
-
-    const sectionId = link.dataset.sectionId;
-    if (!sectionId) return;
+    const hit = linkPreviewHit(target);
+    if (!hit || !boardEl.contains(hit.root)) return;
+    if (
+      hit.root.classList.contains("map-marker") &&
+      (mapMarkerDrag ||
+        mapTransformDrag ||
+        mapPanDrag ||
+        performance.now() < mapPreviewSuppressedUntil)
+    ) {
+      return;
+    }
 
     clearLinkPreviewTimer();
     if (state.linkPreview?.pinned) return;
 
-    if (state.linkPreview?.sectionId === sectionId) {
-      state.linkPreview.anchor = link;
-      positionLinkPreview(link);
+    if (state.linkPreview?.sectionId === hit.sectionId) {
+      state.linkPreview.anchor = hit.anchor;
+      positionLinkPreview(hit.anchor);
       return;
     }
 
     linkPreviewTimer = window.setTimeout(() => {
       linkPreviewTimer = undefined;
-      showLinkPreview(sectionId, link);
+      showLinkPreview(hit.sectionId, hit.anchor);
     }, 250);
   });
 
   boardEl.addEventListener("mouseout", (event) => {
     const target = event.target as Element | null;
-    const link = target?.closest<HTMLElement>(".ref");
-    if (!link) return;
+    const hit = linkPreviewHit(target);
+    if (!hit) return;
 
     const related = event.relatedTarget as Node | null;
-    if (related && (link.contains(related) || linkPreview.contains(related))) return;
+    if (related && (hit.root.contains(related) || linkPreview.contains(related))) return;
     scheduleLinkPreviewClose();
   });
 
   boardEl.addEventListener("mousedown", (event) => {
     const target = event.target as Element | null;
-    const link = target?.closest<HTMLElement>(".ref");
-    if (!link) return;
+    const hit = linkPreviewHit(target);
+    if (!hit) return;
 
     clearLinkPreviewTimer();
     if (!state.linkPreview?.pinned) closeLinkPreview();
@@ -7946,6 +9545,22 @@ function bindEvents(): void {
     if (!sectionContextMenu.hidden && !sectionContextMenu.contains(target)) {
       closeSectionContextMenu();
     }
+    if (!mapContextMenu.hidden && !mapContextMenu.contains(target)) {
+      closeMapContextMenu();
+    }
+    if (!mapMarkerMenu.hidden && !mapMarkerMenu.contains(target)) {
+      closeMapMarkerMenu();
+    }
+    if (mapSelection) {
+      const targetElement = target instanceof Element ? target : null;
+      if (
+        !targetElement?.closest(".map-viewport") &&
+        !targetElement?.closest(".map-marker-menu") &&
+        !targetElement?.closest("dialog")
+      ) {
+        clearMapSelection();
+      }
+    }
     if (!inlineTagPickerEl.hidden && !inlineTagPickerEl.contains(target)) closeTagPicker();
 
     if (state.linkPreview && !linkPreview.contains(target)) {
@@ -7967,6 +9582,8 @@ function bindEvents(): void {
       closeTagPicker();
       closeLinkPreview();
       closeSectionContextMenu();
+      closeMapContextMenu();
+      closeMapMarkerMenu();
       return;
     }
 
@@ -8003,6 +9620,33 @@ function bindEvents(): void {
       return;
     }
     if (typing) return;
+
+    if (
+      event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      (event.key === "z" || event.key === "Z") &&
+      !mapMarkerDrag &&
+      !mapTransformDrag &&
+      !mapPanDrag
+    ) {
+      if (undoMapAction()) {
+        event.preventDefault();
+        return;
+      }
+    }
+
+    if (
+      event.key === "Delete" &&
+      mapSelection &&
+      state.activePaneId === mapSelection.paneId &&
+      !mapMarkerDrag &&
+      !mapTransformDrag
+    ) {
+      event.preventDefault();
+      void deleteSelectedMapObject();
+      return;
+    }
 
     // 地图视口：WASD 平移当前活动分屏里的地图（不占用时间轴的左右键）。
     if (!event.ctrlKey && !event.altKey && !event.metaKey) {

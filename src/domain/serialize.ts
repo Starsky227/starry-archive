@@ -12,6 +12,7 @@ import type {
   MapPosition,
   Revision,
   Section,
+  SectionAvatar,
   SectionMap,
   TextSpan,
   TimeUnit,
@@ -154,6 +155,42 @@ function toSpans(raw: unknown, text: string): TextSpan[] {
   return normalizeSpans(text.length, spans);
 }
 
+function toSectionAvatar(raw: unknown): SectionAvatar | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.data !== "string" || !record.data.startsWith("data:image/")) {
+    return undefined;
+  }
+  const width =
+    typeof record.width === "number" && Number.isFinite(record.width)
+      ? Math.round(record.width)
+      : 0;
+  const height =
+    typeof record.height === "number" && Number.isFinite(record.height)
+      ? Math.round(record.height)
+      : 0;
+  if (width <= 0 || height <= 0) return undefined;
+
+  const x =
+    typeof record.x === "number" && Number.isFinite(record.x) ? clampUnit(record.x) : 0.5;
+  const y =
+    typeof record.y === "number" && Number.isFinite(record.y) ? clampUnit(record.y) : 0.5;
+  const size =
+    typeof record.size === "number" && Number.isFinite(record.size)
+      ? Math.min(1, Math.max(0.05, record.size))
+      : 1;
+  return {
+    sourceImageId: typeof record.sourceImageId === "string" ? record.sourceImageId : "",
+    x,
+    y,
+    size,
+    data: record.data,
+    width,
+    height,
+    name: typeof record.name === "string" && record.name ? record.name : "图片",
+  };
+}
+
 function toSections(raw: unknown): Section[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((item) => {
@@ -178,6 +215,8 @@ function toSections(raw: unknown): Section[] {
       section.updatedAt = record.updatedAt;
     }
     if (noteSpans.length > 0) section.noteSpans = noteSpans;
+    const avatar = toSectionAvatar(record.avatar);
+    if (avatar) section.avatar = avatar;
     return [section];
   });
 }
@@ -213,6 +252,21 @@ function toEntries(raw: unknown): Entry[] {
       if (images.length > 0) parsed.images = images;
       const mapPos = toMapPosition(revision.mapPos);
       if (mapPos) parsed.mapPos = mapPos;
+      if (typeof revision.mapTargetSectionId === "string" && revision.mapTargetSectionId.trim()) {
+        parsed.mapTargetSectionId = revision.mapTargetSectionId;
+      }
+      if (typeof revision.mapRotation === "number" && Number.isFinite(revision.mapRotation)) {
+        parsed.mapRotation = Math.min(360, Math.max(0, revision.mapRotation));
+      }
+      if (typeof revision.mapScale === "number" && Number.isFinite(revision.mapScale)) {
+        parsed.mapScale = Math.min(3, Math.max(0.25, revision.mapScale));
+      }
+      if (typeof revision.mapLayer === "number" && Number.isFinite(revision.mapLayer)) {
+        parsed.mapLayer = Math.max(0, Math.round(revision.mapLayer));
+      }
+      if (typeof revision.mapShowLabel === "boolean") {
+        parsed.mapShowLabel = revision.mapShowLabel;
+      }
       return [parsed];
     });
 

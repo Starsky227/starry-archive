@@ -399,6 +399,45 @@ test("地图底图、图片条目和位置随存档往返", () => {
   assert.deepEqual(projected.mapPos, { x: 0.25, y: 0.75 });
 });
 
+test("地图板块物件保存目标板块、旋转和缩放", () => {
+  let doc = newArchive("地图档案", defaultUnits());
+  doc = addSection(doc, { name: "目标板块", tags: [] });
+  const targetId = doc.sections[0].id;
+  doc = addSection(doc, {
+    name: "地图",
+    tags: [],
+    kind: "map",
+    map: { background: sampleImage("bg") },
+  });
+  const mapId = doc.sections[doc.sections.length - 1].id;
+  const built = addEntry(doc, mapId, NOV1, {
+    title: "目标板块",
+    body: "",
+    mapPos: { x: 0.3, y: 0.4 },
+    mapTargetSectionId: targetId,
+    mapRotation: 45,
+    mapScale: 1.5,
+    mapLayer: 3,
+    mapShowLabel: false,
+  });
+
+  const restored = parseArchive(serializeArchive(built.doc));
+  assert.ok(restored);
+  const revision = restored.entries.find((entry) => entry.sectionId === mapId)?.revisions[0];
+  assert.equal(revision?.mapTargetSectionId, targetId);
+  assert.equal(revision?.mapRotation, 45);
+  assert.equal(revision?.mapScale, 1.5);
+  assert.equal(revision?.mapLayer, 3);
+  assert.equal(revision?.mapShowLabel, false);
+
+  const projected = projectSections(restored, NOV1).find((item) => item.section.id === mapId);
+  assert.equal(projected?.entries[0].mapTargetSectionId, targetId);
+  assert.equal(projected?.entries[0].mapRotation, 45);
+  assert.equal(projected?.entries[0].mapScale, 1.5);
+  assert.equal(projected?.entries[0].mapLayer, 3);
+  assert.equal(projected?.entries[0].mapShowLabel, false);
+});
+
 test("saveRevision 不传 images 时保留旧图片，传空数组才清空", () => {
   let doc = newArchive("图片档案", defaultUnits());
   doc = addSection(doc, { name: "图文", tags: [] });
@@ -435,6 +474,35 @@ test("地图条目隐藏再找回仍保留图片和位置", () => {
   doc = restoreEntryAt(doc, built.entryId, NOV3);
   const revision = doc.entries[0].revisions.find((item) => item.stamp.join() === NOV3.join());
   assert.equal(revision?.images?.[0].id, "marker");
+  assert.deepEqual(revision?.mapPos, { x: 0.4, y: 0.6 });
+});
+
+test("地图板块物件隐藏再找回仍保留目标、旋转和缩放", () => {
+  let doc = newArchive("地图档案", defaultUnits());
+  doc = addSection(doc, { name: "目标", tags: [] });
+  const targetId = doc.sections[0].id;
+  doc = addSection(doc, { name: "地图", tags: [], kind: "map", map: { background: null } });
+  const mapId = doc.sections[1].id;
+  const built = addEntry(doc, mapId, NOV1, {
+    title: "目标",
+    body: "",
+    mapPos: { x: 0.4, y: 0.6 },
+    mapTargetSectionId: targetId,
+    mapRotation: 90,
+    mapScale: 1.25,
+    mapLayer: 4,
+    mapShowLabel: false,
+  });
+  doc = removeEntryAt(built.doc, built.entryId, NOV3);
+  doc = restoreEntryAt(doc, built.entryId, NOV3);
+  const revision = doc.entries.find((entry) => entry.sectionId === mapId)?.revisions.find(
+    (item) => item.stamp.join() === NOV3.join(),
+  );
+  assert.equal(revision?.mapTargetSectionId, targetId);
+  assert.equal(revision?.mapRotation, 90);
+  assert.equal(revision?.mapScale, 1.25);
+  assert.equal(revision?.mapLayer, 4);
+  assert.equal(revision?.mapShowLabel, false);
   assert.deepEqual(revision?.mapPos, { x: 0.4, y: 0.6 });
 });
 
