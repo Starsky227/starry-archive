@@ -466,12 +466,14 @@
 
     <!-- ========== 图片预览 ========== -->
     <dialog id="image-preview-dialog" class="dialog image-preview-dialog">
-      <div class="form">
-        <img id="image-preview-img" class="image-preview-dialog__img" alt="" />
-        <p id="image-preview-caption" class="dialog__text"></p>
-        <div class="dialog__actions">
-          <div class="spacer"></div>
-          <button id="image-preview-close" class="btn" type="button">关闭</button>
+      <div class="image-preview">
+        <div class="image-preview__bar">
+          <span id="image-preview-caption" class="image-preview__name"></span>
+          <button id="image-preview-close" class="icon-btn image-preview__close" type="button" title="关闭" aria-label="关闭">✕</button>
+        </div>
+        <div id="image-preview-viewport" class="image-preview__viewport">
+          <img id="image-preview-img" class="image-preview__img" alt="" />
+          <div class="image-preview__hint">滚轮缩放 · 拖动平移 · 双击复位</div>
         </div>
       </div>
     </dialog>

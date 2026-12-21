@@ -1,6 +1,6 @@
 [package]
 name = "starry-archive"
-version = "0.4.3"
+version = "0.4.4"
 description = "星空档案馆 — 本地离线笔记"
 authors = ["Starsky227"]
 edition = "2024"
@@ -24,8 +24,10 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Word 导入导出：只做文本/标题，不需要图片解码；关掉默认的 image 依赖
-docx-rs = { version = "0.4.22", default-features = false }
+# Word 导入导出：启用 image 特性以读取 Word 里的 JPEG/PNG 等嵌入图片；
+# 导出图片时前端先转成 PNG，再用 docx-rs 写入。
+docx-rs = "0.4.22"
+base64 = "0.22"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

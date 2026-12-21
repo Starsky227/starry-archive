@@ -38,9 +38,9 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 6. **时间轴联动**：构造 `Timeline`，`onCursor` 回调里只做 `state.cursor = stamp; renderView()`；反向操作（跳转/缩放/适配/步进）调 `Timeline` 的方法。
 7. **草稿与保存**：见「草稿模型」和「落盘调度」。
 8. **对话框与浮层**：4 个 `<dialog>` 用 `showModal()` / `close()`；7 个 `popover` 用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
-9. **富文本编辑**：正文与板块备注使用 `editor/rich-text.ts`；每次输入把 DOM 序列化成 `{ text, spans }`，再交给草稿或 `updateSection`。格式工具栏是全局单例，按选区显示。行内引用由 `app.ts` 做事件委托：右键 `[引用]` 打开板块选择器（选中文字会预填搜索；标签按使用板块数降序、同次数按字母排序），`Ctrl+点击` 跳转，双击选中链接文字改名，悬停显示整个板块内容并可图钉固定；预览里的「打开板块」可拖到任意分屏。
+9. **富文本编辑**：正文与板块备注使用 `editor/rich-text.ts`；每次输入把 DOM 序列化成 `{ text, spans }`，再交给草稿或 `updateSection`。格式工具栏是全局单例，按选区显示。行内引用由 `app.ts` 做事件委托：右键 `[引用]` 打开板块选择器（选中文字会预填搜索；标签按使用板块数降序、同次数按字母排序），`Ctrl+点击` 跳转，双击选中链接文字改名，悬停显示整个板块内容并可图钉固定；预览里的「打开板块」可拖到任意分屏。行内图片按住可拖到正文其他位置（同一 DOM img 移动后重新序列化），双击打开预览；预览视口支持滚轮缩放、拖动平移、双击复位。
 10. **行内标签**：右键正文 → `插入标签` 打开小浮窗，可选「临时」或「待更新」；临时标签在游标晚于写入时间点时自动变待更新。`app.ts` 在侧栏板块行和板块内跳转列表上加橙色圆点，并在当前板块有看不到的待更新标签时显示顶部/底部快速跳转按钮。
-11. **Word 导入导出**：选文件 → 解析 → （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出）。
+11. **Word 导入导出**：选文件 → 解析（图片 data URL 在应用层转成 WebP）→ （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出；导出前把图片转 PNG 放进 `DocxRun.image`）。
 12. **落盘调度与关窗**：`persist()`（250ms 防抖）/ `flush()` / 未命名档案的首次保存 / `onCloseRequested` 三选一。
 13. **检查更新**：`checkForUpdates()` 在 Tauri 里优先用 `@tauri-apps/plugin-updater` 读取 `latest.json`，发现新版本时用 `askChoice()` 给出「立刻更新软件 / 前往发布页手动下载 / 稍后」；选择立即更新会调用 `downloadAndInstall({restartAfterInstall:true})` 并显示下载进度，失败或浏览器预览时回退到 GitHub release API 的手动下载路径。入口是档案库顶栏按钮 `#btn-check-update`。
 
@@ -93,7 +93,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 ### 图片与地图模型
 
 - `ImageAsset` = `{ id, data, width, height, name }`，`data` 是 `data:image/...;base64,...`，直接内嵌进 `.stararchive`；`src/media/image.ts` 负责文件选择、`canvas` 缩放和 WebP 编码（条目图长边 2000px，底图 4096px）。
-- 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。
+- 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。编辑器拖拽图片时移动 DOM 节点后重新序列化，不手工改 spans。
 - 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；地图条目取 `Revision.images[0]`，坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。
 - `mapSectionCard()` 渲染 `.map-viewport`（固定裁剪）+ `.map-world`（底图像素世界层，`translate/scale`）；标记绝对定位在 world 里。滚轮围绕鼠标缩放、拖拽/WASD 平移、双击复位，状态按 `paneId::sectionId` 存在模块级 `mapViewStates`，不写存档。
 - 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/拖动条目写入冻结时间点。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
@@ -136,15 +136,15 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 置顶标签 `#pinned-tags` | 已选未置顶的标签临时排最前 + 真正置顶的标签；chip 点击切筛选，`Ctrl+点击` 切置顶；☆/★ 普通点击不动作 |
 | 全部标签 `#tags-popover` | 原生 popover，左上角对准按钮右上角、宽度=侧栏宽、向右展开；空查询按 `Intl.Collator("zh-Hans-CN")` 拼音排序，搜索为「包含 + 子序列」模糊匹配；点标签加入/移出筛选且不关浮层 |
 | 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。单击只选（和右侧展示解耦），拖到任意分屏或 Enter 打开；标签筛选只影响排序和高亮；`.is-active` = 任一分屏已打开，`.is-active-pane` = 活动分屏正在显示 |
-| 板块右键 `#section-context-menu` | 打开板块 / 复制板块（复制全部版本，选中副本但不切换版面）；点外部、`Esc`、侧栏滚动、resize、重绘时关闭；右键同时屏蔽 WebView2 原生菜单 |
+| 板块右键 `#section-context-menu` | 打开板块 / 复制板块 / 删除板块；点外部、`Esc`、侧栏滚动、resize、重绘时关闭；右键同时屏蔽 WebView2 原生菜单 |
 | 分屏 `#board .pane` / `.pane-split` | 递归分屏树；`.pane__scroll` 各自滚动；`.pane__split-handle` 是右上角三角；`.pane.is-frozen` 是浅蓝光晕的冻结分屏（仍可编辑） |
 | 冻结时间浮窗 `#frozen-time-popover` | `❄ 时间点` 徽标打开；迷你 `Timeline`（默认刻度 ≤90px）调整当前分屏的 `frozenCursor`，右上角 `− / ＋` 缩放，不重复显示时间；renderView 不关闭 |
 | 分屏三角 `.pane__split-handle` | Pointer Events：拖左/下超过 26px 分屏，拖右/上合并；`#pane-split-preview` 预览落点 |
 | 分屏边界 `.pane-split__divider` | 拖动调整两侧比例，双击恢复 1:1，方向键微调；合并时 `.pane.is-merge-target` 显示「即将关闭」浅蓝遮罩 |
 | 地图板块 `.section-card--map` | `.map-viewport` + `.map-world`；滚轮缩放、拖拽/WASD 平移、双击复位；⋮ 菜单导入底图/导出 PNG；拖动标记写位置关键帧 |
 | 地图视口 `.map-viewport` | `mapViewStates` 按 pane + section 保存 `{zoom,x,y}`；最小缩放=复位大小并居中锁定；不写存档 |
-| 行内图片 `.rich-editor__inline-image` | 正文里的原子图片（随文字排版）；点击 `#image-preview-dialog` 预览，Backspace/Delete 删除 |
-| 图片资产 `src/media/image.ts` | 文件选择、缩放、WebP 编码；`pickImageAsset()` / `loadImageElement()` |
+| 行内图片 `.rich-editor__inline-image` | 正文里的原子图片（随文字排版，可拖拽调整位置）；双击 `#image-preview-dialog` 预览（视口滚轮缩放/拖动平移/双击复位），Backspace/Delete 删除 |
+| 图片资产 `src/media/image.ts` | 文件选择、缩放、WebP 编码；`pickImageAsset()` / `loadImageElement()`；Word 用 `imageAssetFromDataUrl()` / `imagePngDataUrl()` |
 | 冻结按钮 `.section-card__freeze` | 板块头「跳转」右边的 ❄；冻结把 `frozenCursor` 锁在当前 `state.cursor`，取消冻结立即回到全局游标 |
 
 ### 对话框（`<dialog>`）
@@ -155,7 +155,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.3 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.4 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
@@ -244,9 +244,9 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 ## Word 流程（本层侧）
 
-- **匹配导入**：板块 ⋮ → 用 Word 匹配导入… → 解析 Word → 弹出 `#match-dialog`：左侧当前时间点可见条目、右侧 Word 条目；`autoMatchTitles()` 先精确后相似自动连接，用户可点击两栏手动连接/解除，也可用两侧「＋ 空条目」加槽位（左=新建条目，右=保持不变）→ 确认框写明更新/新建/保持/未连接条数 → 先确保有保存路径、`flush()` 并备份 `<存档路径>.bak` → `applyMatchedImport()`：已有条目 `saveRevision`（entry id 不变），新槽位 `addEntry`；**不调用 `removeEntryAt`**。
-- **新建板块导入**：＋ 板块 → 从 Word 导入为新板块 → 文件名作板块名、前言作备注、条目写在当前时间点；缺 Heading 1 或含表格/图片时额外确认。
-- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的内容不包含这些草稿」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；字色、字号、对齐等仍不导出。
+- **匹配导入**：板块 ⋮ → 用 Word 匹配导入… → 解析 Word → 弹出 `#match-dialog`：左侧当前时间点可见条目、右侧 Word 条目；`autoMatchTitles()` 先精确后相似自动连接，用户可点击两栏手动连接/解除，也可用两侧「＋ 空条目」加槽位（左=新建条目，右=保持不变）→ 确认框写明更新/新建/保持/未连接条数 → 先确保有保存路径、`flush()` 并备份 `<存档路径>.bak` → 应用前在浏览器里把 Word 图片转成 WebP 资产、生成零宽 image span → `applyMatchedImport()`：已有条目 `saveRevision`（entry id 不变，spans/images 一并写入），新槽位 `addEntry`；**不调用 `removeEntryAt`**。
+- **新建板块导入**：＋ 板块 → 从 Word 导入为新板块 → 文件名作板块名、前言作备注、条目写在当前时间点（带行内图片）；缺 Heading 1、含表格或前言含图片时额外确认，前言图片会跳过。
+- **导出**：板块 ⋮ → 导出 Word…；有草稿时警告「导出的内容不包含这些草稿」；默认文件名是板块名，自动补 `.docx`；板块默认备注不导出。导出正文保留粗体/斜体/下划线/删除线，正文段落默认无段前/段后间距；行内引用只输出显示文字、不生成 Word 超链接；正文图片按原位置写成 inline 图片（前端先用 `imagePngDataUrl()` 转 PNG），超宽图片按正文宽度缩放；首个标题前/板块备注图片、地图图片不导出。
 
 ## 待办
 

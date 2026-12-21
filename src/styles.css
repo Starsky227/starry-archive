@@ -1300,16 +1300,78 @@ body.is-map-panning .map-viewport {
   border-radius: 8px;
 }
 
-.image-preview-dialog {
-  max-width: min(92vw, 980px);
+dialog.image-preview-dialog {
+  width: min(96vw, 1400px);
+  max-width: none;
+  padding: 0;
+  overflow: hidden;
 }
 
-.image-preview-dialog__img {
+.image-preview__bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-solid);
+}
+
+.image-preview__name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-preview__close {
+  flex: 0 0 auto;
+  font-size: 15px;
+}
+
+.image-preview__viewport {
+  position: relative;
+  width: 100%;
+  height: min(82vh, calc(100vh - 96px));
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(70, 94, 158, 0.1), transparent 60%),
+    #0a1020;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.image-preview__viewport.is-panning {
+  cursor: grabbing;
+}
+
+.image-preview__img {
+  position: absolute;
+  left: 0;
+  top: 0;
   display: block;
-  max-width: 100%;
-  max-height: 70vh;
-  margin: 0 auto;
-  border-radius: 10px;
+  max-width: none;
+  max-height: none;
+  border-radius: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.image-preview__hint {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(8, 13, 26, 0.62);
+  color: rgba(222, 231, 255, 0.65);
+  font-size: 11px;
+  pointer-events: none;
 }
 
 .section-link__kind {
@@ -1714,7 +1776,49 @@ body.is-entry-dragging * {
   border-radius: 6px;
   vertical-align: middle;
   object-fit: contain;
-  cursor: zoom-in;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.rich-editor__inline-image:active {
+  cursor: grabbing;
+}
+
+.rich-editor__inline-image.is-image-drag-source {
+  opacity: 0.35;
+}
+
+.rich-editor__image-ghost {
+  position: fixed;
+  z-index: 120;
+  display: block;
+  object-fit: contain;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-solid);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  opacity: 0.88;
+  pointer-events: none;
+}
+
+.image-drop-indicator {
+  position: fixed;
+  z-index: 119;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgba(10, 16, 32, 0.7);
+  pointer-events: none;
+}
+
+.image-drop-indicator[hidden] {
+  display: none;
+}
+
+body.is-dragging-inline-image {
+  user-select: none;
+  cursor: grabbing;
 }
 
 /* ---------- 文字格式工具栏 ---------- */

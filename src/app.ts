@@ -85,13 +85,16 @@ import {
   textRuns,
   type DocxContent,
   type DocxExportContent,
+  type DocxImageData,
 } from "./docx.ts";
 import { Timeline, type TimelineDocument } from "./ui/timeline.ts";
 import {
   INLINE_MAX_SIZE,
   MAP_MAX_SIZE,
   downloadBlob,
+  imageAssetFromDataUrl,
   imageAssetFromFile,
+  imagePngDataUrl,
   loadImageElement,
   pickImageAsset,
 } from "./media/image.ts";
@@ -175,6 +178,7 @@ const mapEntryDeleteBtn = must<HTMLButtonElement>("#map-entry-delete");
 const mapEntryCancelBtn = must<HTMLButtonElement>("#map-entry-cancel");
 const mapEntrySaveBtn = must<HTMLButtonElement>("#map-entry-save");
 const imagePreviewDialog = must<HTMLDialogElement>("#image-preview-dialog");
+const imagePreviewViewport = must<HTMLElement>("#image-preview-viewport");
 const imagePreviewImg = must<HTMLImageElement>("#image-preview-img");
 const imagePreviewCaption = must<HTMLElement>("#image-preview-caption");
 const imagePreviewClose = must<HTMLButtonElement>("#image-preview-close");
@@ -1560,7 +1564,16 @@ function openSectionContextMenu(sectionId: string, x: number, y: number): void {
   copy.dataset.sectionContextAction = "duplicate";
   copy.textContent = "复制板块";
 
-  sectionContextMenu.append(open, copy);
+  const separator = document.createElement("div");
+  separator.className = "context-menu__sep";
+
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.dataset.sectionContextAction = "delete";
+  remove.className = "is-danger";
+  remove.textContent = "删除板块";
+
+  sectionContextMenu.append(open, copy, separator, remove);
   sectionContextMenu.hidden = false;
 
   const width = sectionContextMenu.offsetWidth;
@@ -5135,12 +5148,83 @@ function openFrozenTimePopover(paneId: string, trigger: HTMLElement): void {
 
 /* ---------- 图片预览 ---------- */
 
+interface ImagePreviewView {
+  zoom: number;
+  x: number;
+  y: number;
+  imageWidth: number;
+  imageHeight: number;
+}
+
+let imagePreviewView: ImagePreviewView | null = null;
+let imagePreviewPan: {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originX: number;
+  originY: number;
+} | null = null;
+
+function fitImagePreviewView(): ImagePreviewView | null {
+  const width = imagePreviewViewport.clientWidth;
+  const height = imagePreviewViewport.clientHeight;
+  const imageWidth = imagePreviewImg.naturalWidth || imagePreviewImg.width;
+  const imageHeight = imagePreviewImg.naturalHeight || imagePreviewImg.height;
+  if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return null;
+
+  const zoom = Math.min(width / imageWidth, height / imageHeight) * 0.96;
+  return {
+    zoom,
+    x: (width - imageWidth * zoom) / 2,
+    y: (height - imageHeight * zoom) / 2,
+    imageWidth,
+    imageHeight,
+  };
+}
+
+function clampImagePreviewView(view: ImagePreviewView): void {
+  const width = imagePreviewViewport.clientWidth;
+  const height = imagePreviewViewport.clientHeight;
+  const minZoom =
+    Math.min(width / view.imageWidth, height / view.imageHeight) * 0.96;
+  if (view.zoom < minZoom) view.zoom = minZoom;
+
+  const imageWidth = view.imageWidth * view.zoom;
+  const imageHeight = view.imageHeight * view.zoom;
+  if (imageWidth <= width) view.x = (width - imageWidth) / 2;
+  else view.x = Math.min(0, Math.max(width - imageWidth, view.x));
+  if (imageHeight <= height) view.y = (height - imageHeight) / 2;
+  else view.y = Math.min(0, Math.max(height - imageHeight, view.y));
+}
+
+function applyImagePreviewView(view: ImagePreviewView): void {
+  imagePreviewImg.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`;
+}
+
+function resetImagePreviewView(): void {
+  const view = fitImagePreviewView();
+  if (!view) return;
+  imagePreviewView = view;
+  applyImagePreviewView(view);
+}
+
 function openImagePreview(image: ImageAsset, caption: string): void {
   imagePreviewImg.src = image.data;
   imagePreviewImg.alt = image.name;
+  imagePreviewImg.width = image.width;
+  imagePreviewImg.height = image.height;
+  imagePreviewImg.style.width = `${image.width}px`;
+  imagePreviewImg.style.height = `${image.height}px`;
   imagePreviewCaption.textContent =
     caption || `${image.name} · ${image.width} × ${image.height}`;
+  imagePreviewCaption.title = imagePreviewCaption.textContent;
+  imagePreviewView = null;
+  imagePreviewPan = null;
+  imagePreviewViewport.classList.remove("is-panning");
   if (!imagePreviewDialog.open) imagePreviewDialog.showModal();
+  window.requestAnimationFrame(() => {
+    if (imagePreviewDialog.open) resetImagePreviewView();
+  });
 }
 
 async function addImageToDraft(
@@ -5920,7 +6004,7 @@ async function deleteSection(section: Section): Promise<void> {
   if (!doc) return;
 
   const ok = await askConfirm(
-    `删除板块《${section.name}》？板块里的所有条目和它们的版本历史都会一起删掉。`,
+    `删除板块《${section.name}》？板块里的所有条目和它们的版本历史都会一起删掉；其它板块里指向它的引用会变成断链。`,
     "删除",
   );
   if (!ok) return;
@@ -6027,15 +6111,100 @@ async function readDocxForImport(path: string): Promise<DocxContent | null> {
   }
 }
 
+interface PreparedDocxEntry {
+  title: string;
+  body: string;
+  spans?: TextSpan[];
+  images?: ImageAsset[];
+}
+
+/**
+ * 把 Word 解析结果里的图片 data URL 转成 App 的 WebP 资产和零宽 image span。
+ * 同一张媒体在本次导入里共享一个资产；解码失败的图片跳过并计数。
+ */
+async function prepareDocxEntries(
+  content: DocxContent,
+): Promise<{ entries: PreparedDocxEntry[]; skippedImages: number }> {
+  const media = new Map((content.media ?? []).map((item) => [item.id, item]));
+  const assets = new Map<string, ImageAsset | null>();
+  let skippedImages = 0;
+  const entries: PreparedDocxEntry[] = [];
+
+  for (const entry of content.entries) {
+    const spans: TextSpan[] = [];
+    const images: ImageAsset[] = [];
+    const usedImages = new Set<string>();
+
+    for (const placement of entry.images ?? []) {
+      const source = media.get(placement.mediaId);
+      if (!source) {
+        skippedImages += 1;
+        continue;
+      }
+
+      let asset = assets.get(source.id);
+      if (asset === undefined) {
+        try {
+          asset = await imageAssetFromDataUrl(source.dataUrl, source.name);
+          assets.set(source.id, asset);
+        } catch (err) {
+          console.error(`Word 图片无法解码：${source.name}`, err);
+          asset = null;
+          assets.set(source.id, null);
+        }
+      }
+      if (!asset) {
+        skippedImages += 1;
+        continue;
+      }
+
+      const offset = Math.max(
+        0,
+        Math.min(entry.body.length, Math.trunc(placement.offset)),
+      );
+      spans.push({ start: offset, end: offset, imageId: asset.id });
+      if (!usedImages.has(asset.id)) {
+        usedImages.add(asset.id);
+        images.push(asset);
+      }
+    }
+
+    entries.push({
+      title: entry.title,
+      body: entry.body,
+      ...(spans.length > 0 ? { spans } : {}),
+      ...(images.length > 0 ? { images } : {}),
+    });
+  }
+
+  return { entries, skippedImages };
+}
+
+function skippedImagesNote(count: number): string {
+  return count > 0 ? `（${count} 张图片无法解码，已跳过）` : "";
+}
+
 function docxNotice(content: DocxContent): string {
   const notices: string[] = [];
   if (!content.hasHeading) {
     notices.push("没有找到 Heading 1，整篇会作为板块的「不随时间线变化的内容」。");
   }
-  if (content.hasTables || content.hasImages) {
-    notices.push("表格/图片暂不支持，导入时会忽略这部分内容。");
+  if (content.hasTables) {
+    notices.push("表格暂不支持，导入时会忽略表格。");
+  }
+  if ((content.prefaceImages?.length ?? 0) > 0) {
+    notices.push("首个标题前的图片无法写入板块备注，导入时会跳过。");
   }
   return notices.length > 0 ? `\n\n${notices.join("\n")}` : "";
+}
+
+function docxHeadingImageNotice(content: DocxContent): string {
+  const notices: string[] = [];
+  if (content.hasTables) notices.push("表格仍会被忽略。");
+  if ((content.prefaceImages?.length ?? 0) > 0) {
+    notices.push("首个标题前的图片无法写入板块备注，会跳过。");
+  }
+  return notices.length > 0 ? `\n${notices.join("\n")}` : "";
 }
 
 function docxFileName(path: string): string {
@@ -6405,7 +6574,7 @@ function openMatchDialog(section: Section, content: DocxContent, at: Stamp): voi
     (draftCount > 0
       ? `\n当前时间点有 ${draftCount} 条未保存草稿：匹配按已保存版本显示，导入时会丢弃这些草稿。`
       : "") +
-    (content.hasTables || content.hasImages ? "\n表格 / 图片会被忽略。" : "");
+    docxHeadingImageNotice(content);
 
   renderMatchDialog();
   matchDialog.showModal();
@@ -6432,8 +6601,20 @@ async function applyMatchImportInner(): Promise<void> {
   const section = doc.sections.find((item) => item.id === match.sectionId);
   if (!section) return;
 
-  const updates: { entryId: string; title: string; body: string }[] = [];
-  const additions: { title: string; body: string }[] = [];
+  const prepared = await prepareDocxEntries(match.content);
+  const updates: {
+    entryId: string;
+    title: string;
+    body: string;
+    spans?: TextSpan[];
+    images?: ImageAsset[];
+  }[] = [];
+  const additions: {
+    title: string;
+    body: string;
+    spans?: TextSpan[];
+    images?: ImageAsset[];
+  }[] = [];
   const linkedWords = new Set<number>();
 
   for (const [leftKey, rightKey] of match.links) {
@@ -6443,11 +6624,12 @@ async function applyMatchImportInner(): Promise<void> {
     if (linkedWords.has(right.wordIndex)) continue;
 
     linkedWords.add(right.wordIndex);
-    const word = match.content.entries[right.wordIndex];
+    const word = prepared.entries[right.wordIndex];
+    if (!word) continue;
     if (left.kind === "existing" && left.entryId) {
-      updates.push({ entryId: left.entryId, title: word.title, body: word.body });
+      updates.push({ entryId: left.entryId, title: word.title, body: word.body, spans: word.spans, images: word.images });
     } else if (left.kind === "new") {
-      additions.push({ title: word.title, body: word.body });
+      additions.push({ title: word.title, body: word.body, spans: word.spans, images: word.images });
     }
   }
 
@@ -6474,6 +6656,9 @@ async function applyMatchImportInner(): Promise<void> {
   }
   if (preface) lines.push("· 板块的「不随时间线变化的内容」会被 Word 首个标题前的文字替换");
   if (draftCount > 0) lines.push(`· 当前时间点有 ${draftCount} 条未保存草稿，会被丢弃`);
+  if (prepared.skippedImages > 0) {
+    lines.push(`· ${prepared.skippedImages} 张图片无法解码，会跳过`);
+  }
   lines.push("", "导入前会自动备份档案。");
 
   const ok = await askConfirm(lines.join("\n"), "开始导入");
@@ -6504,7 +6689,9 @@ async function applyMatchImportInner(): Promise<void> {
   persist();
   renderArchive();
   refreshArchiveSaveButton();
-  showToast(`已匹配导入：更新 ${updates.length} 条，新建 ${additions.length} 条`);
+  showToast(
+    `已匹配导入：更新 ${updates.length} 条，新建 ${additions.length} 条${skippedImagesNote(prepared.skippedImages)}`,
+  );
 }
 
 async function importIntoSection(section: Section, at: Stamp): Promise<void> {
@@ -6523,12 +6710,21 @@ async function importIntoSection(section: Section, at: Stamp): Promise<void> {
 
   if (content.entries.length === 0) {
     if (!content.preface.trim()) {
-      await askConfirm("这个 Word 文档里没有可导入的文字。", "知道了");
+      await askConfirm(
+        (content.prefaceImages?.length ?? 0) > 0
+          ? "这个 Word 文档里没有可导入的文字；板块备注暂不支持图片。"
+          : "这个 Word 文档里没有可导入的文字。",
+        "知道了",
+      );
       return;
     }
 
+    const prefaceImages = content.prefaceImages?.length ?? 0;
     const ok = await askConfirm(
-      `这个 Word 文档没有 Heading 1。\n要把首个标题前的文字写进《${section.name}》的板块备注吗？\n（已有条目不会改动）`,
+      `这个 Word 文档没有 Heading 1。\n要把首个标题前的文字写进《${section.name}》的板块备注吗？\n（已有条目不会改动）` +
+        (prefaceImages > 0
+          ? `\n首个标题前的 ${prefaceImages} 张图片无法写入板块备注，会被跳过。`
+          : ""),
       "更新备注",
     );
     if (!ok) return;
@@ -6571,20 +6767,25 @@ async function importIntoSection(section: Section, at: Stamp): Promise<void> {
       return;
     }
 
+    const prepared = await prepareDocxEntries(content);
     let next = state.doc ?? doc;
     const preface = content.preface.replace(/\s+$/, "");
     if (preface) next = updateSection(next, section.id, { note: preface });
-    for (const entry of content.entries) {
+    for (const entry of prepared.entries) {
       next = addEntry(next, section.id, at, {
         title: entry.title,
         body: entry.body,
+        spans: entry.spans,
+        images: entry.images,
       }).doc;
     }
     state.doc = next;
     persist();
     renderArchive();
     refreshArchiveSaveButton();
-    showToast(`已导入 ${content.entries.length} 条新条目`);
+    showToast(
+      `已导入 ${prepared.entries.length} 条新条目${skippedImagesNote(prepared.skippedImages)}`,
+    );
     return;
   }
 
@@ -6602,22 +6803,31 @@ async function importNewSection(): Promise<void> {
   if (!content) return;
 
   if (content.entries.length === 0 && !content.preface.trim()) {
-    await askConfirm("这个 Word 文档里没有可导入的文字。", "知道了");
+    await askConfirm(
+      (content.prefaceImages?.length ?? 0) > 0
+        ? "这个 Word 文档里没有可导入的文字；板块内容暂不支持图片。"
+        : "这个 Word 文档里没有可导入的文字。",
+      "知道了",
+    );
     return;
   }
 
-  if (content.hasTables || content.hasImages || !content.hasHeading) {
+  if (content.hasTables || !content.hasHeading || (content.prefaceImages?.length ?? 0) > 0) {
     const notices: string[] = [];
     if (!content.hasHeading) {
       notices.push("没有找到 Heading 1，整篇会作为板块的「不随时间线变化的内容」，不会生成条目。");
     }
-    if (content.hasTables || content.hasImages) {
-      notices.push("表格/图片暂不支持，导入时会忽略这部分内容。");
+    if (content.hasTables) {
+      notices.push("表格暂不支持，导入时会忽略表格。");
+    }
+    if ((content.prefaceImages?.length ?? 0) > 0) {
+      notices.push("首个标题前的图片无法写入板块内容，导入时会跳过。");
     }
     const ok = await askConfirm(`${notices.join("\n")}\n继续导入？`, "继续导入");
     if (!ok) return;
   }
 
+  const prepared = await prepareDocxEntries(content);
   const name = docxFileName(path);
   const preface = content.preface.replace(/\s+$/, "");
   const pane = activePane();
@@ -6635,10 +6845,12 @@ async function importNewSection(): Promise<void> {
   pane.scrollReset = true;
   state.activePaneId = pane.id;
   state.selectedSectionId = created.id;
-  for (const entry of content.entries) {
+  for (const entry of prepared.entries) {
     state.doc = addEntry(state.doc, created.id, at, {
       title: entry.title,
       body: entry.body,
+      spans: entry.spans,
+      images: entry.images,
     }).doc;
   }
 
@@ -6647,8 +6859,8 @@ async function importNewSection(): Promise<void> {
   refreshArchiveSaveButton();
 
   showToast(
-    content.entries.length > 0
-      ? `已导入为新板块：${content.entries.length} 条`
+    prepared.entries.length > 0
+      ? `已导入为新板块：${prepared.entries.length} 条${skippedImagesNote(prepared.skippedImages)}`
       : "已导入为新板块（整篇写入板块内容）",
   );
 }
@@ -6663,6 +6875,31 @@ function exportablePreface(note: string): string {
 function safeFileName(name: string): string {
   const base = name.replace(/[\\/:*?"<>|]/g, "_").trim();
   return base || "板块";
+}
+
+/** 导出 Word 前把条目里用到的图片统一转成 PNG data URL；同 id 只转一次。 */
+async function docxImageDataMap(
+  entries: ProjectedEntry[],
+): Promise<Map<string, DocxImageData>> {
+  const images = new Map<string, ImageAsset>();
+  for (const entry of entries) {
+    for (const image of entry.images) {
+      if (!images.has(image.id)) images.set(image.id, image);
+    }
+  }
+
+  const result = new Map<string, DocxImageData>();
+  await Promise.all(
+    [...images.values()].map(async (image) => {
+      result.set(image.id, {
+        data: await imagePngDataUrl(image),
+        width: image.width,
+        height: image.height,
+        name: image.name,
+      });
+    }),
+  );
+  return result;
 }
 
 async function exportSection(section: Section, at: Stamp): Promise<void> {
@@ -6703,17 +6940,18 @@ async function exportSection(section: Section, at: Stamp): Promise<void> {
   if (typeof target !== "string") return;
 
   const path = target.toLowerCase().endsWith(".docx") ? target : `${target}.docx`;
-  const content: DocxExportContent = {
-    preface,
-    prefaceRuns: textRuns(preface, section.noteSpans),
-    entries: entries.map((entry) => ({
-      title: entry.title,
-      body: entry.body,
-      runs: textRuns(entry.body, entry.spans),
-    })),
-  };
 
   try {
+    const imageData = await docxImageDataMap(entries);
+    const content: DocxExportContent = {
+      preface,
+      prefaceRuns: textRuns(preface, section.noteSpans),
+      entries: entries.map((entry) => ({
+        title: entry.title,
+        body: entry.body,
+        runs: textRuns(entry.body, entry.spans, imageData),
+      })),
+    };
     await exportDocxFile(path, content);
     showToast("已导出 Word");
   } catch (err) {
@@ -7005,6 +7243,85 @@ function bindEvents(): void {
   imagePreviewClose.addEventListener("click", () => imagePreviewDialog.close());
   imagePreviewDialog.addEventListener("close", () => {
     imagePreviewImg.removeAttribute("src");
+    imagePreviewView = null;
+    imagePreviewPan = null;
+    imagePreviewViewport.classList.remove("is-panning");
+  });
+  imagePreviewViewport.addEventListener(
+    "wheel",
+    (event) => {
+      const view = imagePreviewView;
+      if (!view) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const rect = imagePreviewViewport.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const imageX = (px - view.x) / view.zoom;
+      const imageY = (py - view.y) / view.zoom;
+
+      const fit = Math.min(
+        imagePreviewViewport.clientWidth / view.imageWidth,
+        imagePreviewViewport.clientHeight / view.imageHeight,
+      );
+      const minZoom = Math.max(fit * 0.96, 0.01);
+      const maxZoom = Math.max(fit * 12, 0.5);
+      const factor = Math.exp(-event.deltaY * 0.0015);
+      const next = Math.min(maxZoom, Math.max(minZoom, view.zoom * factor));
+
+      view.zoom = next;
+      view.x = px - imageX * next;
+      view.y = py - imageY * next;
+      clampImagePreviewView(view);
+      applyImagePreviewView(view);
+    },
+    { passive: false },
+  );
+  imagePreviewViewport.addEventListener("dblclick", (event) => {
+    event.preventDefault();
+    resetImagePreviewView();
+  });
+  imagePreviewViewport.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const view = imagePreviewView;
+    if (!view) return;
+    event.preventDefault();
+    imagePreviewPan = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: view.x,
+      originY: view.y,
+    };
+    imagePreviewViewport.classList.add("is-panning");
+    try {
+      imagePreviewViewport.setPointerCapture(event.pointerId);
+    } catch {
+      // 不支持指针捕获时窗口级监听仍可兜底
+    }
+  });
+  window.addEventListener("pointermove", (event) => {
+    const pan = imagePreviewPan;
+    const view = imagePreviewView;
+    if (!pan || !view || event.pointerId !== pan.pointerId) return;
+    event.preventDefault();
+    view.x = pan.originX + event.clientX - pan.startX;
+    view.y = pan.originY + event.clientY - pan.startY;
+    clampImagePreviewView(view);
+    applyImagePreviewView(view);
+  });
+  const endImagePreviewPan = (event: PointerEvent): void => {
+    if (!imagePreviewPan || event.pointerId !== imagePreviewPan.pointerId) return;
+    imagePreviewPan = null;
+    imagePreviewViewport.classList.remove("is-panning");
+  };
+  window.addEventListener("pointerup", endImagePreviewPan);
+  window.addEventListener("pointercancel", endImagePreviewPan);
+  window.addEventListener("resize", () => {
+    if (!imagePreviewDialog.open || !imagePreviewView) return;
+    clampImagePreviewView(imagePreviewView);
+    applyImagePreviewView(imagePreviewView);
   });
   frozenTimeCloseBtn.addEventListener("click", closeFrozenTimePopover);
   frozenTimeZoomOut.addEventListener("click", () => frozenTimeline?.zoom(-1));
@@ -7083,6 +7400,10 @@ function bindEvents(): void {
 
     if (action === "open") selectSection(sectionId);
     else if (action === "duplicate") copySection(sectionId);
+    else if (action === "delete") {
+      const section = state.doc?.sections.find((item) => item.id === sectionId);
+      if (section) void deleteSection(section);
+    }
   });
 
   window.addEventListener("resize", closeSectionContextMenu);

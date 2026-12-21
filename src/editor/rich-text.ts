@@ -29,7 +29,7 @@ export interface RichTextEditorOptions {
   tagCursor?: Stamp;
   /** 可插入正文的行内图片资产；正文里缺 imageId 位置时会补在末尾（兼容旧存档）。 */
   images?: readonly ImageAsset[];
-  /** 点击行内图片时回调（通常是打开预览）。 */
+  /** 双击行内图片时回调（通常是打开预览）。 */
   onImageClick?: (image: ImageAsset) => void;
   /** 右键「插入图片…」：编辑器保存选区后回调应用层去选文件。 */
   onPickImages?: (savedRange: Range | null, editor: RichTextEditor) => void;
@@ -294,6 +294,100 @@ function stripFormattingNode(node: Node): Node | null {
   return element;
 }
 
+/* ---------- 行内图片拖拽 ---------- */
+
+interface ImageDropTarget {
+  range: Range;
+  rect: DOMRect;
+}
+
+function caretRangeAtPoint(x: number, y: number): Range | null {
+  const doc = document as Document & {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    caretPositionFromPoint?: (
+      x: number,
+      y: number,
+    ) => { offsetNode: Node; offset: number } | null;
+  };
+
+  if (typeof doc.caretRangeFromPoint === "function") {
+    return doc.caretRangeFromPoint(x, y);
+  }
+  const position = doc.caretPositionFromPoint?.(x, y);
+  if (!position) return null;
+  const range = document.createRange();
+  range.setStart(position.offsetNode, position.offset);
+  range.collapse(true);
+  return range;
+}
+
+/** 根据鼠标位置找同一个编辑器里的落点；悬停在图片上按左右半边决定前后。 */
+function imageDropTargetAt(
+  root: HTMLElement,
+  dragged: HTMLImageElement,
+  x: number,
+  y: number,
+): ImageDropTarget | null {
+  const hit = document.elementFromPoint(x, y);
+  if (!hit) return null;
+
+  const targetImage = hit.closest<HTMLImageElement>("img.rich-editor__inline-image");
+  if (targetImage) {
+    if (targetImage === dragged || !root.contains(targetImage)) return null;
+    if (targetImage.closest(".inline-tag, .ref")) return null;
+    const rect = targetImage.getBoundingClientRect();
+    const after = x > rect.left + rect.width / 2;
+    const range = document.createRange();
+    if (after) range.setStartAfter(targetImage);
+    else range.setStartBefore(targetImage);
+    range.collapse(true);
+    return {
+      range,
+      rect: new DOMRect(after ? rect.right : rect.left, rect.top, 0, rect.height),
+    };
+  }
+
+  if (hit !== root && !root.contains(hit)) return null;
+
+  let range = caretRangeAtPoint(x, y);
+  if (!range || !root.contains(range.startContainer)) {
+    const box = root.getBoundingClientRect();
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+    range = document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(false);
+  }
+
+  const container =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement;
+  if (container?.closest(".inline-tag, .ref")) return null;
+
+  const box = range.getBoundingClientRect();
+  const lineHeight = Number.parseFloat(getComputedStyle(root).lineHeight) || 20;
+  return {
+    range,
+    rect:
+      box.width > 0 || box.height > 0
+        ? box
+        : new DOMRect(x, y - lineHeight / 2, 0, lineHeight),
+  };
+}
+
+function dragGhostFor(image: HTMLImageElement): HTMLElement {
+  const rect = image.getBoundingClientRect();
+  const ghost = image.cloneNode(true) as HTMLImageElement;
+  ghost.className = "rich-editor__image-ghost";
+  ghost.removeAttribute("data-image-id");
+  ghost.draggable = false;
+  const width = Math.min(rect.width || 80, 140);
+  const height = rect.width > 0 ? (rect.height / rect.width) * width : width;
+  ghost.style.width = `${width}px`;
+  ghost.style.height = `${Number.isFinite(height) ? height : width}px`;
+  return ghost;
+}
+
 /* ---------- 编辑器 ---------- */
 
 export class RichTextEditor {
@@ -304,6 +398,7 @@ export class RichTextEditor {
   private lastKey = "";
   private composing = false;
   private destroyed = false;
+  private imageDragCleanup: (() => void) | null = null;
 
   constructor(options: RichTextEditorOptions) {
     this.options = options;
@@ -348,6 +443,14 @@ export class RichTextEditor {
     element.addEventListener("focus", () => scheduleToolbarUpdate());
     element.addEventListener("mouseup", () => scheduleToolbarUpdate());
     element.addEventListener("keyup", () => scheduleToolbarUpdate());
+    element.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const target = (event.target as Element | null)?.closest<HTMLImageElement>(
+        "img.rich-editor__inline-image",
+      );
+      if (!target || !element.contains(target)) return;
+      this.beginImageDrag(target, event);
+    });
 
     this.element = element;
     editors.set(element, this);
@@ -485,6 +588,94 @@ export class RichTextEditor {
     this.reconcileSentinel();
     this.emitChange();
     this.grow();
+  }
+
+  /** 按住行内图片拖动；松手把同一个 DOM 图片节点插入新落点，再重新序列化。 */
+  private beginImageDrag(image: HTMLImageElement, event: PointerEvent): void {
+    if (this.destroyed || this.imageDragCleanup) return;
+
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let started = false;
+    let ghost: HTMLElement | null = null;
+    let indicator: HTMLElement | null = null;
+    let target: ImageDropTarget | null = null;
+
+    const onMove = (moveEvent: PointerEvent): void => {
+      if (moveEvent.pointerId !== pointerId) return;
+      if (!started) {
+        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 4) return;
+        started = true;
+        document.body.classList.add("is-dragging-inline-image");
+        image.classList.add("is-image-drag-source");
+        window.getSelection()?.removeAllRanges();
+        ghost = dragGhostFor(image);
+        document.body.append(ghost);
+        indicator = document.createElement("div");
+        indicator.className = "image-drop-indicator";
+        indicator.hidden = true;
+        document.body.append(indicator);
+      }
+
+      moveEvent.preventDefault();
+      ghost?.style.setProperty("left", `${moveEvent.clientX + 12}px`);
+      ghost?.style.setProperty("top", `${moveEvent.clientY + 12}px`);
+
+      target = imageDropTargetAt(this.element, image, moveEvent.clientX, moveEvent.clientY);
+      if (!indicator) return;
+      if (!target) {
+        indicator.hidden = true;
+        return;
+      }
+      indicator.hidden = false;
+      indicator.style.left = `${Math.round(target.rect.left)}px`;
+      indicator.style.top = `${Math.round(target.rect.top)}px`;
+      indicator.style.height = `${Math.max(18, Math.round(target.rect.height))}px`;
+    };
+
+    const finish = (commit: boolean): void => {
+      if (started && commit && target) {
+        target.range.insertNode(image);
+        image.classList.remove("is-image-drag-source");
+        const selection = window.getSelection();
+        if (selection) {
+          const range = document.createRange();
+          range.setStartAfter(image);
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        this.reconcileSentinel();
+        this.emitChange();
+        this.grow();
+      }
+      cleanup();
+    };
+
+    const onEnd = (endEvent: PointerEvent): void => {
+      if (endEvent.pointerId !== pointerId) return;
+      finish(true);
+    };
+    const onCancel = (): void => finish(false);
+
+    const cleanup = (): void => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      ghost?.remove();
+      indicator?.remove();
+      image.classList.remove("is-image-drag-source");
+      document.body.classList.remove("is-dragging-inline-image");
+      this.imageDragCleanup = null;
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    this.imageDragCleanup = cleanup;
   }
 
   /**
@@ -664,6 +855,7 @@ export class RichTextEditor {
 
   destroy(): void {
     this.destroyed = true;
+    this.imageDragCleanup?.();
     editors.delete(this.element);
     if (activeEditor === this) hideFormatToolbar();
   }
@@ -1018,7 +1210,7 @@ function createInlineImage(
   img.dataset.imageId = image.id;
   img.src = image.data;
   img.alt = image.name;
-  img.title = `${image.name}（${image.width} × ${image.height}）`;
+  img.title = `${image.name}（${image.width} × ${image.height}） · 拖拽调整位置，双击查看大图`;
   img.width = image.width;
   img.height = image.height;
   img.loading = "lazy";
@@ -1026,7 +1218,7 @@ function createInlineImage(
   img.draggable = false;
   img.contentEditable = "false";
   if (onImageClick) {
-    img.addEventListener("click", (event) => {
+    img.addEventListener("dblclick", (event) => {
       event.preventDefault();
       event.stopPropagation();
       onImageClick(image);

@@ -25,6 +25,39 @@ export function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
+/** 用已解码的图片生成缩放后的 WebP 资产。 */
+async function normalizedImageAsset(
+  image: HTMLImageElement,
+  name: string,
+  maxSize: number,
+): Promise<ImageAsset> {
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (width <= 0 || height <= 0) throw new Error("图片尺寸无效。");
+
+  const scale = Math.min(1, maxSize / Math.max(width, height));
+  const outWidth = Math.max(1, Math.round(width * scale));
+  const outHeight = Math.max(1, Math.round(height * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = outWidth;
+  canvas.height = outHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("无法创建图片画布。");
+  context.drawImage(image, 0, 0, outWidth, outHeight);
+
+  const data = canvas.toDataURL("image/webp", 0.92);
+  if (!data.startsWith("data:image/")) throw new Error("图片编码失败。");
+
+  return {
+    id: newId("img"),
+    data,
+    width: outWidth,
+    height: outHeight,
+    name: name || "图片",
+  };
+}
+
 /** 用 canvas 缩放/重新编码一张图片。`maxSize` 是长边上限。 */
 export async function imageAssetFromFile(
   file: File,
@@ -40,34 +73,45 @@ export async function imageAssetFromFile(
   const url = URL.createObjectURL(file);
   try {
     const image = await loadImageElement(url);
-    const width = image.naturalWidth || image.width;
-    const height = image.naturalHeight || image.height;
-    if (width <= 0 || height <= 0) throw new Error("图片尺寸无效。");
-
-    const scale = Math.min(1, maxSize / Math.max(width, height));
-    const outWidth = Math.max(1, Math.round(width * scale));
-    const outHeight = Math.max(1, Math.round(height * scale));
-
-    const canvas = document.createElement("canvas");
-    canvas.width = outWidth;
-    canvas.height = outHeight;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("无法创建图片画布。");
-    context.drawImage(image, 0, 0, outWidth, outHeight);
-
-    const data = canvas.toDataURL("image/webp", 0.92);
-    if (!data.startsWith("data:image/")) throw new Error("图片编码失败。");
-
-    return {
-      id: newId("img"),
-      data,
-      width: outWidth,
-      height: outHeight,
-      name: file.name || "图片",
-    };
+    return await normalizedImageAsset(image, file.name || "图片", maxSize);
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/** Word 导入等场景：把一张 data URL 图片转成存档里的 WebP 资产。 */
+export async function imageAssetFromDataUrl(
+  dataUrl: string,
+  name: string,
+  maxSize: number = INLINE_MAX_SIZE,
+): Promise<ImageAsset> {
+  if (!dataUrl.startsWith("data:image/")) throw new Error("图片数据不是有效的 data URL。");
+  if (dataUrl.length * 0.75 > MAX_FILE_BYTES) {
+    throw new Error("图片超过 30 MB，无法导入。");
+  }
+  const image = await loadImageElement(dataUrl);
+  return await normalizedImageAsset(image, name, maxSize);
+}
+
+/** Word 导出：把资产（通常是 WebP）重新编码成 PNG data URL，docx-rs 只写 PNG。 */
+export async function imagePngDataUrl(image: ImageAsset): Promise<string> {
+  if (image.data.startsWith("data:image/png;")) return image.data;
+
+  const element = await loadImageElement(image.data);
+  const width = image.width || element.naturalWidth || element.width;
+  const height = image.height || element.naturalHeight || element.height;
+  if (width <= 0 || height <= 0) throw new Error("图片尺寸无效。");
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("无法创建图片画布。");
+  context.drawImage(element, 0, 0, width, height);
+
+  const data = canvas.toDataURL("image/png");
+  if (!data.startsWith("data:image/png;")) throw new Error("图片 PNG 编码失败。");
+  return data;
 }
 
 /**

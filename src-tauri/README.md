@@ -69,9 +69,10 @@
 - 上限 50 MB；用 `read_docx` 解析。
 - **Heading 1 判定**：段落 `outline_lvl == 0`，或样式名（小写去空格）是 `heading1` / `heading 1` / `标题1` / `标题 1` / `h1` / `1`。
 - 一个 Heading 1 开一个条目，其后段落（含 Heading 2 以下、列表、空行）按行拼进 `body`；`join_lines` 只裁首尾空行，保留中间空行。
-- 第一个 Heading 1 之前的文字进 `preface`，前端写进板块备注（「不随时间线变化的内容」）。
+- 正文里的 DrawingML 图片按段落顺序记录为 `{ offset, mediaId }`；`offset` 按 UTF-16 码元计，和前端 `TextSpan` 对齐。`docx.images` 的 PNG 预览优先作为图片数据，返回顶层去重后的 `media` 数组。没有文字的图片段落也会保留。
+- 首个 Heading 1 之前的文字进 `preface`，前端写进板块备注；该区域的图片返回 `prefaceImages`，因备注没有图片容器，前端提示跳过。
 - 没有 Heading 1 时 `entries` 为空、`preface` 是全文 —— 前端把整篇写进板块内容区。
-- 只处理段落文本：表格、图片、页眉页脚、脚注、批注、修订、编号、格式全部忽略，但会把 `hasTables` / `hasImages` 报给前端用于提示。
+- 只处理段落文字和行内图片：表格、页眉页脚、脚注、批注、修订、编号、字体格式仍忽略，但会把 `hasTables` / `hasImages` 报给前端用于提示。漂浮图片也按行内位置处理。
 - 空标题写成 `（空标题）`。
 
 ### 导出（`write_content`）
@@ -80,6 +81,7 @@
 - **正文段落默认无段前/段后间距**：`Normal` 与正文段落都写 `before(0).after(0)`；标题仍保留段前 240，用来分隔条目。
 - 行内引用（`TextSpan.sectionId`）不会传给 Rust；前端只把显示文字放进 `runs`，所以 Word 里是普通文字，不会生成超链接。
 - 行内标签（`TextSpan.tag`）是零长度标记，不产生 `DocxRun`，因此不会写进 Word。
+- 正文行内图片由前端先转成 PNG data URL，作为 `DocxRun.image` 传给 Rust；`textRuns()` 按文本偏移插入图片 run，`body_paragraph()` 用 `Pic::new_with_dimensions` 写成 inline 图片，宽度超过正文可用宽度时等比缩小。不写文字环绕。
 - 保留应用内的粗体/斜体/下划线/删除线：前端把 `body + TextSpan` 转成 `runs: [{text, bold?, italic?, underline?, strike?}]`，Rust 按 `\n` 拆段、按 `\t` 拆 tab，每段再用 `Run::bold()/italic()/underline("single")/strike()`。
 - 板块备注非空时先写备注段落，再接一个空行；每个条目标题写 Heading 1，正文按 `\n` 拆段；`\t` 写成 Word 的 tab（`Run::add_tab`）。
 - 条目之间插一个空段落；空标题同样写 `（空标题）`。`runs` 为空时回退到 `body` 纯文本，兼容旧前端。
@@ -123,7 +125,7 @@ node scripts/tauri.mjs build --bundles nsis   # NSIS 安装包 + .exe.sig
 ## 已知限制
 
 - 只支持 `.docx`；`.doc` / `.docm` / 加密文档不支持。
-- **导入**时 Word 的字体、颜色、粗斜体、对齐、缩进、编号、表格、图片、页眉页脚、脚注、批注、修订、文本框、公式、图表都不会进入档案模型。
-- **导出**保留应用内的粗体/斜体/下划线/删除线；字体、颜色、对齐、缩进、编号、表格、图片等仍不导出。
+- **导入**时 Word 的字体、颜色、粗斜体、对齐、缩进、编号、表格、页眉页脚、脚注、批注、修订、文本框、公式、图表都不会进入档案模型；正文图片会以行内图片导入。
+- **导出**保留应用内的粗体/斜体/下划线/删除线；字体、颜色、对齐、缩进、编号、表格、文字环绕等仍不导出；正文行内图片以 inline 图片导出。
 - 文件关联只在安装版注册；便携版请用「文件 → 打开存档…」。
 - `.stararchive` 本质是 JSON，可以用文本编辑器打开，但没有格式校验之外的保护。

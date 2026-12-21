@@ -451,8 +451,8 @@ export function saveRevision(
 export interface MatchedImportPlan {
   /** 非 undefined 时替换板块备注。 */
   note?: string;
-  updates: { entryId: string; title: string; body: string }[];
-  additions: { title: string; body: string }[];
+  updates: { entryId: string; title: string; body: string; spans?: TextSpan[]; images?: ImageAsset[] }[];
+  additions: { title: string; body: string; spans?: TextSpan[]; images?: ImageAsset[] }[];
 }
 
 export function applyMatchedImport(
@@ -467,12 +467,16 @@ export function applyMatchedImport(
     next = saveRevision(next, update.entryId, stamp, {
       title: update.title,
       body: update.body,
+      spans: update.spans,
+      images: update.images,
     });
   }
   for (const addition of plan.additions) {
     next = addEntry(next, sectionId, stamp, {
       title: addition.title,
       body: addition.body,
+      spans: addition.spans,
+      images: addition.images,
     }).doc;
   }
   return next;
