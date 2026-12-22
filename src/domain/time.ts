@@ -9,17 +9,53 @@
  * 两种都用「线性坐标」把时间点映射成一条数轴，供时间轴摆放刻度。
  */
 
-import type { Stamp, TimeUnit } from "./types.ts";
+import type { ArchiveTimeConfig, CustomCalendarSpec, Stamp, TimeUnit, TimeValueSpec } from "./types.ts";
+import {
+  customFormatStamp,
+  customHiddenIntervals,
+  customLeafIndex,
+  customMajorLabel,
+  customMaxLeafIndex,
+  customNominalStep,
+  customNextPeriod,
+  customPeriodStart,
+  normalizeCustomStamp,
+  customShortLabel,
+  customStampFromLeafIndex,
+  customUnits,
+  incrementYear,
+} from "./custom.ts";
 
-export type AxisKind = "radix" | "calendar";
+export type AxisKind = "radix" | "calendar" | "custom";
+
+export interface AxisHiddenInterval {
+  /** 语义坐标（linearIndex 的坐标）上的半开区间 [from, to)。 */
+  from: number;
+  to: number;
+  /** 省略区间在显示轴上保留的宽度，至少 1 个最小单位。 */
+  gap: number;
+}
 
 export interface TimeAxis {
   kind: AxisKind;
   units: TimeUnit[];
-  /** 混合进制每一维的进制（calendar 模式下只用于展示，不参与换算）。 */
+  /** 混合进制每一维的进制（calendar/custom 模式下不参与换算）。 */
   bases: number[];
   /** 这个档案能表示的最早时间点的线性坐标，用于阻止把游标拖到档案之外。 */
   minIndex: number;
+  /** 语义坐标的闭区间上界；undefined/null 表示没有设置结束时间。 */
+  maxIndex?: number | null;
+  /** 档案级历法设置；旧档案没有这个字段。 */
+  time?: ArchiveTimeConfig;
+  /** 要折叠显示的顶层值区间（已经换算成语义坐标）。 */
+  hidden?: AxisHiddenInterval[];
+  /** 显示坐标上的起点/终点（经过 hidden 压缩）。 */
+  displayMinIndex?: number;
+  displayMaxIndex?: number | null;
+}
+
+export interface CreateAxisOptions {
+  time?: ArchiveTimeConfig;
 }
 
 /** 现实时间默认格式：年-月-日。 */
@@ -37,8 +73,9 @@ export function isLeapYear(year: number): boolean {
   return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 }
 
-export function daysInMonth(year: number, month: number): number {
-  const lengths = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+export function daysInMonth(year: number, month: number, bce = false): number {
+  const mathYear = bce ? astronomicalYear(year, bce) : year;
+  const lengths = [31, isLeapYear(mathYear) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return lengths[Math.min(12, Math.max(1, month)) - 1];
 }
 
@@ -110,13 +147,162 @@ function radixBases(units: readonly TimeUnit[], stamps: readonly Stamp[]): numbe
   });
 }
 
-export function createAxis(units: TimeUnit[], stamps: readonly Stamp[] = []): TimeAxis {
-  const kind: AxisKind = isCalendarUnits(units) ? "calendar" : "radix";
-  const bases = radixBases(units, stamps);
-  const minIndex =
-    kind === "calendar" ? daysFromCivil(1, 1, 1) * perDay(units) : linearIndexRadix(units.map(() => 1), bases);
+/** 显示年份 → 公历算法用的天文年（开启公元前后跳 0）。 */
+function astronomicalYear(year: number, bce: boolean): number {
+  return bce && year < 0 ? year + 1 : year;
+}
 
-  return { kind, units, bases, minIndex };
+function displayYearFromAstronomical(year: number, bce: boolean): number {
+  return bce && year <= 0 ? year - 1 : year;
+}
+
+function normalizeCalendarYear(year: number, bce: boolean): number {
+  const rounded = Number.isFinite(year) ? Math.round(year) : 1;
+  if (bce) return rounded === 0 ? 1 : rounded;
+  return Math.max(1, rounded);
+}
+
+function calendarYearStartIndex(year: number, bce: boolean, per: number): number {
+  return daysFromCivil(astronomicalYear(year, bce), 1, 1) * per;
+}
+
+function nextDisplayYear(year: number, bce: boolean): number {
+  return incrementYear(year, bce);
+}
+
+function topLevelSize(bases: readonly number[]): number {
+  let size = 1;
+  for (let i = 1; i < bases.length; i += 1) size *= bases[i];
+  return size;
+}
+
+function mergeHidden(intervals: AxisHiddenInterval[]): AxisHiddenInterval[] {
+  const sorted = intervals
+    .filter((item) => Number.isFinite(item.from) && Number.isFinite(item.to) && item.to > item.from)
+    .sort((a, b) => a.from - b.from);
+  const merged: AxisHiddenInterval[] = [];
+  for (const item of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && item.from <= last.to) {
+      last.to = Math.max(last.to, item.to);
+    } else {
+      merged.push({ ...item });
+    }
+  }
+  return merged;
+}
+
+function makeHiddenIntervals(
+  kind: AxisKind,
+  time: ArchiveTimeConfig | undefined,
+  custom: CustomCalendarSpec | undefined,
+  calendarPerDay: number,
+  bases: readonly number[],
+  minIndex: number,
+  maxIndex: number | null | undefined,
+): AxisHiddenInterval[] {
+  if (!time?.hidden || time.hidden.length === 0) return [];
+  const raw: AxisHiddenInterval[] = [];
+
+  if (kind === "custom" && custom) {
+    for (const range of customHiddenIntervals(custom, time)) {
+      raw.push({ from: range.from, to: range.to, gap: 1 });
+    }
+  } else if (kind === "calendar") {
+    const bce = Boolean(time.bce);
+    for (const range of time.hidden) {
+      const fromYear = normalizeCalendarYear(range.from, bce);
+      const toYear = normalizeCalendarYear(range.to, bce);
+      const start = calendarYearStartIndex(Math.min(fromYear, toYear), bce, calendarPerDay);
+      const end = calendarYearStartIndex(
+        nextDisplayYear(Math.max(fromYear, toYear), bce),
+        bce,
+        calendarPerDay,
+      );
+      raw.push({ from: start, to: end, gap: 1 });
+    }
+  } else {
+    const size = topLevelSize(bases);
+    for (const range of time.hidden) {
+      const from = Math.max(1, Math.round(range.from));
+      const to = Math.max(1, Math.round(range.to));
+      const start = linearIndexRadix([Math.min(from, to), ...bases.slice(1).map(() => 1)], bases);
+      const end = linearIndexRadix([Math.max(from, to), ...bases.slice(1).map(() => 1)], bases) + size;
+      raw.push({ from: start, to: end, gap: 1 });
+    }
+  }
+
+  const limited = raw
+    .map((item) => {
+      const from = Math.max(minIndex, item.from);
+      const to = Math.min(maxIndex === null || maxIndex === undefined ? Infinity : maxIndex + 1, item.to);
+      return { from, to, gap: item.gap };
+    })
+    .filter((item) => item.to > item.from);
+  return mergeHidden(limited);
+}
+
+export function createAxis(
+  units: TimeUnit[],
+  stamps: readonly Stamp[] = [],
+  options?: CreateAxisOptions,
+): TimeAxis {
+  const time = options?.time;
+  const custom = time?.mode === "custom" && time.custom ? time.custom : undefined;
+  const kind: AxisKind = custom ? "custom" : isCalendarUnits(units) ? "calendar" : "radix";
+  const axisUnits = kind === "custom" && custom ? customUnits(custom) : units;
+  const bases = radixBases(axisUnits, stamps);
+  const calendarPerDay = perDay(axisUnits);
+  const bce = Boolean(time?.bce);
+
+  let minIndex: number;
+  let maxIndex: number | null | undefined;
+  if (kind === "custom" && custom) {
+    minIndex = 0;
+    maxIndex = customMaxLeafIndex(custom, time);
+  } else if (kind === "calendar") {
+    const startYear = normalizeCalendarYear(time?.start ?? 1, bce);
+    minIndex = calendarYearStartIndex(startYear, bce, calendarPerDay);
+    if (time?.end !== undefined && time?.end !== null) {
+      const endYear = normalizeCalendarYear(time.end, bce);
+      maxIndex =
+        calendarYearStartIndex(nextDisplayYear(endYear, bce), bce, calendarPerDay) - 1;
+    }
+  } else {
+    const startValue = Math.max(1, Math.round(time?.start ?? 1));
+    minIndex = linearIndexRadix([startValue, ...bases.slice(1).map(() => 1)], bases);
+    if (time?.end !== undefined && time?.end !== null) {
+      const endValue = Math.max(1, Math.round(time.end));
+      const startOfEnd = linearIndexRadix(
+        [endValue, ...bases.slice(1).map(() => 1)],
+        bases,
+      );
+      maxIndex = startOfEnd + topLevelSize(bases) - 1;
+    }
+  }
+
+  const hidden = makeHiddenIntervals(
+    kind,
+    time,
+    custom,
+    calendarPerDay,
+    bases,
+    minIndex,
+    maxIndex,
+  );
+  const axis: TimeAxis = {
+    kind,
+    units: axisUnits,
+    bases,
+    minIndex,
+    maxIndex,
+    time,
+    hidden,
+  };
+  axis.displayMinIndex = semanticToDisplayIndex(minIndex, axis);
+  axis.displayMaxIndex =
+    maxIndex === undefined || maxIndex === null ? maxIndex : semanticToDisplayIndex(maxIndex, axis);
+  return axis;
 }
 
 /* ---------- 时间点 ↔ 线性坐标 ---------- */
@@ -136,14 +322,17 @@ function linearIndexRadix(stamp: Stamp, bases: readonly number[]): number {
 }
 
 export function linearIndex(stamp: Stamp, axis: TimeAxis): number {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customLeafIndex(stamp, axis.time.custom, axis.time);
+  }
   return axis.kind === "calendar"
-    ? calendarIndex(stamp, axis.units)
+    ? calendarIndex(stamp, axis.units, Boolean(axis.time?.bce))
     : linearIndexRadix(stamp, axis.bases);
 }
 
-function calendarIndex(stamp: Stamp, units: readonly TimeUnit[]): number {
-  const digits = clampStamp(stamp, units);
-  const day = daysFromCivil(digits[0], digits[1], digits[2]);
+function calendarIndex(stamp: Stamp, units: readonly TimeUnit[], bce = false): number {
+  const digits = clampStamp(stamp, units, bce);
+  const day = daysFromCivil(astronomicalYear(digits[0], bce), digits[1], digits[2]);
   if (units.length !== 6) return day;
 
   const seconds = (digits[3] - 1) * 3600 + (digits[4] - 1) * 60 + (digits[5] - 1);
@@ -151,6 +340,9 @@ function calendarIndex(stamp: Stamp, units: readonly TimeUnit[]): number {
 }
 
 export function stampFromIndex(index: number, axis: TimeAxis): Stamp {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customStampFromLeafIndex(index, axis.time.custom, axis.time);
+  }
   return axis.kind === "calendar"
     ? calendarStamp(index, axis)
     : radixStamp(index, axis);
@@ -158,15 +350,21 @@ export function stampFromIndex(index: number, axis: TimeAxis): Stamp {
 
 function calendarStamp(index: number, axis: TimeAxis): Stamp {
   const units = axis.units;
+  const bce = Boolean(axis.time?.bce);
   const per = perDay(units);
-  const clamped = Math.max(axis.minIndex, Math.floor(index));
+  let clamped = Math.max(axis.minIndex, Math.floor(index));
+  if (axis.maxIndex !== undefined && axis.maxIndex !== null) {
+    clamped = Math.min(axis.maxIndex, clamped);
+  }
   const day = Math.floor(clamped / per);
   const rest = clamped - day * per;
   const date = civilFromDays(day);
+  const year = displayYearFromAstronomical(date.year, bce);
+  const displayYear = bce ? year : Math.max(1, year);
 
-  if (units.length !== 6) return [Math.max(1, date.year), date.month, date.day];
+  if (units.length !== 6) return [displayYear, date.month, date.day];
   return [
-    Math.max(1, date.year),
+    displayYear,
     date.month,
     date.day,
     Math.floor(rest / 3600) + 1,
@@ -201,13 +399,72 @@ export function normalizeIndex(index: number, axis: TimeAxis): number {
   return linearIndex(stampFromIndex(index, axis), axis);
 }
 
+/* ---------- 显示坐标（省略时间段压缩） ---------- */
+
+/** 语义坐标 → 显示坐标。落在省略区间内时贴到该省略带的起点。 */
+export function semanticToDisplayIndex(index: number, axis: TimeAxis): number {
+  let shift = 0;
+  for (const hidden of axis.hidden ?? []) {
+    if (index >= hidden.to) {
+      shift += hidden.to - hidden.from - hidden.gap;
+      continue;
+    }
+    if (index > hidden.from) return hidden.from - shift;
+    break;
+  }
+  return index - shift;
+}
+
+/** 显示坐标 → 语义坐标。落在省略带内时贴到省略区间之后。 */
+export function displayToSemanticIndex(display: number, axis: TimeAxis): number {
+  let shift = 0;
+  for (const hidden of axis.hidden ?? []) {
+    const start = hidden.from - shift;
+    const end = start + hidden.gap;
+    if (display < start) return display + shift;
+    if (display >= end) {
+      shift += hidden.to - hidden.from - hidden.gap;
+      continue;
+    }
+    return hidden.to;
+  }
+  return display + shift;
+}
+
+export function displayIndex(stamp: Stamp, axis: TimeAxis): number {
+  return semanticToDisplayIndex(linearIndex(stamp, axis), axis);
+}
+
+export function stampFromDisplayIndex(index: number, axis: TimeAxis): Stamp {
+  return stampFromIndex(displayToSemanticIndex(Math.floor(index), axis), axis);
+}
+
+export function isHiddenSemanticIndex(index: number, axis: TimeAxis): boolean {
+  return (axis.hidden ?? []).some((hidden) => index >= hidden.from && index < hidden.to);
+}
+
+/** 省略带在显示坐标上的位置，供时间轴画「⋯」标记。 */
+export function hiddenDisplayRanges(
+  axis: TimeAxis,
+): { start: number; end: number; from: number; to: number }[] {
+  return (axis.hidden ?? []).map((hidden) => {
+    const start = semanticToDisplayIndex(hidden.from, axis);
+    return { start, end: start + hidden.gap, from: hidden.from, to: hidden.to };
+  });
+}
+
 /* ---------- 夹取 / 比较 / 格式化 ---------- */
 
-export function clampStamp(stamp: Stamp, units: readonly TimeUnit[]): Stamp {
+export function clampStamp(stamp: Stamp, units: readonly TimeUnit[], bce = false): Stamp {
   if (isCalendarUnits(units)) {
-    const year = Math.max(1, Number.isFinite(stamp[0]) ? Math.round(stamp[0]) : 1);
+    let year = Number.isFinite(stamp[0]) ? Math.round(stamp[0]) : 1;
+    if (bce) {
+      if (year === 0) year = 1;
+    } else {
+      year = Math.max(1, year);
+    }
     const month = clampInt(stamp[1] ?? 1, 1, 12);
-    const day = clampInt(stamp[2] ?? 1, 1, daysInMonth(year, month));
+    const day = clampInt(stamp[2] ?? 1, 1, daysInMonth(year, month, bce));
     if (units.length !== 6) return [year, month, day];
     return [
       year,
@@ -245,24 +502,38 @@ export function stampKey(stamp: Stamp): string {
   return stamp.join("-");
 }
 
-/** 显示成「2010年11月1日」。 */
-export function formatStamp(stamp: Stamp, units: readonly TimeUnit[], separator = ""): string {
-  return units.map((unit, i) => `${stamp[i] ?? 1}${unit.label}`).join(separator);
+/** 显示成「2010年11月1日」。开启公元前时负数年份显示为「公元前300年」。 */
+export function formatStamp(
+  stamp: Stamp,
+  units: readonly TimeUnit[],
+  separator = "",
+  bce = false,
+): string {
+  return units
+    .map((unit, i) => {
+      const value = stamp[i] ?? 1;
+      if (i === 0 && isCalendarUnits(units) && bce && value < 0) {
+        return `公元前${-value}${unit.label}`;
+      }
+      return `${value}${unit.label}`;
+    })
+    .join(separator);
 }
 
 /* ---------- 移动与刻度 ---------- */
 
 /** 在最小单位上移动 delta 步（日历模式下 = 移动 delta 天 / 秒）。 */
-export function stepStamp(stamp: Stamp, units: readonly TimeUnit[], delta: number): Stamp {
+export function stepStamp(stamp: Stamp, units: readonly TimeUnit[], delta: number, bce = false): Stamp {
   if (isCalendarUnits(units)) {
     const per = perDay(units);
-    const minIndex = daysFromCivil(1, 1, 1) * per;
-    const next = calendarIndex(stamp, units) + delta;
+    const minIndex = bce ? -Infinity : daysFromCivil(1, 1, 1) * per;
+    const next = calendarIndex(stamp, units, bce) + delta;
     return calendarStamp(Math.max(minIndex, next), {
       kind: "calendar",
       units: [...units],
       bases: units.map((unit) => (unit.max ?? 1) + 1),
       minIndex,
+      time: { mode: "calendar", bce },
     });
   }
 
@@ -285,42 +556,49 @@ export function stepStamp(stamp: Stamp, units: readonly TimeUnit[], delta: numbe
 }
 
 /** 某一维的最大合法值（日历模式按真实月份天数算）。 */
-function maxValueFor(units: readonly TimeUnit[], dim: number, digits: Stamp): number | null {
+function maxValueFor(units: readonly TimeUnit[], dim: number, digits: Stamp, bce = false): number | null {
   if (isCalendarUnits(units)) {
     if (dim === 0) return null;
     if (dim === 1) return 12;
-    if (dim === 2) return daysInMonth(digits[0], digits[1]);
+    if (dim === 2) return daysInMonth(digits[0], digits[1], bce);
     return units[dim]?.max ?? null;
   }
   return units[dim]?.max ?? null;
 }
 
 /** 把时间点对齐到「某一维的周期起点」，例如 dim=月 时归到当月 1 日。 */
-export function periodStart(stamp: Stamp, dim: number, units: readonly TimeUnit[]): Stamp {
-  const digits = clampStamp([...stamp], units);
+export function periodStart(stamp: Stamp, dim: number, units: readonly TimeUnit[], bce = false): Stamp {
+  const digits = clampStamp([...stamp], units, bce);
   for (let i = dim + 1; i < digits.length; i += 1) digits[i] = 1;
-  return clampStamp(digits, units);
+  return clampStamp(digits, units, bce);
 }
 
 /** 跳到同一维度上的下一个周期起点（带进位，日历模式下按真实月长）。 */
-export function nextPeriod(stamp: Stamp, dim: number, units: readonly TimeUnit[]): Stamp {
-  const digits = clampStamp([...stamp], units);
+export function nextPeriod(stamp: Stamp, dim: number, units: readonly TimeUnit[], bce = false): Stamp {
+  const digits = clampStamp([...stamp], units, bce);
   for (let i = dim + 1; i < digits.length; i += 1) digits[i] = 1;
+  if (dim === 0 && isCalendarUnits(units)) {
+    digits[0] = incrementYear(digits[0], bce);
+    return digits;
+  }
   digits[dim] += 1;
 
   if (dim === 0) return digits;
 
-  const max = maxValueFor(units, dim, digits);
+  const max = maxValueFor(units, dim, digits, bce);
   if (max === null || digits[dim] <= max) return digits;
 
   digits[dim] = 1;
-  const carried = nextPeriod(digits, dim - 1, units);
+  const carried = nextPeriod(digits, dim - 1, units, bce);
   for (let i = dim; i < carried.length; i += 1) carried[i] = 1;
-  return clampStamp(carried, units);
+  return clampStamp(carried, units, bce);
 }
 
 /** 某一维走一格大约占多少线性坐标，用于决定刻度密度。 */
 export function nominalStep(axis: TimeAxis, dim: number): number {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customNominalStep(axis.time.custom, dim);
+  }
   if (axis.kind === "calendar") {
     const per = perDay(axis.units);
     if (dim === 1) return 30 * per;
@@ -334,6 +612,185 @@ export function nominalStep(axis: TimeAxis, dim: number): number {
   let step = 1;
   for (let i = axis.units.length - 1; i > dim; i -= 1) step *= axis.bases[i];
   return step;
+}
+
+/** 按坐标轴生成周期起点；custom 历法需要传 axis 走自己的规则。 */
+export function periodStartForAxis(stamp: Stamp, dim: number, axis: TimeAxis): Stamp {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customPeriodStart(stamp, dim, axis.time.custom, axis.time);
+  }
+  return periodStart(stamp, dim, axis.units, Boolean(axis.time?.bce));
+}
+
+/** 按坐标轴跳下一个周期；custom 历法需要传 axis 走自己的规则。 */
+export function nextPeriodForAxis(stamp: Stamp, dim: number, axis: TimeAxis): Stamp {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customNextPeriod(stamp, dim, axis.time.custom, axis.time);
+  }
+  return nextPeriod(stamp, dim, axis.units, Boolean(axis.time?.bce));
+}
+
+/** 按坐标轴格式化时间点；旧格式沿用 units，自定义历法把文字值映射回来。 */
+export function formatAxisStamp(stamp: Stamp, axis: TimeAxis, separator = ""): string {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customFormatStamp(stamp, axis.time.custom, axis.time, separator);
+  }
+  return formatStamp(stamp, axis.units, separator, Boolean(axis.time?.bce));
+}
+
+interface ParseLevel {
+  kind: "number" | "text";
+  label: string;
+  values: string[];
+  min: number;
+}
+
+function parseLevels(axis: TimeAxis): ParseLevel[] {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    const spec = axis.time.custom;
+    const levels: ParseLevel[] = [customParseLevel(spec.years)];
+    const pattern = spec.defaultPattern;
+    levels.push(customParseLevel(pattern.months));
+    if (pattern.days) levels.push(customParseLevel(pattern.days));
+    return levels;
+  }
+  return axis.units.map((unit) => ({
+    kind: "number",
+    label: unit.label,
+    values: [],
+    min: 1,
+  }));
+}
+
+function customParseLevel(spec: TimeValueSpec): ParseLevel {
+  return spec.kind === "number"
+    ? { kind: "number", label: spec.label, values: [], min: spec.min }
+    : { kind: "text", label: "", values: spec.values, min: 1 };
+}
+
+function firstParseValue(level: ParseLevel): number {
+  return level.kind === "text" ? 1 : level.min;
+}
+
+/**
+ * 把用户在「跳转时间」里输入的文字解析成时间点。
+ * 接受 2024-2-29、2024/2/29、2024年2月29日、黄金纪/耕种月 这些写法；
+ * 只输入上层值时会用下级第一个合法值补齐。
+ */
+export function parseStampInput(input: string, axis: TimeAxis): Stamp | null {
+  let text = input.normalize("NFKC").trim();
+  if (!text) return null;
+
+  let bcePrefix = false;
+  if (text.startsWith("公元前")) {
+    bcePrefix = true;
+    text = text.slice("公元前".length).trim();
+  }
+  const bce = Boolean(axis.time?.bce);
+  if (bcePrefix && !bce) return null;
+
+  const levels = parseLevels(axis);
+  if (levels.length === 0) return null;
+
+  let pos = 0;
+  const skipSeparators = (): void => {
+    while (pos < text.length && /[\s\-/.,，、:：]/.test(text[pos] ?? "")) pos += 1;
+  };
+
+  const values: number[] = [];
+  for (let index = 0; index < levels.length; index += 1) {
+    const level = levels[index]!;
+    if (pos >= text.length) {
+      if (index === 0) return null;
+      values.push(firstParseValue(level));
+      continue;
+    }
+
+    if (level.kind === "number") {
+      const rest = text.slice(pos);
+      const match = rest.match(index === 0 ? /^-?\d+/ : /^\d+/);
+      if (!match) return null;
+      let value = Number.parseInt(match[0], 10);
+      if (index === 0 && bcePrefix) value = -Math.abs(value);
+      values.push(value);
+      pos += match[0].length;
+      if (level.label && text.startsWith(level.label, pos)) pos += level.label.length;
+    } else {
+      skipSeparators();
+      const matches = level.values
+        .map((label, valueIndex) => ({ label, valueIndex }))
+        .filter((item) => item.label.length > 0 && text.startsWith(item.label, pos))
+        .sort((a, b) => b.label.length - a.label.length);
+      if (matches.length > 0) {
+        const chosen = matches[0]!;
+        values.push(chosen.valueIndex + 1);
+        pos += chosen.label.length;
+      } else {
+        const numeric = text.slice(pos).match(/^\d+/);
+        if (!numeric) return null;
+        const value = Number.parseInt(numeric[0], 10);
+        if (value < 1 || value > level.values.length) return null;
+        values.push(value);
+        pos += numeric[0].length;
+      }
+    }
+    skipSeparators();
+  }
+
+  if (pos < text.length) return null;
+  if (values[0] === undefined) return null;
+
+  if (bce) {
+    if (values[0] === 0) return null;
+  } else if (values[0] <= 0) {
+    return null;
+  }
+
+  if (axis.kind === "custom" && axis.time?.custom) {
+    if (axis.time.custom.years.kind === "number") {
+      if (!bce && (values[0] ?? 1) < 1) return null;
+      if (bce && values[0] === 0) return null;
+    }
+    return normalizeCustomStamp(
+      values,
+      axis.time.custom,
+      axis.time,
+    );
+  }
+
+  if (axis.kind === "calendar") {
+    const normalized = clampStamp(values, axis.units, bce);
+    if (!bce && (normalized[0] ?? 1) < 1) return null;
+    if (bce && normalized[0] === 0) return null;
+    return normalized;
+  }
+
+  return clampStamp(values, axis.units, false);
+}
+
+function singleLevelText(stamp: Stamp, axis: TimeAxis, dim: number): string {
+  const unit = axis.units[dim];
+  const value = stamp[dim] ?? 1;
+  if (!unit) return `${value}`;
+  if (dim === 0 && axis.kind === "calendar" && Boolean(axis.time?.bce) && value < 0) {
+    return `公元前${-value}${unit.label}`;
+  }
+  return `${value}${unit.label}`;
+}
+
+export function shortLabelForAxis(stamp: Stamp, axis: TimeAxis, dim: number): string {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customShortLabel(axis.time.custom, stamp, Boolean(axis.time.bce), dim);
+  }
+  return singleLevelText(stamp, axis, dim);
+}
+
+export function majorLabelForAxis(stamp: Stamp, axis: TimeAxis, dim: number): string {
+  if (axis.kind === "custom" && axis.time?.custom) {
+    return customMajorLabel(axis.time.custom, stamp, Boolean(axis.time.bce), dim);
+  }
+  if (axis.units.length === 1 || dim <= 0) return singleLevelText(stamp, axis, 0);
+  return `${singleLevelText(stamp, axis, dim - 1)}${singleLevelText(stamp, axis, dim)}`;
 }
 
 /** 常用预设，给「新建档案」用。 */

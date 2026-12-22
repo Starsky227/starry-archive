@@ -86,7 +86,13 @@
       <header class="topbar">
         <button id="btn-back" class="btn btn--ghost" type="button">← 档案库</button>
         <h1 id="archive-title" class="topbar__title"></h1>
-        <span id="archive-units" class="badge"></span>
+        <span
+          id="archive-units"
+          class="badge badge--clickable"
+          role="button"
+          tabindex="0"
+          title="点击调整历法、开始/结束时间和省略时间段"
+        ></span>
         <div class="topbar__spacer"></div>
         <button id="btn-add-section" class="btn btn--primary" type="button" title="新建板块：空白或从 Word 导入">＋ 板块</button>
         <button id="btn-save-archive" class="btn" type="button" title="保存整个档案库">保存</button>
@@ -134,7 +140,12 @@
           <button id="btn-latest" class="btn btn--ghost" type="button" title="跳到最新的时间点">
             回到最新
           </button>
-          <span id="timeline-cursor" class="timeline__cursor-label">—</span>
+          <button
+            id="timeline-cursor"
+            class="timeline__cursor-label timeline__cursor-button"
+            type="button"
+            title="点击输入时间跳转"
+          >—</button>
           <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
           <div class="timeline__spacer"></div>
           <span class="muted timeline__hint">滚轮缩放 · 拖动刻度移动</span>
@@ -170,11 +181,96 @@
             <span id="unit-preview" class="muted"></span>
           </div>
           <div id="unit-presets" class="presets"></div>
+          <p class="muted">
+            创建后可以点击档案顶栏的时间徽标，打开历法设置：切换真实公历/自定义历法、设置开始/结束时间、省略时间段和公元前。
+          </p>
         </div>
 
         <div class="dialog__actions">
           <button id="archive-cancel" class="btn" type="button">取消</button>
           <button class="btn btn--primary" type="submit">创建档案</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 历法设置 ========== -->
+    <dialog id="calendar-dialog" class="dialog dialog--wide calendar-dialog">
+      <form id="calendar-form" class="form">
+        <h2 class="dialog__title">历法与时间轴设置</h2>
+
+        <div class="calendar-section">
+          <label class="field">
+            <span class="field__label">历法类型</span>
+            <select id="calendar-mode" class="input"></select>
+          </label>
+          <label class="check-field">
+            <input id="calendar-bce" type="checkbox" />
+            <span>公元前（开启后使用跳 0，没有 0 年）</span>
+          </label>
+          <p id="calendar-mode-hint" class="muted"></p>
+        </div>
+
+        <div class="calendar-range">
+          <label class="check-field">
+            <input id="calendar-start-enabled" type="checkbox" />
+            <span>设置开始时间</span>
+          </label>
+          <label class="calendar-number">
+            <span id="calendar-start-label">开始</span>
+            <input id="calendar-start" class="input" type="number" step="1" />
+          </label>
+          <label class="check-field">
+            <input id="calendar-end-enabled" type="checkbox" />
+            <span>设置结束时间</span>
+          </label>
+          <label class="calendar-number">
+            <span id="calendar-end-label">结束</span>
+            <input id="calendar-end" class="input" type="number" step="1" />
+          </label>
+          <span id="calendar-range-hint" class="muted"></span>
+        </div>
+
+        <div id="calendar-custom">
+          <div class="calendar-custom-head">
+            <span class="field__label">自定义历法规则</span>
+            <div id="calendar-presets" class="presets"></div>
+          </div>
+          <div id="calendar-rules" class="calendar-rules"></div>
+        </div>
+
+        <div id="calendar-gregorian" class="calendar-note muted">
+          真实公历固定使用 400 年闰年规则（含世纪闰年）。需要自定义月长、大小月或文字历法，请切换到「自定义历法」。
+        </div>
+
+        <div class="calendar-section">
+          <span class="field__label">省略时间段（顶层值区间，两端都包含）</span>
+          <div id="calendar-hidden-list" class="calendar-hidden"></div>
+          <button id="calendar-add-hidden" class="btn btn--ghost" type="button">＋ 添加省略区间</button>
+          <p class="muted">省略区间里如果存在任何关键帧，将不能保存。省略只压缩时间轴显示，不删除日期。</p>
+        </div>
+
+        <div id="calendar-errors" class="calendar-errors"></div>
+
+        <div class="dialog__actions">
+          <button id="calendar-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--primary" type="submit">应用</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 跳转时间 ========== -->
+    <dialog id="jump-dialog" class="dialog jump-dialog">
+      <form id="jump-form" class="form">
+        <h2 class="dialog__title">跳转到时间</h2>
+        <label class="field">
+          <span class="field__label">输入时间</span>
+          <input id="jump-input" class="input" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <p id="jump-hint" class="muted"></p>
+        <p id="jump-error" class="calendar-errors" hidden></p>
+        <div class="dialog__actions">
+          <button id="jump-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--primary" type="submit">跳转</button>
         </div>
       </form>
     </dialog>

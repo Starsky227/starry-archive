@@ -29,14 +29,14 @@ new Timeline(
 );
 ```
 
-刻度元素类名：`tick tick--major|fine|minor`、`tick__label`、`timeline__void`（档案之外死区）、`timeline__void-label`、`keyframe > .keyframe__dot`。
+刻度元素类名：`tick tick--major|fine|minor`、`tick__label`、`timeline__void`（档案之外死区）、`timeline__void-label`、`timeline__break`（省略时间段的「⋯」标记）、`keyframe > .keyframe__dot`。
 
 ## 对外 API
 
 | 方法 | 作用 |
 | --- | --- |
 | `new Timeline(els, doc, onCursor)` | 绑定事件并请求首帧 |
-| `setDocument(doc)` | 文档变化时更新；**进制（`axis.bases`）变了**才按时间点重新换算 `centerIndex`，避免视野跳动 |
+| `setDocument(doc)` | 文档变化时更新；坐标轴（进制/开始结束/省略区间/历法）变了就按时间点重新换算显示坐标，避免视野跳动 |
 | `reset(doc, cursor, maxPx?)` | 打开档案时调用：缩放适配关键帧、视野对准游标；`maxPx` 可限制适配后的最大刻度宽度（冻结时间小窗用 90px） |
 | `goTo(stamp)` | 把某个时间点移到正中（关键帧点击、回到最新） |
 | `step(delta)` | 在最小单位上前进/后退 N 格（键盘 ←/→） |
@@ -47,8 +47,8 @@ new Timeline(
 
 | 字段 | 含义 |
 | --- | --- |
-| `px` | 一个线性坐标（最小时间单位）占多少像素，手动缩放范围 `0.002 ~ 400`，初值 14；打开/适配默认最多 200 |
-| `centerIndex` | 视野中心（播放头）的线性坐标，可以不是整数（滚动/拖动过程中） |
+| `px` | 一个显示坐标（最小时间单位）占多少像素，手动缩放范围 `0.002 ~ 400`，初值 14；打开/适配默认最多 200 |
+| `centerIndex` | 视野中心（播放头）的显示坐标，可以不是整数（滚动/拖动过程中）；显示坐标已由省略区间压缩 |
 | `centerStamp` | 上一次渲染中心对应的合法时间点，用于进制变化后重新定位 |
 | `emittedKey` | 上一次通过 `onCursor` 抛出的时间点 key，去重避免每帧都触发重渲染 |
 | `frame` | `requestAnimationFrame` 句柄，合并同一帧内的多次渲染请求 |
@@ -57,11 +57,12 @@ new Timeline(
 ## 渲染流程
 
 1. 视窗宽度 `width`，半宽 `half`；左侧坐标 `leftIndex = centerIndex - half / px`，右侧同理。
-2. 若 `axis.minIndex > leftIndex`，先画一块 `timeline__void` 死区（宽度夹到视窗宽），够宽时写「档案之外」。
+2. 若 `axis.displayMinIndex > leftIndex`，先画一块 `timeline__void` 死区（宽度夹到视窗宽），够宽时写「档案之外」。
 3. `chooseTiers(axis, px)` 选出三层刻度层级，按「粗 → 细」依次 `collectTickMarks`，已占用的坐标记进 `taken` 跳过，因此同一时刻只会出现一块刻度。
-4. 关键帧：每个有写入的时间点画一个圆点按钮，悬停显示 `formatStamp`；点击（`pointerdown`）直接 `goTo`，并阻止拖动事件。
-5. **整体替换** `#timeline-ticks` 的子节点（`replaceChildren`），不做增量 diff —— 一帧最多 400 块刻度，实测够快。
-6. 把 `centerIndex` 归一化成时间点，key 变化时回调 `onCursor`。
+4. 省略区间：`hiddenDisplayRanges(axis)` 给出的显示坐标处画 `.timeline__break`「⋯」；刻度会跳过落在隐藏语义区间的周期，关键帧不允许落在省略区间内。
+5. 关键帧：每个有写入的时间点用 `displayIndex(stamp, axis)` 画圆点，悬停显示 `formatAxisStamp`；点击（`pointerdown`）直接 `goTo`，并阻止拖动事件。
+6. **整体替换** `#timeline-ticks` 的子节点（`replaceChildren`），不做增量 diff —— 一帧最多 400 块刻度，实测够快。
+7. 用 `stampFromDisplayIndex` 把 `centerIndex` 归一化成时间点，key 变化时回调 `onCursor`。
 
 ## 刻度换档（`chooseTiers`）
 
@@ -77,12 +78,12 @@ new Timeline(
 - **滚轮**：只缩放时间轴，以播放头/中心为锚点，当前时间不变；`px *= exp(-deltaY * 0.0015)` 并夹到 `0.002 ~ 200`，`passive: false` 阻止页面滚动；不触发吸附。横向滚轮退化为 `deltaX`。
 - **拖动**：`pointerdown` 时 `setPointerCapture` 记录起点，`pointermove` 反向平移，`pointerup` / `pointercancel` 立即吸附。
 - **吸附**：把 `centerIndex` 取整（即对齐到最小时间单位），再夹取一次；位置没变就不重绘。
-- **活动范围**：左边界 = `axis.minIndex`（拖不进「档案之外」），右边界 = 最后一个关键帧 + max(3 屏, 10) 个坐标；没有关键帧时右边界从 `minIndex` 起算。
+- **活动范围**：左边界 = `axis.displayMinIndex`（拖不进「档案之外」）；有结束时间时右边界 = `axis.displayMaxIndex`，否则为最后一个关键帧 + max(3 屏, 10) 个显示坐标；没有关键帧时右边界从 `displayMinIndex` 起算。
 - **适配**：`fitPx = 视窗宽 / 关键帧跨度 / 1.15`，关键帧少于两个时不做缩放；打开/适配默认最多 200px，`reset` 的 `maxPx` 可再封顶（冻结时间小窗传 90px），手动缩放可达 400px。
 
 ## 刻度收集（`collectTickMarks`）
 
-从「包含左边界那一刻所在周期的起点」开始（`periodStart`），每步用 `nextPeriod` 推进到下一周期，直到越过右边界 + 1。最多 400 块（`MAX_TICKS`）防止极端缩放死循环；若某一步坐标不增（进制异常）就停下来。
+从「包含左边界那一刻所在周期的起点」开始（`periodStartForAxis`），每步用 `nextPeriodForAxis` 推进到下一周期，直到越过右边界 + 1。坐标使用 `displayIndex` / `stampFromDisplayIndex`，隐藏区间里的周期跳过。最多 400 块（`MAX_TICKS`）防止极端缩放死循环；若某一步显示坐标不增（进制异常）就停下来。
 
 > 不要改成「起点 + 步长 × i」：在混合进制回绕和真实月长下会算错位置，早期版本因此漏画过最左边的刻度。
 

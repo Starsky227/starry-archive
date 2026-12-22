@@ -12,6 +12,55 @@ export interface TimeUnit {
   max: number | null;
 }
 
+/** 自定义历法里某一级的取值方式。文字值按列表索引写入 Stamp，显示时再映射回文字。 */
+export type TimeValueSpec =
+  | {
+      kind: "number";
+      min: number;
+      /** null = 无限；顶层数字有限时表示循环相位，低层表示正常的有界枚举。 */
+      max: number | null;
+      label: string;
+    }
+  | { kind: "text"; values: string[] };
+
+/** 一年（或一个纪元）下的月/日规则。 */
+export interface YearPatternSpec {
+  months: TimeValueSpec;
+  /** 有日层时，每个月的默认日范围；没有日层时月份本身就是叶子。 */
+  days?: TimeValueSpec;
+  /** 额外针对某些月份指定日范围；values 是月值（文字月份存索引）。 */
+  specialDays?: { values: number[]; days: TimeValueSpec }[];
+}
+
+/** 某些顶层值的年月规则与默认规则不同。 */
+export interface SpecialYearSpec {
+  /** 顶层数字循环时是相位值；顶层数字无限时是绝对年份；顶层文字时是索引。 */
+  values: number[];
+  pattern: YearPatternSpec;
+}
+
+/** 用户可以完全自定义的历法：年/纪元 → 月 → 日，通常只有两级或三级。 */
+export interface CustomCalendarSpec {
+  years: TimeValueSpec;
+  defaultPattern: YearPatternSpec;
+  specialYears?: SpecialYearSpec[];
+}
+
+/**
+ * 档案级时间轴设置。旧的 v4 档案没有这个字段，读取时按原来的 units 推断。
+ * start/end 都是顶层值；文字顶层时起点/终点由历法结构固定，这两个字段会被忽略。
+ */
+export interface ArchiveTimeConfig {
+  mode: "calendar" | "custom" | "radix";
+  /** 公元前开关；开启后年份不允许 0，-1 的下一格是 1。 */
+  bce?: boolean;
+  start?: number | null;
+  end?: number | null;
+  /** 顶层值区间的省略（两端都包含）。 */
+  hidden?: { from: number; to: number }[];
+  custom?: CustomCalendarSpec;
+}
+
 /** 行内格式片段。`start`/`end` 是正文里的 UTF-16 区间 `[start, end)`，
  * 同一段文字可以同时有加粗、斜体等属性；多个片段之间不重叠。
  */
@@ -87,6 +136,8 @@ export interface ArchiveMeta {
   id: string;
   name: string;
   units: TimeUnit[];
+  /** 自定义历法、开始/结束时间、省略时间等；旧档案可缺省。 */
+  time?: ArchiveTimeConfig;
   /** 侧栏置顶的标签，方便一键跳到对应品类。 */
   pinnedTags: string[];
   /**
@@ -153,8 +204,8 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  /** v4 起加入图片资产、地图板块与地图坐标；v2/v3 读档时自动升级。 */
-  version: 4;
+  /** v5 起支持档案级历法设置；v2/v3/v4 读档时自动升级。 */
+  version: 5;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];

@@ -9,12 +9,18 @@
  */
 
 import {
-  formatStamp,
+  displayIndex,
+  formatAxisStamp,
+  hiddenDisplayRanges,
+  isHiddenSemanticIndex,
   linearIndex,
+  majorLabelForAxis,
+  nextPeriodForAxis,
   nominalStep,
-  nextPeriod,
-  periodStart,
-  stampFromIndex,
+  periodStartForAxis,
+  sameStamp,
+  shortLabelForAxis,
+  stampFromDisplayIndex,
   type TimeAxis,
 } from "../domain/time.ts";
 import type { Stamp, TimeUnit } from "../domain/types.ts";
@@ -104,15 +110,29 @@ export class Timeline {
 
   /* ---------- 对外 ---------- */
 
-  /** 文档变了：若进制（bases）变化就按时间点重新定位，避免视野乱跳。 */
+  /** 文档变了：坐标轴（进制/起点/终点/省略区间/历法）变化时按时间点重新定位。 */
   setDocument(doc: TimelineDocument): void {
-    const before = `${this.doc.axis.kind}:${this.doc.axis.bases.join(",")}`;
+    const before = this.axisKey(this.doc.axis);
     this.doc = doc;
-    if (`${doc.axis.kind}:${doc.axis.bases.join(",")}` !== before) {
-      this.centerIndex = linearIndex(this.centerStamp, doc.axis);
+    if (this.axisKey(doc.axis) !== before) {
+      this.centerIndex = displayIndex(this.centerStamp, doc.axis);
     }
     this.centerIndex = this.clampCenter(this.centerIndex);
     this.scheduleRender();
+  }
+
+  private axisKey(axis: TimeAxis): string {
+    return [
+      axis.kind,
+      axis.minIndex,
+      axis.maxIndex ?? "",
+      axis.bases.join(","),
+      axis.hidden?.map((item) => `${item.from}:${item.to}:${item.gap}`).join("|") ?? "",
+      axis.time?.bce ? "1" : "0",
+      axis.time?.start ?? "",
+      axis.time?.end ?? "",
+      JSON.stringify(axis.time?.custom ?? null),
+    ].join("~");
   }
 
   /** 打开档案时调用：把视野对准指定时间点；`maxPx` 可限制小浮窗的默认刻度宽度。 */
@@ -120,14 +140,14 @@ export class Timeline {
     this.doc = doc;
     this.px = this.fitPx(maxPx) ?? this.px;
     this.centerStamp = [...cursor];
-    this.centerIndex = this.clampCenter(linearIndex(cursor, doc.axis));
+    this.centerIndex = this.clampCenter(displayIndex(cursor, doc.axis));
     this.emittedKey = "";
     this.scheduleRender();
   }
 
   goTo(stamp: Stamp): void {
     this.centerStamp = [...stamp];
-    this.centerIndex = this.clampCenter(linearIndex(stamp, this.doc.axis));
+    this.centerIndex = this.clampCenter(displayIndex(stamp, this.doc.axis));
     this.scheduleRender();
   }
 
@@ -197,7 +217,7 @@ export class Timeline {
   }
 
   private keyIndexes(): number[] {
-    return this.doc.keyframes.map((stamp) => linearIndex(stamp, this.doc.axis));
+    return this.doc.keyframes.map((stamp) => displayIndex(stamp, this.doc.axis));
   }
 
   /** 关键帧跨度刚好铺满视口所需的缩放；关键帧少于两个时返回 null。 */
@@ -218,11 +238,16 @@ export class Timeline {
    */
   private clampCenter(index: number): number {
     const axis = this.doc.axis;
+    const min = axis.displayMinIndex ?? axis.minIndex;
     const indexes = this.keyIndexes();
-    const dataMax = indexes.length > 0 ? Math.max(...indexes) : axis.minIndex;
+    const dataMax = indexes.length > 0 ? Math.max(...indexes) : min;
     const perScreen = this.els.viewport.clientWidth / Math.max(this.px, 1e-9);
     const pad = Math.max(perScreen * 3, 10);
-    return Math.min(dataMax + pad, Math.max(axis.minIndex, index));
+    const max =
+      axis.displayMaxIndex !== undefined && axis.displayMaxIndex !== null
+        ? axis.displayMaxIndex
+        : dataMax + pad;
+    return Math.min(Math.max(min, max), Math.max(min, index));
   }
 
   /** 把游标吸附到最近的最小时间单位（季 / 日 / 秒……）。 */
@@ -245,15 +270,16 @@ export class Timeline {
     const width = this.els.viewport.clientWidth;
     if (width <= 0) return;
 
-    const { axis, units, keyframes } = this.doc;
+    const { axis, keyframes } = this.doc;
     const half = width / 2;
     const leftIndex = this.centerIndex - half / this.px;
     const rightIndex = this.centerIndex + half / this.px;
+    const minDisplay = axis.displayMinIndex ?? axis.minIndex;
 
     const fragment = document.createDocumentFragment();
 
     // 档案起点左侧的死区
-    const voidWidth = (axis.minIndex - leftIndex) * this.px;
+    const voidWidth = (minDisplay - leftIndex) * this.px;
     if (voidWidth > 0) {
       const dead = document.createElement("div");
       dead.className = "timeline__void";
@@ -278,15 +304,26 @@ export class Timeline {
       this.drawTicks(fragment, tiers.micro, "minor", leftIndex, rightIndex, taken);
     }
 
+    for (const gap of hiddenDisplayRanges(axis)) {
+      if (gap.end < leftIndex || gap.start > rightIndex) continue;
+      const breakEl = document.createElement("div");
+      breakEl.className = "timeline__break";
+      breakEl.style.left = `${(gap.start - leftIndex) * this.px}px`;
+      breakEl.title = "已省略的时间段";
+      breakEl.setAttribute("aria-label", "已省略的时间段");
+      breakEl.textContent = "⋯";
+      fragment.append(breakEl);
+    }
+
     for (const stamp of keyframes) {
-      const index = linearIndex(stamp, axis);
+      const index = displayIndex(stamp, axis);
       if (index < leftIndex - 1 || index > rightIndex + 1) continue;
 
       const key = document.createElement("button");
       key.type = "button";
       key.className = "keyframe";
       key.style.left = `${(index - leftIndex) * this.px}px`;
-      key.title = formatStamp(stamp, units);
+      key.title = formatAxisStamp(stamp, axis);
 
       const dot = document.createElement("span");
       dot.className = "keyframe__dot";
@@ -303,7 +340,7 @@ export class Timeline {
 
     this.els.ticks.replaceChildren(fragment);
 
-    this.centerStamp = stampFromIndex(Math.round(this.centerIndex), axis);
+    this.centerStamp = stampFromDisplayIndex(Math.round(this.centerIndex), axis);
     const key = this.centerStamp.join("-");
     if (key !== this.emittedKey) {
       this.emittedKey = key;
@@ -319,7 +356,7 @@ export class Timeline {
     rightIndex: number,
     taken: Set<number>,
   ): void {
-    const { axis, units } = this.doc;
+    const { axis } = this.doc;
 
     for (const mark of collectTickMarks(axis, dim, leftIndex, rightIndex, taken)) {
       taken.add(mark.index);
@@ -332,7 +369,9 @@ export class Timeline {
         const label = document.createElement("span");
         label.className = "tick__label";
         label.textContent =
-          kind === "major" ? majorLabel(mark.stamp, units, dim) : shortLabel(mark.stamp, units, dim);
+          kind === "major"
+            ? majorLabelForAxis(mark.stamp, axis, dim)
+            : shortLabelForAxis(mark.stamp, axis, dim);
         tick.append(label);
       }
 
@@ -359,19 +398,31 @@ export function collectTickMarks(
   rightIndex: number,
   skip?: ReadonlySet<number>,
 ): TickMark[] {
-  const units = axis.units;
   const marks: TickMark[] = [];
 
-  let stamp = periodStart(stampFromIndex(Math.floor(leftIndex), axis), dim, units);
-  let index = linearIndex(stamp, axis);
+  let stamp = periodStartForAxis(stampFromDisplayIndex(Math.floor(leftIndex), axis), dim, axis);
+  let index = displayIndex(stamp, axis);
   let guard = 0;
 
   while (index <= rightIndex + 1 && guard < MAX_TICKS) {
     guard += 1;
-    if (!skip || !skip.has(index)) marks.push({ index, stamp });
+    if (!isHiddenSemanticIndex(linearIndex(stamp, axis), axis) && (!skip || !skip.has(index))) {
+      marks.push({ index, stamp });
+    }
 
-    const next = nextPeriod(stamp, dim, units);
-    const nextIndex = linearIndex(next, axis);
+    let next = nextPeriodForAxis(stamp, dim, axis);
+    let skipGuard = 0;
+    while (
+      isHiddenSemanticIndex(linearIndex(next, axis), axis) &&
+      skipGuard < MAX_TICKS * 10 &&
+      !sameStamp(next, stamp)
+    ) {
+      const jumped = nextPeriodForAxis(next, dim, axis);
+      if (sameStamp(jumped, next)) break;
+      next = jumped;
+      skipGuard += 1;
+    }
+    const nextIndex = displayIndex(next, axis);
     if (nextIndex <= index) break;
     stamp = next;
     index = nextIndex;

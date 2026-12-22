@@ -92,14 +92,15 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
   return [...merged];
 }
 
-export function newArchive(name: string, units: TimeUnit[]): ArchiveDoc {
+export function newArchive(name: string, units: TimeUnit[], time?: ArchiveDoc["meta"]["time"]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 4,
+    version: 5,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
       units,
+      time,
       pinnedTags: [],
       tagPool: [],
       createdAt: now,

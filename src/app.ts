@@ -57,14 +57,31 @@ import { serializeArchive } from "./domain/serialize.ts";
 import { compareVersions } from "./domain/version.ts";
 import {
   UNIT_PRESETS,
+  clampStamp,
   compareStamps,
   createAxis,
   defaultUnits,
   formatStamp,
+  isCalendarUnits,
+  isHiddenSemanticIndex,
+  linearIndex,
+  parseStampInput,
   sameStamp,
+  stampFromDisplayIndex,
+  stampFromIndex,
 } from "./domain/time.ts";
+import {
+  customEndTop,
+  customFormatStamp,
+  customStampIsValid,
+  customStartTop,
+  validateCustomCalendar,
+  yearOrdinal,
+} from "./domain/custom.ts";
 import type {
   ArchiveDoc,
+  ArchiveTimeConfig,
+  CustomCalendarSpec,
   Entry,
   ImageAsset,
   MapPosition,
@@ -73,6 +90,8 @@ import type {
   Stamp,
   TextSpan,
   TimeUnit,
+  TimeValueSpec,
+  YearPatternSpec,
 } from "./domain/types.ts";
 import {
   createRichTextEditor,
@@ -159,6 +178,34 @@ const unitRowsEl = must<HTMLElement>("#unit-rows");
 const btnAddUnit = must<HTMLButtonElement>("#btn-add-unit");
 const unitPreviewEl = must<HTMLElement>("#unit-preview");
 const unitPresetsEl = must<HTMLElement>("#unit-presets");
+
+const calendarDialog = must<HTMLDialogElement>("#calendar-dialog");
+const calendarForm = must<HTMLFormElement>("#calendar-form");
+const calendarModeEl = must<HTMLSelectElement>("#calendar-mode");
+const calendarBceEl = must<HTMLInputElement>("#calendar-bce");
+const calendarModeHintEl = must<HTMLElement>("#calendar-mode-hint");
+const calendarStartEnabledEl = must<HTMLInputElement>("#calendar-start-enabled");
+const calendarStartEl = must<HTMLInputElement>("#calendar-start");
+const calendarStartLabelEl = must<HTMLElement>("#calendar-start-label");
+const calendarEndEnabledEl = must<HTMLInputElement>("#calendar-end-enabled");
+const calendarEndEl = must<HTMLInputElement>("#calendar-end");
+const calendarEndLabelEl = must<HTMLElement>("#calendar-end-label");
+const calendarRangeHintEl = must<HTMLElement>("#calendar-range-hint");
+const calendarCustomEl = must<HTMLElement>("#calendar-custom");
+const calendarGregorianEl = must<HTMLElement>("#calendar-gregorian");
+const calendarRulesEl = must<HTMLElement>("#calendar-rules");
+const calendarPresetsEl = must<HTMLElement>("#calendar-presets");
+const calendarHiddenListEl = must<HTMLElement>("#calendar-hidden-list");
+const calendarAddHiddenEl = must<HTMLButtonElement>("#calendar-add-hidden");
+const calendarErrorsEl = must<HTMLElement>("#calendar-errors");
+const calendarCancelBtn = must<HTMLButtonElement>("#calendar-cancel");
+
+const jumpDialog = must<HTMLDialogElement>("#jump-dialog");
+const jumpForm = must<HTMLFormElement>("#jump-form");
+const jumpInputEl = must<HTMLInputElement>("#jump-input");
+const jumpHintEl = must<HTMLElement>("#jump-hint");
+const jumpErrorEl = must<HTMLElement>("#jump-error");
+const jumpCancelBtn = must<HTMLButtonElement>("#jump-cancel");
 
 const confirmDialog = must<HTMLDialogElement>("#confirm-dialog");
 const confirmTextEl = must<HTMLElement>("#confirm-text");
@@ -664,6 +711,37 @@ function filterTagsByQuery<T extends { tag: string }>(tags: readonly T[], raw: s
 
 function unitsLabel(units: readonly TimeUnit[]): string {
   return units.map((unit) => unit.label).join("-");
+}
+
+/** 档案级时间显示：自定义历法用文字值，公历/混合进制沿用 units，并支持公元前。 */
+function formatDocStamp(doc: ArchiveDoc, stamp: Stamp, separator = ""): string {
+  const time = doc.meta.time;
+  if (time?.mode === "custom" && time.custom) {
+    return customFormatStamp(stamp, time.custom, time, separator);
+  }
+  return formatStamp(stamp, doc.meta.units, separator, Boolean(time?.bce));
+}
+
+function formatLooseStamp(doc: ArchiveDoc | null | undefined, stamp: Stamp, separator = ""): string {
+  if (!doc) return formatStamp(stamp, defaultUnits(), separator, false);
+  return formatDocStamp(doc, stamp, separator);
+}
+
+function timeBadgeLabel(doc: ArchiveDoc): string {
+  const time = doc.meta.time;
+  if (time?.mode === "custom" && time.custom) {
+    const top = time.custom.years;
+    const months = time.custom.defaultPattern.months;
+    const days = time.custom.defaultPattern.days;
+    const topLabel = top.kind === "text" ? "纪元" : top.label;
+    const monthLabel = months.kind === "text" ? "月名" : months.label;
+    const dayLabel = !days ? "" : days.kind === "text" ? "日" : days.label;
+    return dayLabel
+      ? `自定义历法 · ${topLabel}/${monthLabel}/${dayLabel}`
+      : `自定义历法 · ${topLabel}/${monthLabel}`;
+  }
+  const base = unitsLabel(doc.meta.units);
+  return time?.bce ? `${base} · 公元前` : base;
 }
 
 function inlineInput(className: string, value: string, placeholder: string): HTMLInputElement {
@@ -1198,6 +1276,7 @@ async function openDocument(doc: ArchiveDoc, docPath: string | null): Promise<vo
 
   clearMapSelection();
   clearMapUndoHistory();
+  clearMapAnimationState();
   closeMapContextMenu();
   closeMapMarkerMenu();
   draggingSectionId = null;
@@ -1221,6 +1300,11 @@ async function openDocument(doc: ArchiveDoc, docPath: string | null): Promise<vo
 function initialCursor(doc: ArchiveDoc): Stamp {
   const keyframes = keyframeStamps(doc);
   if (keyframes.length > 0) return [...keyframes[keyframes.length - 1]];
+
+  const axis = createAxis(doc.meta.units, [], { time: doc.meta.time });
+  if (doc.meta.time?.mode === "custom" || doc.meta.time?.start !== undefined && doc.meta.time?.start !== null) {
+    return stampFromIndex(axis.minIndex, axis);
+  }
 
   const labels = doc.meta.units.map((unit) => unit.label).join("");
   if (labels.startsWith("年月日")) {
@@ -1250,7 +1334,7 @@ function updatePathLabel(): void {
 
 function timelineDocument(doc: ArchiveDoc): TimelineDocument {
   return {
-    axis: createAxis(doc.meta.units, keyframeStamps(doc)),
+    axis: createAxis(doc.meta.units, keyframeStamps(doc), { time: doc.meta.time }),
     units: doc.meta.units,
     keyframes: keyframeStamps(doc),
   };
@@ -1292,6 +1376,7 @@ function renderView(): void {
   const projected = projectSections(doc, state.cursor);
   renderHeader(doc);
   renderSidebar(doc, projected);
+  const mapAnimationSnapshot = beginMapRenderAnimation();
   renderBoard(doc);
   markBrokenLinks();
   refreshArchiveSaveButton();
@@ -1302,17 +1387,18 @@ function renderView(): void {
 
   restorePaneScrolls();
   applyMapSelection();
+  startMapMarkerTimeAnimations(mapAnimationSnapshot);
 }
 
 function renderHeader(doc: ArchiveDoc): void {
   archiveTitleEl.textContent = doc.meta.name;
-  archiveUnitsEl.textContent = unitsLabel(doc.meta.units);
+  archiveUnitsEl.textContent = timeBadgeLabel(doc);
 
   const keyframes = keyframeStamps(doc);
   const latest = keyframes[keyframes.length - 1];
   const historical = latest !== undefined && compareStamps(state.cursor, latest) < 0;
 
-  timelineCursorEl.textContent = formatStamp(state.cursor, doc.meta.units, " ");
+  timelineCursorEl.textContent = formatDocStamp(doc, state.cursor, " ");
   timelineModeEl.hidden = !historical;
   btnLatest.disabled = !historical;
 }
@@ -1848,7 +1934,7 @@ function openMapMarkerMenu(target: MapMarkerMenuTarget): void {
   );
   mapMarkerDeleteKeyframeBtn.disabled = !hasRevision;
   mapMarkerDeleteKeyframeBtn.title = hasRevision
-    ? `删除 ${formatStamp(target.at, doc?.meta.units ?? defaultUnits(), " ")} 的关键帧`
+    ? `删除 ${formatLooseStamp(doc, target.at, " ")} 的关键帧`
     : "当前时间点没有这条写入的关键帧";
 
   mapMarkerMenu.hidden = false;
@@ -1937,7 +2023,7 @@ async function deleteMapObjectKeyframe(target: MapMarkerMenuTarget): Promise<voi
   if (!entry || !revision) return;
   const only = entry.revisions.length === 1;
   const ok = await askConfirm(
-    `删除 ${formatStamp(target.at, doc.meta.units, " ")} 的关键帧？` +
+    `删除 ${formatDocStamp(doc, target.at, " ")} 的关键帧？` +
       (only
         ? "\n这是这个板块物件唯一的关键帧，删除后它会从地图上消失。"
         : "\n删除后，这个时间点会改用前一个版本。"),
@@ -3251,7 +3337,7 @@ function renderEntryJump(): void {
 
     const stamp = document.createElement("span");
     stamp.className = "entry-jump__stamp";
-    stamp.textContent = formatStamp(entry.stamp, doc.meta.units, " ");
+    stamp.textContent = formatDocStamp(doc, entry.stamp, " ");
 
     if (entryHasPendingTag(entry, jump.at)) item.append(grip, label, pendingDot(), stamp);
     else item.append(grip, label, stamp);
@@ -3429,7 +3515,7 @@ function openEntryMenu(entry: ProjectedEntry, trigger: HTMLElement, at: Stamp): 
   if (deleteRevision) {
     deleteRevision.disabled = revision === undefined;
     deleteRevision.title = revision
-      ? `删除 ${formatStamp(at, doc.meta.units, " ")} 的关键帧`
+      ? `删除 ${formatDocStamp(doc, at, " ")} 的关键帧`
       : "当前时间点没有这条写入的关键帧";
   }
 
@@ -3507,7 +3593,7 @@ async function runEntryMenuAction(
 
     const only = entry.revisions.length === 1;
     const ok = await askConfirm(
-      `删除 ${formatStamp(at, doc.meta.units, " ")} 的关键帧？` +
+      `删除 ${formatDocStamp(doc, at, " ")} 的关键帧？` +
         (only
           ? "\n这是该条目唯一的关键帧，删除后条目会从档案中消失。"
           : "\n删除后，这个时间点会改用前一个版本。") +
@@ -3623,8 +3709,8 @@ function renderEntryPicker(): void {
     meta.className = "entry-picker__meta";
     meta.textContent =
       item.status === "hidden"
-        ? `隐藏于 ${formatStamp(item.stamp, doc.meta.units, " ")}`
-        : `尚未出现 · 最早 ${formatStamp(item.stamp, doc.meta.units, " ")}`;
+        ? `隐藏于 ${formatDocStamp(doc, item.stamp, " ")}`
+        : `尚未出现 · 最早 ${formatDocStamp(doc, item.stamp, " ")}`;
 
     const remove = document.createElement("button");
     remove.type = "button";
@@ -4600,6 +4686,270 @@ function undoMapAction(): boolean {
   return true;
 }
 
+const MAP_TIME_ANIMATION_MS = 280;
+
+interface MapMarkerVisualState {
+  x: number;
+  y: number;
+  rotation: number;
+  scale: number;
+}
+
+interface MapMarkerAnimation {
+  key: string;
+  marker: HTMLElement;
+  paneId: string;
+  sectionId: string;
+  entryId: string;
+  from: MapMarkerVisualState;
+  to: MapMarkerVisualState;
+  startedAt: number;
+}
+
+interface MapRenderAnimationSnapshot {
+  oldStates: Map<string, MapMarkerVisualState>;
+  previousTimes: Map<string, string>;
+  activeKeys: Set<string>;
+}
+
+const mapMarkerAnimations = new Map<string, MapMarkerAnimation>();
+const mapRenderTimes = new Map<string, string>();
+let mapMarkerAnimationRaf = 0;
+
+function mapMarkerAnimationKey(
+  paneId: string,
+  sectionId: string,
+  entryId: string,
+): string {
+  return `${paneId}::${sectionId}::${entryId}`;
+}
+
+function mapRenderTimeKey(paneId: string, sectionId: string): string {
+  return `${paneId}::${sectionId}`;
+}
+
+function mapMarkerMeta(
+  marker: HTMLElement,
+): { paneId: string; sectionId: string; entryId: string } | null {
+  const card = marker.closest<HTMLElement>(".section-card--map");
+  const pane = marker.closest<HTMLElement>(".pane");
+  const entryId = marker.dataset.entryId;
+  const paneId = pane?.dataset.paneId;
+  const sectionId = card?.dataset.sectionId;
+  if (!entryId || !paneId || !sectionId) return null;
+  return { paneId, sectionId, entryId };
+}
+
+function mapMarkerVisualState(marker: HTMLElement): MapMarkerVisualState {
+  const x = parseFloat(marker.style.left);
+  const y = parseFloat(marker.style.top);
+  const isSectionMarker = marker.classList.contains("map-marker--section");
+  const rotation = isSectionMarker ? Number(marker.dataset.mapRotation) : 0;
+  const scale = isSectionMarker ? Number(marker.dataset.mapScale) : 1;
+  return {
+    x: Number.isFinite(x) ? x / 100 : 0.5,
+    y: Number.isFinite(y) ? y / 100 : 0.5,
+    rotation: Number.isFinite(rotation) ? rotation : 0,
+    scale: Number.isFinite(scale) ? scale : 1,
+  };
+}
+
+function captureMapMarkerStates(): Map<string, MapMarkerVisualState> {
+  const states = new Map<string, MapMarkerVisualState>();
+  for (const marker of boardEl.querySelectorAll<HTMLElement>(".map-marker")) {
+    const meta = mapMarkerMeta(marker);
+    if (!meta) continue;
+    states.set(
+      mapMarkerAnimationKey(meta.paneId, meta.sectionId, meta.entryId),
+      mapMarkerVisualState(marker),
+    );
+  }
+  return states;
+}
+
+function collectMapRenderTimes(): Map<string, string> {
+  const times = new Map<string, string>();
+  for (const card of boardEl.querySelectorAll<HTMLElement>(".section-card--map")) {
+    const paneEl = card.closest<HTMLElement>(".pane");
+    const paneId = paneEl?.dataset.paneId;
+    const sectionId = card.dataset.sectionId;
+    const pane = paneId ? paneById(paneId) : undefined;
+    if (!paneId || !sectionId || !pane) continue;
+    times.set(
+      mapRenderTimeKey(paneId, sectionId),
+      paneDisplayCursor(pane).join(","),
+    );
+  }
+  return times;
+}
+
+function stopMapMarkerAnimations(): void {
+  if (mapMarkerAnimationRaf) {
+    window.cancelAnimationFrame(mapMarkerAnimationRaf);
+    mapMarkerAnimationRaf = 0;
+  }
+  mapMarkerAnimations.clear();
+}
+
+function finishMapMarkerAnimations(): void {
+  if (mapMarkerAnimations.size === 0) {
+    stopMapMarkerAnimations();
+    return;
+  }
+  const animations = [...mapMarkerAnimations.values()];
+  stopMapMarkerAnimations();
+  for (const animation of animations) {
+    if (!animation.marker.isConnected) continue;
+    applyMapMarkerState(animation.marker, animation.to);
+  }
+}
+
+function clearMapAnimationState(): void {
+  stopMapMarkerAnimations();
+  mapRenderTimes.clear();
+}
+
+function syncMapSelectionOverlayForMarker(
+  marker: HTMLElement,
+  rotation: number,
+  scale: number,
+): void {
+  const world = marker.closest<HTMLElement>(".map-world");
+  const entryId = marker.dataset.entryId;
+  if (!world || !entryId) return;
+  const overlay = [...world.querySelectorAll<HTMLElement>(".map-selection")].find(
+    (item) => item.dataset.entryId === entryId,
+  );
+  if (!overlay) return;
+  overlay.style.left = marker.style.left;
+  overlay.style.top = marker.style.top;
+  updateMapSelectionOverlayGeometry(marker, overlay, rotation, scale);
+}
+
+function applyMapMarkerState(
+  marker: HTMLElement,
+  state: MapMarkerVisualState,
+): void {
+  marker.style.left = `${state.x * 100}%`;
+  marker.style.top = `${state.y * 100}%`;
+  if (marker.classList.contains("map-marker--section")) {
+    applyMapObjectTransform(marker, state.rotation, state.scale);
+  }
+  syncMapSelectionOverlayForMarker(marker, state.rotation, state.scale);
+}
+
+function mapMarkerStatesEqual(
+  a: MapMarkerVisualState,
+  b: MapMarkerVisualState,
+): boolean {
+  return (
+    Math.abs(a.x - b.x) < 1e-6 &&
+    Math.abs(a.y - b.y) < 1e-6 &&
+    Math.abs(a.scale - b.scale) < 0.0005 &&
+    Math.abs(shortestAngleDelta(a.rotation, b.rotation)) < 0.01
+  );
+}
+
+function normalizeDegrees(degrees: number): number {
+  return ((degrees % 360) + 360) % 360;
+}
+
+function shortestAngleDelta(from: number, to: number): number {
+  const delta = ((to - from + 540) % 360) - 180;
+  return delta === -180 ? 180 : delta;
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function beginMapRenderAnimation(): MapRenderAnimationSnapshot {
+  const oldStates = captureMapMarkerStates();
+  const previousTimes = new Map(mapRenderTimes);
+  const activeKeys = new Set(mapMarkerAnimations.keys());
+  stopMapMarkerAnimations();
+  return { oldStates, previousTimes, activeKeys };
+}
+
+function scheduleMapMarkerAnimationFrame(): void {
+  if (mapMarkerAnimationRaf || mapMarkerAnimations.size === 0) return;
+  mapMarkerAnimationRaf = window.requestAnimationFrame(tickMapMarkerAnimations);
+}
+
+function tickMapMarkerAnimations(now: number): void {
+  mapMarkerAnimationRaf = 0;
+  for (const [key, animation] of [...mapMarkerAnimations]) {
+    if (!animation.marker.isConnected) {
+      mapMarkerAnimations.delete(key);
+      continue;
+    }
+
+    const elapsed = Math.max(0, now - animation.startedAt);
+    const progress = Math.min(1, elapsed / MAP_TIME_ANIMATION_MS);
+    if (progress >= 1) {
+      applyMapMarkerState(animation.marker, animation.to);
+      mapMarkerAnimations.delete(key);
+      continue;
+    }
+
+    const eased = easeInOutCubic(progress);
+    const rotationDelta = shortestAngleDelta(
+      animation.from.rotation,
+      animation.to.rotation,
+    );
+    applyMapMarkerState(animation.marker, {
+      x: animation.from.x + (animation.to.x - animation.from.x) * eased,
+      y: animation.from.y + (animation.to.y - animation.from.y) * eased,
+      rotation: normalizeDegrees(
+        animation.from.rotation + rotationDelta * eased,
+      ),
+      scale:
+        animation.from.scale +
+        (animation.to.scale - animation.from.scale) * eased,
+    });
+  }
+  scheduleMapMarkerAnimationFrame();
+}
+
+function startMapMarkerTimeAnimations(
+  snapshot: MapRenderAnimationSnapshot,
+): void {
+  const currentTimes = collectMapRenderTimes();
+
+  for (const marker of boardEl.querySelectorAll<HTMLElement>(".map-marker")) {
+    const meta = mapMarkerMeta(marker);
+    if (!meta) continue;
+    const key = mapMarkerAnimationKey(meta.paneId, meta.sectionId, meta.entryId);
+    const oldState = snapshot.oldStates.get(key);
+    if (!oldState) continue;
+
+    const timeKey = mapRenderTimeKey(meta.paneId, meta.sectionId);
+    const previousTime = snapshot.previousTimes.get(timeKey);
+    const currentTime = currentTimes.get(timeKey);
+    const timeChanged = previousTime !== undefined && previousTime !== currentTime;
+    if (!timeChanged && !snapshot.activeKeys.has(key)) continue;
+
+    const target = mapMarkerVisualState(marker);
+    if (mapMarkerStatesEqual(oldState, target)) continue;
+
+    applyMapMarkerState(marker, oldState);
+    mapMarkerAnimations.set(key, {
+      key,
+      marker,
+      paneId: meta.paneId,
+      sectionId: meta.sectionId,
+      entryId: meta.entryId,
+      from: oldState,
+      to: target,
+      startedAt: performance.now(),
+    });
+  }
+
+  mapRenderTimes.clear();
+  for (const [key, value] of currentTimes) mapRenderTimes.set(key, value);
+  scheduleMapMarkerAnimationFrame();
+}
+
 function mapEntryTitle(entry: ProjectedEntry): string {
   return entry.title.trim() || "（空标题）";
 }
@@ -5357,11 +5707,7 @@ function renderMapEntryPreview(): void {
   mapEntryPreviewEl.replaceChildren(img);
   mapEntryPositionEl.textContent = `位置：横向 ${(edit.mapPos.x * 100).toFixed(1)}% · 纵向 ${(
     edit.mapPos.y * 100
-  ).toFixed(1)}%（默认是图片中心） · 时间点 ${formatStamp(
-    edit.at,
-    state.doc?.meta.units ?? defaultUnits(),
-    " ",
-  )}`;
+  ).toFixed(1)}%（默认是图片中心） · 时间点 ${formatLooseStamp(state.doc, edit.at, " ")}`;
 }
 
 function openMapEntryDialog(
@@ -5500,6 +5846,7 @@ function startMapMarkerDrag(
   world: HTMLElement,
 ): void {
   if (event.button !== 0) return;
+  finishMapMarkerAnimations();
   event.preventDefault();
   event.stopPropagation();
   setActivePane(pane.id);
@@ -5644,6 +5991,7 @@ function startMapTransformDrag(
   mode: "rotate" | "scale",
 ): void {
   if (event.button !== 0) return;
+  finishMapMarkerAnimations();
   event.preventDefault();
   event.stopPropagation();
   setActivePane(pane.id);
@@ -5859,11 +6207,7 @@ async function exportMapPng(section: Section, at: Stamp): Promise<void> {
     }
 
     const blob = await canvasToPngBlob(canvas);
-    const fileName = `${safeFileName(section.name)}-${formatStamp(
-      at,
-      doc.meta.units,
-      "-",
-    ).replace(/[\\/:*?"<>|]/g, "-")}.png`;
+    const fileName = `${safeFileName(section.name)}-${formatDocStamp(doc, at, "-").replace(/[\\/:*?"<>|]/g, "-")}.png`;
 
     if (!isTauri) {
       downloadBlob(blob, fileName);
@@ -5892,7 +6236,7 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection, pane: PaneSta
   if (section.kind === "map") {
     return mapSectionCard(doc, projected, pane, false, at);
   }
-  const stampText = formatStamp(at, doc.meta.units, " ");
+  const stampText = formatDocStamp(doc, at, " ");
 
   const card = document.createElement("article");
   card.className = "section-card";
@@ -6023,7 +6367,7 @@ function frozenBadge(pane: PaneState, doc: ArchiveDoc): HTMLElement {
   badge.type = "button";
   badge.className = "pane__frozen-badge";
   const at = pane.frozenCursor ?? state.cursor;
-  badge.textContent = `❄ ${formatStamp(at, doc.meta.units, " ")}`;
+  badge.textContent = `❄ ${formatDocStamp(doc, at, " ")}`;
   badge.title = "点击调整这个冻结分屏的显示时间";
   badge.setAttribute("aria-haspopup", "dialog");
   badge.addEventListener("click", (event) => {
@@ -6040,8 +6384,8 @@ function createFreezeButton(pane: PaneState, doc: ArchiveDoc): HTMLButtonElement
   button.textContent = "❄";
   button.setAttribute("aria-pressed", String(pane.frozen));
   button.title = pane.frozen
-    ? `取消冻结，立即同步到当前时间线（${formatStamp(state.cursor, doc.meta.units, " ")}）`
-    : `冻结此分屏在 ${formatStamp(state.cursor, doc.meta.units, " ")}，不随时间线切换`;
+    ? `取消冻结，立即同步到当前时间线（${formatDocStamp(doc, state.cursor, " ")}）`
+    : `冻结此分屏在 ${formatDocStamp(doc, state.cursor, " ")}，不随时间线切换`;
   if (pane.frozen) button.classList.add("is-frozen");
   button.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -6062,7 +6406,7 @@ function togglePaneFreeze(paneId: string): void {
   } else {
     pane.frozen = true;
     pane.frozenCursor = [...state.cursor];
-    showToast(`已冻结在 ${formatStamp(state.cursor, doc.meta.units, " ")}`);
+    showToast(`已冻结在 ${formatDocStamp(doc, state.cursor, " ")}`);
   }
   if (state.frozenTime?.paneId === paneId && !pane.frozen) {
     closeFrozenTimePopover();
@@ -6673,7 +7017,7 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
 
   const stamp = document.createElement("span");
   stamp.className = "entry-card__stamp";
-  stamp.textContent = formatStamp(entry.stamp, state.doc?.meta.units ?? defaultUnits(), " ");
+  stamp.textContent = formatLooseStamp(state.doc, entry.stamp, " ");
   head.append(stamp);
 
   const more = document.createElement("button");
@@ -6770,11 +7114,7 @@ function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
 
   const stamp = document.createElement("span");
   stamp.className = "entry-card__stamp entry-card__stamp--draft";
-  stamp.textContent = `待写入 ${formatStamp(
-    draft.stamp,
-    state.doc?.meta.units ?? defaultUnits(),
-    " ",
-  )}`;
+  stamp.textContent = `待写入 ${formatLooseStamp(state.doc, draft.stamp, " ")}`;
   head.append(stamp);
 
   const remove = document.createElement("button");
@@ -6847,7 +7187,7 @@ function toggleEntryHistory(card: HTMLElement, entry: ProjectedEntry, at: Stamp)
 
     const stamp = document.createElement("span");
     stamp.className = "history__stamp";
-    stamp.textContent = formatStamp(revision.stamp, doc.meta.units, " ");
+    stamp.textContent = formatDocStamp(doc, revision.stamp, " ");
 
     const title = document.createElement("span");
     title.className = "history__title";
@@ -7014,6 +7354,1266 @@ async function submitArchiveForm(): Promise<void> {
   archiveDialog.close();
   await openDocument(doc, null);
   showToast("第一次保存时选择档案存放位置");
+}
+
+/* ---------- 历法设置 ---------- */
+
+interface CalendarDraft {
+  units: TimeUnit[];
+  time: ArchiveTimeConfig;
+  startEnabled: boolean;
+  endEnabled: boolean;
+}
+
+let calendarDraft: CalendarDraft | null = null;
+
+interface CalendarPreset {
+  id: string;
+  label: string;
+  spec: CustomCalendarSpec;
+}
+
+function numberValueSpec(min: number, max: number | null, label: string): TimeValueSpec {
+  return { kind: "number", min, max, label };
+}
+
+function cloneValueSpec(spec: TimeValueSpec): TimeValueSpec {
+  return spec.kind === "number"
+    ? { ...spec }
+    : { kind: "text", values: [...spec.values] };
+}
+
+function cloneYearPattern(pattern: YearPatternSpec): YearPatternSpec {
+  return {
+    months: cloneValueSpec(pattern.months),
+    days: pattern.days ? cloneValueSpec(pattern.days) : undefined,
+    specialDays: pattern.specialDays?.map((entry) => ({
+      values: [...entry.values],
+      days: cloneValueSpec(entry.days),
+    })),
+  };
+}
+
+function cloneCustomSpec(spec: CustomCalendarSpec): CustomCalendarSpec {
+  return {
+    years: cloneValueSpec(spec.years),
+    defaultPattern: cloneYearPattern(spec.defaultPattern),
+    specialYears: spec.specialYears?.map((entry) => ({
+      values: [...entry.values],
+      pattern: cloneYearPattern(entry.pattern),
+    })),
+  };
+}
+
+function cloneTimeConfig(time: ArchiveTimeConfig): ArchiveTimeConfig {
+  return JSON.parse(JSON.stringify(time)) as ArchiveTimeConfig;
+}
+
+function normalYearPattern(leap: boolean): YearPatternSpec {
+  const feb = leap ? 29 : 28;
+  return {
+    months: numberValueSpec(1, 12, "月"),
+    days: numberValueSpec(1, 31, "日"),
+    specialDays: [
+      { values: [2], days: numberValueSpec(1, feb, "日") },
+      { values: [4, 6, 9, 11], days: numberValueSpec(1, 30, "日") },
+    ],
+  };
+}
+
+function defaultCustomCalendar(): CustomCalendarSpec {
+  return {
+    years: numberValueSpec(1, 4, "年"),
+    defaultPattern: normalYearPattern(false),
+    specialYears: [{ values: [4], pattern: normalYearPattern(true) }],
+  };
+}
+
+function finiteTextCalendar(): CustomCalendarSpec {
+  return {
+    years: { kind: "text", values: ["开天纪", "黄金纪", "琥珀纪"] },
+    defaultPattern: {
+      months: { kind: "text", values: ["耕种月", "收获月"] },
+    },
+    specialYears: [],
+  };
+}
+
+function infiniteTextCalendar(): CustomCalendarSpec {
+  return {
+    years: { kind: "text", values: ["开天纪", "黄金纪", "琥珀纪"] },
+    defaultPattern: { months: numberValueSpec(1, 12, "月") },
+    specialYears: [
+      {
+        values: [3],
+        pattern: { months: numberValueSpec(1, null, "月") },
+      },
+    ],
+  };
+}
+
+const CALENDAR_PRESETS: CalendarPreset[] = [
+  { id: "simple-ymd", label: "年-月-日（简化 4 年循环）", spec: defaultCustomCalendar() },
+  { id: "text-finite", label: "文字纪元（有限）", spec: finiteTextCalendar() },
+  { id: "text-infinite", label: "文字纪元（无限月）", spec: infiniteTextCalendar() },
+];
+
+function calendarModeOptions(units: readonly TimeUnit[]): { value: ArchiveTimeConfig["mode"]; label: string }[] {
+  const base = units.map((unit) => unit.label).join("-");
+  if (isCalendarUnits(units)) {
+    return [
+      { value: "calendar", label: `真实公历（${base}）` },
+      { value: "custom", label: "自定义历法" },
+    ];
+  }
+  return [
+    { value: "radix", label: `沿用现有时间单位（${base}）` },
+    { value: "custom", label: "自定义历法" },
+  ];
+}
+
+function timeConfigForDoc(doc: ArchiveDoc): ArchiveTimeConfig {
+  if (doc.meta.time) return cloneTimeConfig(doc.meta.time);
+  return {
+    mode: isCalendarUnits(doc.meta.units) ? "calendar" : "radix",
+    bce: false,
+    start: null,
+    end: null,
+    hidden: [],
+  };
+}
+
+function calendarDraftCustom(): CustomCalendarSpec | null {
+  return calendarDraft?.time.mode === "custom" && calendarDraft.time.custom
+    ? calendarDraft.time.custom
+    : null;
+}
+
+function calendarTopText(): boolean {
+  return calendarDraftCustom()?.years.kind === "text";
+}
+
+function calendarBceApplicable(): boolean {
+  if (!calendarDraft) return false;
+  if (calendarDraft.time.mode === "calendar") return true;
+  return calendarDraft.time.mode === "custom" && !calendarTopText();
+}
+
+function calendarTopUnitLabel(): string {
+  if (!calendarDraft) return "";
+  if (calendarDraft.time.mode === "calendar") {
+    return calendarDraft.units[0]?.label ?? "年";
+  }
+  if (calendarDraft.time.mode === "radix") {
+    return calendarDraft.units[0]?.label ?? "值";
+  }
+  const custom = calendarDraftCustom();
+  if (!custom) return "值";
+  return custom.years.kind === "number" ? custom.years.label : "纪元";
+}
+
+function calendarTopValueLabel(): string {
+  if (calendarTopText()) return "首/末值";
+  return calendarTopUnitLabel();
+}
+
+function openCalendarDialog(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const modes = calendarModeOptions(doc.meta.units);
+  const time = timeConfigForDoc(doc);
+  if (!modes.some((option) => option.value === time.mode)) {
+    time.mode = isCalendarUnits(doc.meta.units) ? "calendar" : "radix";
+  }
+  if (time.mode === "custom" && !time.custom) time.custom = defaultCustomCalendar();
+  const topText = time.mode === "custom" && time.custom?.years.kind === "text";
+  calendarDraft = {
+    units: doc.meta.units.map((unit) => ({ ...unit })),
+    time,
+    startEnabled: !topText && time.start !== null && time.start !== undefined,
+    endEnabled: !topText && time.end !== null && time.end !== undefined,
+  };
+  calendarDialog.showModal();
+  renderCalendarDialog();
+}
+
+function renderCalendarDialog(): void {
+  renderCalendarHeader();
+  renderCalendarRules();
+  renderCalendarHidden();
+  updateCalendarErrors();
+}
+
+function renderCalendarHeader(): void {
+  const draft = calendarDraft;
+  if (!draft) return;
+  const modeOptions = calendarModeOptions(draft.units);
+  calendarModeEl.replaceChildren();
+  for (const option of modeOptions) {
+    const el = document.createElement("option");
+    el.value = option.value;
+    el.textContent = option.label;
+    calendarModeEl.append(el);
+  }
+  calendarModeEl.value = draft.time.mode;
+
+  const topText = calendarTopText();
+  const rangeApplicable = !topText;
+  const bceApplicable = calendarBceApplicable();
+  calendarBceEl.checked = bceApplicable && Boolean(draft.time.bce);
+  calendarBceEl.disabled = !bceApplicable;
+
+  calendarStartEnabledEl.disabled = !rangeApplicable;
+  calendarEndEnabledEl.disabled = !rangeApplicable;
+  calendarStartEnabledEl.checked = rangeApplicable && draft.startEnabled;
+  calendarEndEnabledEl.checked = rangeApplicable && draft.endEnabled;
+  calendarStartEl.disabled = !rangeApplicable || !draft.startEnabled;
+  calendarEndEl.disabled = !rangeApplicable || !draft.endEnabled;
+  calendarStartLabelEl.textContent = `开始（${calendarTopValueLabel()}）`;
+  calendarEndLabelEl.textContent = `结束（${calendarTopValueLabel()}）`;
+  calendarStartEl.value = draft.time.start === null || draft.time.start === undefined ? "" : String(draft.time.start);
+  calendarEndEl.value = draft.time.end === null || draft.time.end === undefined ? "" : String(draft.time.end);
+  calendarStartEl.placeholder = topText ? "固定" : "1";
+  calendarEndEl.placeholder = topText ? "固定/无限" : "留空 = 无限";
+
+  if (topText) {
+    calendarRangeHintEl.textContent =
+      "文字顶层不循环：起点固定在第一个顶层值；终点在最后一个顶层值，或由末尾路径的无限下级决定。";
+  } else if (draft.time.mode === "custom") {
+    const custom = draft.time.custom;
+    calendarRangeHintEl.textContent =
+      custom?.years.kind === "number" && custom.years.max !== null
+        ? `顶层数字 ${custom.years.min}~${custom.years.max} 是循环相位，实际年份仍按绝对年份显示。`
+        : "开始/结束按顶层值设置，整段顶层值都包含在内。";
+  } else if (draft.time.mode === "calendar") {
+    calendarRangeHintEl.textContent = "开始/结束按年份设置，整年包含在内；不开启时保留原来的起点规则/无限结束。";
+  } else {
+    calendarRangeHintEl.textContent = "开始/结束使用顶层单位的值，整段包含在内。";
+  }
+
+  const mode = draft.time.mode;
+  calendarCustomEl.hidden = mode !== "custom";
+  calendarGregorianEl.hidden = mode === "custom";
+  if (mode === "calendar") {
+    calendarGregorianEl.textContent =
+      "真实公历固定使用 400 年闰年规则（含世纪闰年）。需要自定义月长、大小月或文字历法，请切换到「自定义历法」。";
+  } else if (mode === "radix") {
+    calendarGregorianEl.textContent =
+      "当前沿用档案原有的时间单位与混合进制。要使用年份/月份/闰年规则，请切换到「自定义历法」。";
+  }
+  if (mode === "custom") {
+    const custom = draft.time.custom;
+    if (custom) {
+      const topNote =
+        custom.years.kind === "text"
+          ? "文字顶层不循环。"
+          : custom.years.max === null
+            ? "顶层数字按绝对年份增长，没有循环相位。"
+            : `顶层数字 ${custom.years.min}~${custom.years.max} 是循环相位，实际年份按绝对年份显示。`;
+      calendarModeHintEl.textContent = `自定义历法：${topNote} 下层有限范围会在每个上级值下重复；无限范围会让后面的值不可达。`;
+    }
+  } else if (mode === "calendar") {
+    calendarModeHintEl.textContent = "真实公历：年、月、日使用真实闰年规则；带时分秒时时间部分仍有固定进制。";
+  } else {
+    calendarModeHintEl.textContent = "混合进制：沿用新建档案时的单位；不支持自定义月长或闰年。";
+  }
+  renderCalendarPresets();
+}
+
+function renderCalendarPresets(): void {
+  calendarPresetsEl.replaceChildren();
+  for (const preset of CALENDAR_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.textContent = preset.label;
+    btn.addEventListener("click", () => {
+      const draft = calendarDraft;
+      if (!draft) return;
+      draft.time.mode = "custom";
+      draft.time.custom = cloneCustomSpec(preset.spec);
+      if (draft.time.custom.years.kind === "text") {
+        draft.time.start = null;
+        draft.time.end = null;
+        draft.time.hidden = [];
+        draft.startEnabled = false;
+        draft.endEnabled = false;
+        draft.time.bce = false;
+      }
+      renderCalendarHeader();
+      renderCalendarRules();
+      renderCalendarHidden();
+      updateCalendarErrors();
+    });
+    calendarPresetsEl.append(btn);
+  }
+}
+
+function renderCalendarHidden(): void {
+  const draft = calendarDraft;
+  if (!draft) return;
+  const disabled = calendarTopText();
+  calendarHiddenListEl.replaceChildren();
+  calendarAddHiddenEl.disabled = disabled;
+  if (disabled) {
+    const note = document.createElement("p");
+    note.className = "muted";
+    note.textContent = "文字顶层目前不支持省略区间。";
+    calendarHiddenListEl.append(note);
+    return;
+  }
+
+  for (let index = 0; index < (draft.time.hidden ?? []).length; index += 1) {
+    const range = draft.time.hidden![index]!;
+    const row = document.createElement("div");
+    row.className = "calendar-hidden-row";
+    const labelFrom = document.createElement("span");
+    labelFrom.textContent = "从";
+    const from = document.createElement("input");
+    from.className = "input";
+    from.type = "number";
+    from.step = "1";
+    from.value = Number.isFinite(range.from) ? String(range.from) : "";
+    const labelTo = document.createElement("span");
+    labelTo.textContent = "到";
+    const to = document.createElement("input");
+    to.className = "input";
+    to.type = "number";
+    to.step = "1";
+    to.value = Number.isFinite(range.to) ? String(range.to) : "";
+    from.addEventListener("input", () => {
+      range.from = parseNumericInput(from.value);
+      updateCalendarErrors();
+    });
+    to.addEventListener("input", () => {
+      range.to = parseNumericInput(to.value);
+      updateCalendarErrors();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "icon-btn";
+    remove.textContent = "×";
+    remove.title = "移除这个省略区间";
+    remove.addEventListener("click", () => {
+      draft.time.hidden = (draft.time.hidden ?? []).filter((_, itemIndex) => itemIndex !== index);
+      renderCalendarHidden();
+      updateCalendarErrors();
+    });
+    row.append(labelFrom, from, labelTo, to, remove);
+    calendarHiddenListEl.append(row);
+  }
+  calendarAddHiddenEl.disabled = disabled;
+}
+
+function parseNumericInput(value: string): number {
+  const trimmed = value.trim();
+  if (!trimmed) return NaN;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? Math.round(parsed) : NaN;
+}
+
+interface ValueEditorOptions {
+  addText: string;
+  numberDefaults: TimeValueSpec;
+  textDefaults: string[];
+  top?: boolean;
+  onChange: () => void;
+  onStructural: () => void;
+  onKindChange?: () => void;
+}
+
+function renderValueSpecEditor(
+  parent: HTMLElement,
+  getSpec: () => TimeValueSpec,
+  setSpec: (next: TimeValueSpec) => void,
+  options: ValueEditorOptions,
+): void {
+  const spec = getSpec();
+  const kindRow = document.createElement("div");
+  kindRow.className = "calendar-row";
+  const kindField = document.createElement("label");
+  kindField.className = "calendar-field";
+  const kindLabel = document.createElement("span");
+  kindLabel.className = "calendar-field__label";
+  kindLabel.textContent = "取值方式";
+  const kindSelect = document.createElement("select");
+  kindSelect.className = "input";
+  const numberOption = document.createElement("option");
+  numberOption.value = "number";
+  numberOption.textContent = options.top ? "数字循环 / 数字范围" : "数字范围";
+  const textOption = document.createElement("option");
+  textOption.value = "text";
+  textOption.textContent = "文字列表";
+  kindSelect.append(numberOption, textOption);
+  kindSelect.value = spec.kind;
+  kindSelect.addEventListener("change", () => {
+    const next =
+      kindSelect.value === "text"
+        ? ({ kind: "text", values: [...options.textDefaults] } as TimeValueSpec)
+        : ({ ...options.numberDefaults } as TimeValueSpec);
+    setSpec(next);
+    options.onKindChange?.();
+    options.onStructural();
+  });
+  kindField.append(kindLabel, kindSelect);
+  kindRow.append(kindField);
+  parent.append(kindRow);
+
+  if (spec.kind === "number") {
+    const row = document.createElement("div");
+    row.className = "calendar-row";
+
+    const labelField = document.createElement("label");
+    labelField.className = "calendar-field";
+    const labelLabel = document.createElement("span");
+    labelLabel.className = "calendar-field__label";
+    labelLabel.textContent = "单位名";
+    const labelInput = document.createElement("input");
+    labelInput.className = "input";
+    labelInput.type = "text";
+    labelInput.value = spec.label;
+    labelInput.placeholder = options.numberDefaults.kind === "number" ? options.numberDefaults.label : "单位";
+    labelInput.addEventListener("input", () => {
+      spec.label = labelInput.value;
+      options.onChange();
+    });
+    labelField.append(labelLabel, labelInput);
+    row.append(labelField);
+
+    const minField = document.createElement("label");
+    minField.className = "calendar-field";
+    const minLabel = document.createElement("span");
+    minLabel.className = "calendar-field__label";
+    minLabel.textContent = "最小值";
+    const minInput = document.createElement("input");
+    minInput.className = "input";
+    minInput.type = "number";
+    minInput.step = "1";
+    minInput.value = Number.isFinite(spec.min) ? String(spec.min) : "";
+    minInput.addEventListener("input", () => {
+      spec.min = parseNumericInput(minInput.value);
+      options.onChange();
+    });
+    minField.append(minLabel, minInput);
+    row.append(minField);
+
+    const maxField = document.createElement("label");
+    maxField.className = "calendar-field";
+    const maxLabel = document.createElement("span");
+    maxLabel.className = "calendar-field__label";
+    maxLabel.textContent = options.top ? "最大值（留空 = 无限）" : "最大值（留空 = 无限）";
+    const maxInput = document.createElement("input");
+    maxInput.className = "input";
+    maxInput.type = "number";
+    maxInput.step = "1";
+    maxInput.value = spec.max === null ? "" : String(spec.max);
+    maxInput.placeholder = "∞";
+    maxInput.addEventListener("input", () => {
+      spec.max = maxInput.value.trim() === "" ? null : parseNumericInput(maxInput.value);
+      options.onChange();
+    });
+    maxField.append(maxLabel, maxInput);
+    row.append(maxField);
+    parent.append(row);
+
+    if (options.top) {
+      const hint = document.createElement("p");
+      hint.className = "calendar-card__sub";
+      hint.textContent =
+        spec.max === null
+          ? "顶层数字不循环，按绝对年份/序号一直增长。"
+          : `顶层数字 ${spec.min}~${spec.max} 是循环相位；实际年份仍按绝对年份显示，特殊年份填写相位。`;
+      parent.append(hint);
+    }
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "calendar-values";
+  const values = spec.values;
+  for (let index = 0; index < values.length; index += 1) {
+    const row = document.createElement("div");
+    row.className = "calendar-value-row";
+    const input = document.createElement("input");
+    input.className = "input";
+    input.type = "text";
+    input.value = values[index] ?? "";
+    input.placeholder = options.addText;
+    input.addEventListener("input", () => {
+      values[index] = input.value;
+      options.onChange();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "calendar-small-btn";
+    remove.textContent = "删除";
+    remove.title = "删除这个文字值";
+    remove.addEventListener("click", () => {
+      values.splice(index, 1);
+      options.onStructural();
+    });
+    row.append(input, remove);
+    list.append(row);
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "calendar-small-btn";
+  add.textContent = `＋ ${options.addText}`;
+  add.addEventListener("click", () => {
+    values.push(`${options.addText}${values.length + 1}`);
+    options.onStructural();
+  });
+  list.append(add);
+  parent.append(list);
+}
+
+interface MonthChoice {
+  value: number;
+  label: string;
+}
+
+function monthChoices(months: TimeValueSpec): MonthChoice[] | null {
+  if (months.kind === "text") {
+    return months.values.map((label, index) => ({ value: index + 1, label }));
+  }
+  if (months.max === null) return null;
+  const count = months.max - months.min + 1;
+  if (count > 60) return null;
+  const choices: MonthChoice[] = [];
+  for (let value = months.min; value <= months.max; value += 1) {
+    choices.push({ value, label: `${value}${months.label}` });
+  }
+  return choices;
+}
+
+function renderSpecialMonthGroups(
+  parent: HTMLElement,
+  pattern: YearPatternSpec,
+): void {
+  if (!pattern.days) return;
+  const choices = monthChoices(pattern.months);
+  const title = document.createElement("div");
+  title.className = "calendar-card__title";
+  const titleText = document.createElement("span");
+  titleText.textContent = "特殊月份（覆盖默认日期范围）";
+  title.append(titleText);
+  parent.append(title);
+
+  for (let index = 0; index < (pattern.specialDays ?? []).length; index += 1) {
+    const entry = pattern.specialDays![index]!;
+    const block = document.createElement("div");
+    block.className = "calendar-special";
+
+    const head = document.createElement("div");
+    head.className = "calendar-row";
+    const label = document.createElement("span");
+    label.className = "calendar-field__label";
+    label.textContent = "特殊月";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "calendar-small-btn";
+    remove.textContent = "删除这组";
+    remove.addEventListener("click", () => {
+      pattern.specialDays = (pattern.specialDays ?? []).filter((_, itemIndex) => itemIndex !== index);
+      if (pattern.specialDays.length === 0) delete pattern.specialDays;
+      renderCalendarDialog();
+    });
+    head.append(label, remove);
+    block.append(head);
+
+    if (choices) {
+      const checks = document.createElement("div");
+      checks.className = "calendar-checks";
+      for (const choice of choices) {
+        const checkLabel = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = entry.values.includes(choice.value);
+        checkbox.addEventListener("change", () => {
+          if (checkbox.checked) {
+            if (!entry.values.includes(choice.value)) entry.values.push(choice.value);
+            entry.values.sort((a, b) => a - b);
+          } else {
+            entry.values = entry.values.filter((value) => value !== choice.value);
+          }
+          updateCalendarErrors();
+        });
+        checkLabel.append(checkbox, document.createTextNode(choice.label));
+        checks.append(checkLabel);
+      }
+      block.append(checks);
+    } else {
+      const note = document.createElement("p");
+      note.className = "calendar-card__sub";
+      note.textContent = "月份无限或过多时不能在这里选择特殊月份。";
+      block.append(note);
+    }
+
+    renderValueSpecEditor(
+      block,
+      () => entry.days,
+      (next) => {
+        entry.days = next;
+      },
+      {
+        addText: "日期",
+        numberDefaults: numberValueSpec(1, 31, "日"),
+        textDefaults: ["第1日", "第2日"],
+        onChange: updateCalendarErrors,
+        onStructural: renderCalendarDialog,
+      },
+    );
+    parent.append(block);
+  }
+
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "calendar-small-btn";
+  add.textContent = "＋ 特殊月份";
+  add.disabled = !choices || choices.length === 0;
+  add.addEventListener("click", () => {
+    if (!choices || choices.length === 0) return;
+    pattern.specialDays ??= [];
+    pattern.specialDays.push({
+      values: [choices[0]!.value],
+      days: pattern.days ? cloneValueSpec(pattern.days) : numberValueSpec(1, 31, "日"),
+    });
+    renderCalendarDialog();
+  });
+  parent.append(add);
+}
+
+function renderYearPatternEditor(
+  parent: HTMLElement,
+  pattern: YearPatternSpec,
+  options: { isDefault: boolean; custom: CustomCalendarSpec },
+): void {
+  const monthTitle = document.createElement("div");
+  monthTitle.className = "calendar-card__title";
+  const monthTitleText = document.createElement("span");
+  monthTitleText.textContent = "月份";
+  monthTitle.append(monthTitleText);
+  parent.append(monthTitle);
+
+  renderValueSpecEditor(
+    parent,
+    () => pattern.months,
+    (next) => {
+      pattern.months = next;
+    },
+    {
+      addText: "月份",
+      numberDefaults: numberValueSpec(1, 12, "月"),
+      textDefaults: ["第1月", "第2月"],
+      onChange: updateCalendarErrors,
+      onStructural: renderCalendarDialog,
+      onKindChange: () => {
+        pattern.specialDays = [];
+      },
+    },
+  );
+
+  if (options.isDefault) {
+    const depthLabel = document.createElement("label");
+    depthLabel.className = "check-field";
+    const depth = document.createElement("input");
+    depth.type = "checkbox";
+    depth.checked = Boolean(pattern.days);
+    depth.addEventListener("change", () => {
+      if (depth.checked) {
+        pattern.days ??= numberValueSpec(1, 31, "日");
+        for (const entry of options.custom.specialYears ?? []) {
+          entry.pattern.days ??= numberValueSpec(1, 31, "日");
+        }
+      } else {
+        delete pattern.days;
+        delete pattern.specialDays;
+        for (const entry of options.custom.specialYears ?? []) {
+          delete entry.pattern.days;
+          delete entry.pattern.specialDays;
+        }
+      }
+      renderCalendarDialog();
+    });
+    depthLabel.append(depth, document.createTextNode("月份下面包含「日」层"));
+    parent.append(depthLabel);
+  }
+
+  if (!pattern.days) return;
+
+  const dayTitle = document.createElement("div");
+  dayTitle.className = "calendar-card__title";
+  const dayTitleText = document.createElement("span");
+  dayTitleText.textContent = "日期";
+  dayTitle.append(dayTitleText);
+  parent.append(dayTitle);
+
+  renderValueSpecEditor(
+    parent,
+    () => pattern.days!,
+    (next) => {
+      pattern.days = next;
+    },
+    {
+      addText: "日期值",
+      numberDefaults: numberValueSpec(1, 31, "日"),
+      textDefaults: ["第1日", "第2日"],
+      onChange: updateCalendarErrors,
+      onStructural: renderCalendarDialog,
+    },
+  );
+
+  renderSpecialMonthGroups(parent, pattern);
+}
+
+function topSpecialValueLabel(years: TimeValueSpec): string {
+  if (years.kind === "text") return "纪元";
+  return years.max === null ? "绝对年份" : "循环相位";
+}
+
+function firstSpecialTopValue(years: TimeValueSpec): number {
+  return years.kind === "text" ? 1 : years.min;
+}
+
+function renderTopSpecialValues(
+  parent: HTMLElement,
+  entry: { values: number[] },
+  years: TimeValueSpec,
+): void {
+  if (years.kind === "text") {
+    const checks = document.createElement("div");
+    checks.className = "calendar-checks";
+    for (let index = 0; index < years.values.length; index += 1) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = entry.values.includes(index + 1);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          if (!entry.values.includes(index + 1)) entry.values.push(index + 1);
+          entry.values.sort((a, b) => a - b);
+        } else {
+          entry.values = entry.values.filter((value) => value !== index + 1);
+        }
+        updateCalendarErrors();
+      });
+      label.append(checkbox, document.createTextNode(years.values[index] ?? `?${index + 1}`));
+      checks.append(label);
+    }
+    parent.append(checks);
+    return;
+  }
+
+  const cycleLength = years.max === null ? null : years.max - years.min + 1;
+  if (cycleLength !== null && cycleLength <= 32) {
+    const checks = document.createElement("div");
+    checks.className = "calendar-checks";
+    for (let value = years.min; value <= years.max!; value += 1) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = entry.values.includes(value);
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          if (!entry.values.includes(value)) entry.values.push(value);
+          entry.values.sort((a, b) => a - b);
+        } else {
+          entry.values = entry.values.filter((item) => item !== value);
+        }
+        updateCalendarErrors();
+      });
+      label.append(checkbox, document.createTextNode(String(value)));
+      checks.append(label);
+    }
+    parent.append(checks);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "calendar-values";
+  for (let index = 0; index < entry.values.length; index += 1) {
+    const row = document.createElement("div");
+    row.className = "calendar-value-row";
+    const input = document.createElement("input");
+    input.className = "input";
+    input.type = "number";
+    input.step = "1";
+    input.value = Number.isFinite(entry.values[index]) ? String(entry.values[index]) : "";
+    input.addEventListener("input", () => {
+      entry.values[index] = parseNumericInput(input.value);
+      updateCalendarErrors();
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "calendar-small-btn";
+    remove.textContent = "删除";
+    remove.addEventListener("click", () => {
+      entry.values.splice(index, 1);
+      renderCalendarDialog();
+    });
+    row.append(input, remove);
+    list.append(row);
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "calendar-small-btn";
+  add.textContent = "＋ 年份值";
+  add.addEventListener("click", () => {
+    entry.values.push(years.max === null ? 1 : years.min);
+    renderCalendarDialog();
+  });
+  list.append(add);
+  parent.append(list);
+}
+
+function renderCalendarRules(): void {
+  const draft = calendarDraft;
+  const custom = calendarDraftCustom();
+  calendarRulesEl.replaceChildren();
+  if (!draft || !custom) return;
+
+  const topCard = document.createElement("div");
+  topCard.className = "calendar-card";
+  const topTitle = document.createElement("div");
+  topTitle.className = "calendar-card__title";
+  const topTitleText = document.createElement("span");
+  topTitleText.textContent = "顶层（年 / 纪元）";
+  topTitle.append(topTitleText);
+  topCard.append(topTitle);
+
+  const topNote = document.createElement("p");
+  topNote.className = "calendar-card__sub";
+  topNote.textContent =
+    custom.years.kind === "text"
+      ? "顶层文字列表有限且不循环；起点固定在第一个值。"
+      : custom.years.max === null
+        ? "数字顶层没有循环：按绝对年份/序号增长。"
+        : "数字顶层的有限范围是循环相位；实际年份仍按绝对年份显示。";
+  topCard.append(topNote);
+
+  renderValueSpecEditor(
+    topCard,
+    () => custom.years,
+    (next) => {
+      custom.years = next;
+    },
+    {
+      addText: "纪元",
+      numberDefaults: numberValueSpec(1, 4, "年"),
+      textDefaults: ["第一纪", "第二纪", "第三纪"],
+      top: true,
+      onChange: updateCalendarErrors,
+      onStructural: renderCalendarDialog,
+      onKindChange: () => {
+        custom.specialYears = [];
+      },
+    },
+  );
+  calendarRulesEl.append(topCard);
+
+  const defaultCard = document.createElement("div");
+  defaultCard.className = "calendar-card";
+  const defaultTitle = document.createElement("div");
+  defaultTitle.className = "calendar-card__title";
+  const defaultTitleText = document.createElement("span");
+  defaultTitleText.textContent = "默认年份 / 纪元规则";
+  defaultTitle.append(defaultTitleText);
+  defaultCard.append(defaultTitle);
+  const defaultSub = document.createElement("p");
+  defaultSub.className = "calendar-card__sub";
+  defaultSub.textContent = "没有命中特殊年份时使用。";
+  defaultCard.append(defaultSub);
+  renderYearPatternEditor(defaultCard, custom.defaultPattern, { isDefault: true, custom });
+  calendarRulesEl.append(defaultCard);
+
+  custom.specialYears ??= [];
+  const specialCard = document.createElement("div");
+  specialCard.className = "calendar-card";
+  const specialTitle = document.createElement("div");
+  specialTitle.className = "calendar-card__title";
+  const specialTitleText = document.createElement("span");
+  specialTitleText.textContent = `特殊${topSpecialValueLabel(custom.years)}`;
+  specialTitle.append(specialTitleText);
+  const addSpecial = document.createElement("button");
+  addSpecial.type = "button";
+  addSpecial.className = "calendar-small-btn";
+  addSpecial.textContent = "＋ 添加特殊规则";
+  addSpecial.addEventListener("click", () => {
+    custom.specialYears ??= [];
+    custom.specialYears.push({
+      values: [firstSpecialTopValue(custom.years)],
+      pattern: cloneYearPattern(custom.defaultPattern),
+    });
+    renderCalendarDialog();
+  });
+  specialTitle.append(addSpecial);
+  specialCard.append(specialTitle);
+  const specialSub = document.createElement("p");
+  specialSub.className = "calendar-card__sub";
+  specialSub.textContent =
+    custom.years.kind === "text"
+      ? "勾选需要单独规则的纪元；下面的月份/日期规则会替换该纪元的默认规则。"
+      : custom.years.max === null
+        ? "填写需要单独规则的绝对年份。"
+        : "勾选需要单独规则的循环相位。";
+  specialCard.append(specialSub);
+
+  for (let index = 0; index < custom.specialYears.length; index += 1) {
+    const entry = custom.specialYears[index]!;
+    const block = document.createElement("div");
+    block.className = "calendar-special";
+    const head = document.createElement("div");
+    head.className = "calendar-row";
+    const headLabel = document.createElement("span");
+    headLabel.className = "calendar-field__label";
+    headLabel.textContent = "特殊值";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "calendar-small-btn";
+    remove.textContent = "删除这条";
+    remove.addEventListener("click", () => {
+      custom.specialYears = (custom.specialYears ?? []).filter((_, itemIndex) => itemIndex !== index);
+      if (custom.specialYears.length === 0) custom.specialYears = undefined;
+      renderCalendarDialog();
+    });
+    head.append(headLabel, remove);
+    block.append(head);
+    renderTopSpecialValues(block, entry, custom.years);
+    renderYearPatternEditor(block, entry.pattern, { isDefault: false, custom });
+    specialCard.append(block);
+  }
+
+  if (custom.specialYears.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "calendar-card__sub";
+    empty.textContent = "还没有特殊规则。";
+    specialCard.append(empty);
+  }
+  calendarRulesEl.append(specialCard);
+}
+
+function parseNullableNumber(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? Math.round(parsed) : null;
+}
+
+interface CalendarTopBounds {
+  start: number;
+  end: number | null;
+  bce: boolean;
+  topText: boolean;
+}
+
+function calendarTopBounds(time: ArchiveTimeConfig): CalendarTopBounds {
+  if (time.mode === "custom" && time.custom) {
+    const custom = time.custom;
+    if (custom.years.kind === "text") {
+      return { start: 1, end: customEndTop(custom, time), bce: false, topText: true };
+    }
+    return {
+      start: customStartTop(custom, time),
+      end: customEndTop(custom, time),
+      bce: Boolean(time.bce),
+      topText: false,
+    };
+  }
+  if (time.mode === "calendar") {
+    return { start: time.start ?? 1, end: time.end ?? null, bce: Boolean(time.bce), topText: false };
+  }
+  return { start: time.start ?? 1, end: time.end ?? null, bce: false, topText: false };
+}
+
+function orderedTopValue(value: number, bounds: CalendarTopBounds): number {
+  return bounds.bce ? yearOrdinal(value, true) : value;
+}
+
+function rangeContains(range: { from: number; to: number }, value: number): boolean {
+  return value >= Math.min(range.from, range.to) && value <= Math.max(range.from, range.to);
+}
+
+function hiddenContains(hidden: { from: number; to: number }[], value: number): boolean {
+  return hidden.some((range) => rangeContains(range, value));
+}
+
+function buildCalendarTimeConfig(): { time: ArchiveTimeConfig; errors: string[] } {
+  const draft = calendarDraft;
+  const errors: string[] = [];
+  if (!draft) {
+    return { time: { mode: "calendar", bce: false, start: null, end: null, hidden: [] }, errors };
+  }
+  const mode = draft.time.mode;
+  const custom = mode === "custom" ? draft.time.custom : undefined;
+  const topText = mode === "custom" && custom?.years.kind === "text";
+  const bceApplicable =
+    mode === "calendar" || (mode === "custom" && custom?.years.kind === "number");
+  const bce = bceApplicable && Boolean(draft.time.bce);
+  const rangeApplicable = !topText;
+
+  let start: number | null = null;
+  let end: number | null = null;
+  if (rangeApplicable) {
+    start = draft.startEnabled ? draft.time.start ?? null : null;
+    end = draft.endEnabled ? draft.time.end ?? null : null;
+    if (draft.startEnabled && (start === null || !Number.isFinite(start))) {
+      errors.push("开始时间需要填写一个整数");
+    }
+    if (draft.endEnabled && (end === null || !Number.isFinite(end))) {
+      errors.push("结束时间需要填写一个整数");
+    }
+    if (start !== null && !Number.isFinite(start)) errors.push("开始时间需要填写一个整数");
+    if (end !== null && !Number.isFinite(end)) errors.push("结束时间需要填写一个整数");
+    if (start !== null && Number.isFinite(start)) {
+      if (bce) {
+        if (start === 0) errors.push("开启公元前后没有 0 年");
+      } else if (start < 1) {
+        errors.push("未开启公元前时，开始时间不能早于 1");
+      }
+    }
+    if (end !== null && Number.isFinite(end)) {
+      if (bce) {
+        if (end === 0) errors.push("开启公元前后没有 0 年");
+      } else if (end < 1) {
+        errors.push("未开启公元前时，结束时间不能早于 1");
+      }
+    }
+    if (
+      start !== null &&
+      end !== null &&
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      orderedTopValue(end, { start: 1, end: null, bce, topText: false }) <
+        orderedTopValue(start, { start: 1, end: null, bce, topText: false })
+    ) {
+      errors.push("结束时间不能早于开始时间");
+    }
+  }
+
+  const hidden: { from: number; to: number }[] = topText
+    ? []
+    : (draft.time.hidden ?? []).map((range) => ({ from: range.from, to: range.to }));
+  if (!topText) {
+    for (const range of hidden) {
+      if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) {
+        errors.push("省略区间的开始和结束都需要填写整数");
+        continue;
+      }
+      if (range.from > range.to) errors.push("省略区间的开始不能晚于结束");
+    }
+  }
+  if (mode === "calendar" && !isCalendarUnits(draft.units)) {
+    errors.push("当前时间格式不是公历，不能使用真实公历规则");
+  }
+  if (mode === "custom" && !custom) {
+    errors.push("自定义历法缺少规则");
+  }
+
+  const time: ArchiveTimeConfig = {
+    mode,
+    bce,
+    start,
+    end,
+    hidden,
+  };
+  if (mode === "custom" && custom) time.custom = custom;
+
+  if (mode === "custom" && custom) {
+    const customErrors = validateCustomCalendar(custom, time);
+    for (const error of new Set(customErrors)) errors.push(error);
+  }
+
+  if (!topText && hidden.length > 0) {
+    const bounds = calendarTopBounds(time);
+    for (const range of hidden) {
+      if (!Number.isFinite(range.from) || !Number.isFinite(range.to)) continue;
+      if (rangeContains(range, bounds.start)) {
+        errors.push("省略区间不能包含开始时间");
+      }
+      if (bounds.end !== null && rangeContains(range, bounds.end)) {
+        errors.push("省略区间不能包含结束时间");
+      }
+    }
+  }
+
+  return { time, errors: [...new Set(errors)] };
+}
+
+function calendarTimeIsValidForStamp(
+  stamp: Stamp,
+  time: ArchiveTimeConfig,
+  units: readonly TimeUnit[],
+): boolean {
+  if (time.mode === "custom") {
+    if (!time.custom || !customStampIsValid(stamp, time.custom, time)) return false;
+  } else {
+    const bce = time.mode === "calendar" && Boolean(time.bce);
+    if (compareStamps(clampStamp(stamp, units, bce), stamp) !== 0) return false;
+  }
+  if (hiddenContains(time.hidden ?? [], stamp[0] ?? 1)) return false;
+  const bounds = calendarTopBounds(time);
+  if (bounds.topText) return true;
+  const value = orderedTopValue(stamp[0] ?? 1, bounds);
+  if (value < orderedTopValue(bounds.start, bounds)) return false;
+  if (bounds.end !== null && value > orderedTopValue(bounds.end, bounds)) return false;
+  return true;
+}
+
+function evaluateCalendarSettings(): { time: ArchiveTimeConfig; errors: string[] } {
+  const built = buildCalendarTimeConfig();
+  if (built.errors.length > 0) return built;
+  const draft = calendarDraft;
+  const doc = state.doc;
+  if (!draft || !doc) return built;
+  const { time } = built;
+  const errors: string[] = [];
+  const stamps = [
+    ...keyframeStamps(doc),
+    ...state.drafts.map((entry) => entry.stamp),
+  ];
+  const seen = new Set<string>();
+  let earlierThanStart = false;
+  let laterThanEnd = false;
+  let hiddenContent = false;
+  let invalidShape = false;
+
+  for (const stamp of stamps) {
+    const stampKeyValue = stamp.join("-");
+    if (seen.has(stampKeyValue)) continue;
+    seen.add(stampKeyValue);
+
+    if (!calendarTimeIsValidForStamp(stamp, time, draft.units)) {
+      const maybeShape = time.mode === "custom"
+        ? Boolean(time.custom && !customStampIsValid(stamp, time.custom, time))
+        : compareStamps(clampStamp(stamp, draft.units, time.mode === "calendar" && Boolean(time.bce)), stamp) !== 0;
+      if (maybeShape) invalidShape = true;
+      if (hiddenContains(time.hidden ?? [], stamp[0] ?? 1)) hiddenContent = true;
+      if (time.mode !== "custom" || (time.custom && time.custom.years.kind === "number")) {
+        const bounds = calendarTopBounds(time);
+        const value = orderedTopValue(stamp[0] ?? 1, bounds);
+        if (value < orderedTopValue(bounds.start, bounds)) earlierThanStart = true;
+        if (bounds.end !== null && value > orderedTopValue(bounds.end, bounds)) laterThanEnd = true;
+      }
+    } else {
+      // 正常时间点仍需检查边界和省略区间（calendarTimeIsValidForStamp 已含这些，显式兜底）。
+      if (hiddenContains(time.hidden ?? [], stamp[0] ?? 1)) hiddenContent = true;
+    }
+  }
+
+  if (invalidShape) {
+    errors.push(
+      time.mode === "custom"
+        ? "已有内容不符合新的历法规则（可能是文字值/月日范围/层级数量变化）"
+        : "已有内容不符合新的时间格式或公元前设置",
+    );
+  }
+  if (earlierThanStart) errors.push("已有内容早于新的开始时间");
+  if (laterThanEnd) errors.push("已有内容晚于新的结束时间");
+  if (hiddenContent) errors.push("省略区间内存在关键帧或未保存草稿");
+  return { time, errors };
+}
+
+function updateCalendarErrors(): void {
+  const { errors } = evaluateCalendarSettings();
+  calendarErrorsEl.textContent = errors.join("\n");
+}
+
+function applyCalendarSettings(): void {
+  const doc = state.doc;
+  const draft = calendarDraft;
+  if (!doc || !draft) return;
+  const { time, errors } = evaluateCalendarSettings();
+  if (errors.length > 0) {
+    calendarErrorsEl.textContent = errors.join("\n");
+    return;
+  }
+
+  const newDoc: ArchiveDoc = { ...doc, meta: { ...doc.meta, time } };
+  const axis = createAxis(newDoc.meta.units, keyframeStamps(newDoc), { time });
+  let cursor = state.cursor;
+  if (!calendarTimeIsValidForStamp(cursor, time, newDoc.meta.units)) {
+    cursor = stampFromDisplayIndex(axis.displayMinIndex ?? axis.minIndex, axis);
+  } else {
+    const semantic = linearIndex(cursor, axis);
+    if (isHiddenSemanticIndex(semantic, axis)) {
+      cursor = stampFromDisplayIndex(axis.displayMinIndex ?? axis.minIndex, axis);
+    }
+  }
+
+  const nextPanes = state.panes.map((pane) => {
+    if (!pane.frozen || !pane.frozenCursor) return pane;
+    if (calendarTimeIsValidForStamp(pane.frozenCursor, time, newDoc.meta.units)) return pane;
+    return { ...pane, frozenCursor: [...cursor] };
+  });
+
+  state.doc = newDoc;
+  state.cursor = cursor;
+  state.panes = nextPanes;
+  persist();
+  calendarDraft = null;
+  calendarDialog.close();
+  renderArchive();
+  timeline.goTo(state.cursor);
+  showToast("历法设置已更新");
+}
+
+function openJumpDialog(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  jumpInputEl.value = formatDocStamp(doc, state.cursor, " ");
+  jumpErrorEl.hidden = true;
+  jumpErrorEl.textContent = "";
+  const time = doc.meta.time;
+  if (time?.mode === "custom" && time.custom) {
+    jumpHintEl.textContent =
+      time.custom.years.kind === "text"
+        ? "例如：开天纪/耕种月、黄金纪 收获月。只填顶层值时，下级使用第一个合法值。"
+        : "例如：2028年2月29日、2028-2-29。只填上层值时，下级使用第一个合法值。";
+  } else if (time?.mode === "calendar" || isCalendarUnits(doc.meta.units)) {
+    jumpHintEl.textContent =
+      "例如：2026-2-1、2026年2月1日；开启公元前后可输入 -300年 或 公元前300年。只填上层值时，下级使用第一个合法值。";
+  } else {
+    jumpHintEl.textContent =
+      "例如：12年3季、12/3。只填上层值时，下级使用第一个合法值。";
+  }
+  jumpDialog.showModal();
+  jumpInputEl.focus();
+  jumpInputEl.select();
+}
+
+function submitJumpDialog(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  const axis = createAxis(doc.meta.units, keyframeStamps(doc), { time: doc.meta.time });
+  const stamp = parseStampInput(jumpInputEl.value, axis);
+  if (!stamp) {
+    jumpErrorEl.textContent = "无法识别这个时间，请检查格式和历法规则。";
+    jumpErrorEl.hidden = false;
+    return;
+  }
+  if (doc.meta.time?.mode === "custom" && doc.meta.time.custom) {
+    if (!customStampIsValid(stamp, doc.meta.time.custom, doc.meta.time)) {
+      jumpErrorEl.textContent = "这个时间不符合当前历法。";
+      jumpErrorEl.hidden = false;
+      return;
+    }
+  }
+  const semantic = linearIndex(stamp, axis);
+  if (
+    semantic < axis.minIndex ||
+    (axis.maxIndex !== undefined && axis.maxIndex !== null && semantic > axis.maxIndex)
+  ) {
+    jumpErrorEl.textContent = "这个时间超出了档案允许的范围（开始/结束时间）。";
+    jumpErrorEl.hidden = false;
+    return;
+  }
+  if (isHiddenSemanticIndex(semantic, axis)) {
+    jumpErrorEl.textContent = "这个时间已经被省略，不能在该区间内定位。";
+    jumpErrorEl.hidden = false;
+    return;
+  }
+  jumpDialog.close();
+  timeline.goTo(stamp);
 }
 
 /* ---------- 板块 ---------- */
@@ -7396,7 +8996,7 @@ async function clearSectionKeyframes(section: Section, at: Stamp): Promise<void>
       affectedIds.has(draft.entryId) &&
       sameStamp(draft.stamp, stamp),
   ).length;
-  const stampText = formatStamp(stamp, doc.meta.units, " ");
+  const stampText = formatDocStamp(doc, stamp, " ");
   const ok = await askConfirm(
     `清除《${section.name}》在 ${stampText} 的 ${affected.length} 个关键帧？` +
       (only > 0
@@ -7914,7 +9514,7 @@ function openMatchDialog(section: Section, content: DocxContent, at: Stamp): voi
   ).length;
 
   matchDialogTitle.textContent =
-    `匹配 Word 条目 · ${section.name} @ ${formatStamp(at, doc.meta.units, " ")}`;
+    `匹配 Word 条目 · ${section.name} @ ${formatDocStamp(doc, at, " ")}`;
   matchHintEl.textContent =
     MATCH_HINT +
     `\n已自动连接 ${auto.length} 对（精确 ${state.match.autoExact}，相似 ${state.match.autoSimilar}）。` +
@@ -7987,7 +9587,7 @@ async function applyMatchImportInner(): Promise<void> {
     return;
   }
 
-  const stampText = formatStamp(match.at, doc.meta.units, " ");
+  const stampText = formatDocStamp(doc, match.at, " ");
   const draftCount = state.drafts.filter(
     (draft) => draft.sectionId === match.sectionId && sameStamp(draft.stamp, match.at),
   ).length;
@@ -8475,6 +10075,7 @@ async function backToPicker(): Promise<void> {
   state.textMenu = null;
   clearMapSelection();
   clearMapUndoHistory();
+  clearMapAnimationState();
   closeMapContextMenu();
   closeMapMarkerMenu();
   closeLinkDialog(false);
@@ -8984,6 +10585,98 @@ function bindEvents(): void {
     openNewSectionMenu(btnAddSection);
   });
   btnSaveArchive.addEventListener("click", () => void saveEverything());
+
+  archiveUnitsEl.addEventListener("click", openCalendarDialog);
+  archiveUnitsEl.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    openCalendarDialog();
+  });
+  calendarCancelBtn.addEventListener("click", () => calendarDialog.close());
+  calendarDialog.addEventListener("close", () => {
+    calendarDraft = null;
+  });
+  calendarForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    applyCalendarSettings();
+  });
+  calendarModeEl.addEventListener("change", () => {
+    const draft = calendarDraft;
+    if (!draft) return;
+    draft.time.mode = calendarModeEl.value as ArchiveTimeConfig["mode"];
+    if (draft.time.mode === "custom" && !draft.time.custom) {
+      draft.time.custom = defaultCustomCalendar();
+    }
+    if (
+      draft.time.mode === "radix" ||
+      (draft.time.mode === "custom" && draft.time.custom?.years.kind === "text")
+    ) {
+      draft.time.bce = false;
+    }
+    renderCalendarDialog();
+  });
+  calendarBceEl.addEventListener("change", () => {
+    const draft = calendarDraft;
+    if (!draft) return;
+    draft.time.bce = calendarBceEl.checked;
+    updateCalendarErrors();
+  });
+  calendarStartEnabledEl.addEventListener("change", () => {
+    const draft = calendarDraft;
+    if (!draft) return;
+    draft.startEnabled = calendarStartEnabledEl.checked;
+    if (draft.startEnabled) {
+      draft.time.start = parseNullableNumber(calendarStartEl.value) ?? 1;
+    } else {
+      draft.time.start = null;
+    }
+    renderCalendarHeader();
+    updateCalendarErrors();
+  });
+  calendarStartEl.addEventListener("input", () => {
+    const draft = calendarDraft;
+    if (!draft || !draft.startEnabled) return;
+    draft.time.start = parseNullableNumber(calendarStartEl.value);
+    updateCalendarErrors();
+  });
+  calendarEndEnabledEl.addEventListener("change", () => {
+    const draft = calendarDraft;
+    if (!draft) return;
+    draft.endEnabled = calendarEndEnabledEl.checked;
+    if (draft.endEnabled) {
+      draft.time.end =
+        parseNullableNumber(calendarEndEl.value) ?? draft.time.start ?? 1;
+    } else {
+      draft.time.end = null;
+    }
+    renderCalendarHeader();
+    updateCalendarErrors();
+  });
+  calendarEndEl.addEventListener("input", () => {
+    const draft = calendarDraft;
+    if (!draft || !draft.endEnabled) return;
+    draft.time.end = parseNullableNumber(calendarEndEl.value);
+    updateCalendarErrors();
+  });
+  calendarAddHiddenEl.addEventListener("click", () => {
+    const draft = calendarDraft;
+    if (!draft || calendarTopText()) return;
+    draft.time.hidden ??= [];
+    draft.time.hidden.push({ from: 1, to: 1 });
+    renderCalendarHidden();
+    updateCalendarErrors();
+  });
+
+  timelineCursorEl.addEventListener("click", openJumpDialog);
+  jumpCancelBtn.addEventListener("click", () => jumpDialog.close());
+  jumpDialog.addEventListener("close", () => {
+    jumpErrorEl.hidden = true;
+    jumpErrorEl.textContent = "";
+  });
+  jumpForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitJumpDialog();
+  });
 
   btnZoomIn.addEventListener("click", () => timeline.zoom(1));
   btnZoomOut.addEventListener("click", () => timeline.zoom(-1));
@@ -9764,7 +11457,7 @@ async function boot(): Promise<void> {
     void openStartupFile();
   }
 
-  aboutVersions.textContent = `${APP_VERSION} · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript`;
+  aboutVersions.textContent = `${APP_VERSION} · 存档格式 v5 · Tauri 2 · Vite 8 · TypeScript`;
 }
 
 void boot();

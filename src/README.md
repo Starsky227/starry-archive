@@ -17,7 +17,7 @@
 | `update.ts` | 检查更新：`APP_VERSION`、`releaseTagUrl`、GitHub 最新 release 的 `fetch`、版本比较 |
 | `docx.ts` | Word 桥：`import_docx` / `export_docx` 两个 `invoke` 的类型化包装 |
 | `styles.css` | 全部样式（菜单、版面、卡片、浮层、富文本、时间轴） |
-| `../index.html` | 菜单栏、两个屏幕、4 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
+| `../index.html` | 菜单栏、两个屏幕、10 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
 
 依赖方向是单向的：
 
@@ -54,7 +54,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | `doc` | 当前 `ArchiveDoc`，`null` 表示没打开档案 |
 | `docPath` | 当前 `.stararchive` 的完整路径；`null` 表示新建后还没选保存位置 |
 | `savedSnapshot` | 上次打开/保存时的 `serializeArchive(doc)`，用来判断未命名档案有没有改动 |
-| `cursor` | 全局时间点；打开档案时停在最新关键帧（年月日档案无关键帧则停在今天） |
+| `cursor` | 全局时间点；打开档案时停在最新关键帧（设置了开始/自定义历法的空档案停在开始时间，否则年月日档案无关键帧停在今天） |
 | `panes` | 分屏数组：`{ id, sectionId, frozen, frozenCursor, scrollTop, scrollReset }` |
 | `paneLayout` | 递归分屏树：`leaf` 或带方向/比例的 `split` |
 | `activePaneId` | 当前活动分屏；新建板块、Ctrl+N 等操作落在这里 |
@@ -97,7 +97,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。编辑器拖拽图片时移动 DOM 节点后重新序列化，不手工改 spans。
 - 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。新板块物件用 `Revision.mapTargetSectionId` 指向目标板块，另有 `Revision.mapRotation`（0~360）、`Revision.mapScale`（0.25~3）、`Revision.mapLayer`（越大越靠上）和 `Revision.mapShowLabel`（缺省 true）；旧图片条目没有 `mapTargetSectionId`，仍按 `images[0]` 显示。
 - `mapSectionCard()` 渲染 `.map-viewport`（固定裁剪）+ `.map-world`（底图像素世界层，`translate/scale`）；标记绝对定位在 world 里。滚轮围绕鼠标缩放、拖拽/WASD 平移、双击复位，状态按 `paneId::sectionId` 存在模块级 `mapViewStates`，不写存档。
-- 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/选中/拖动/旋转/缩放/调图层/标题开关写入冻结时间点。未选中时首次 pointerdown 只选中、不开始拖动。右键空白 →「放置板块物件」复用引用板块弹窗选目标板块；物件悬停预览复用 `linkPreviewHit()`；`Ctrl+Z` 使用 `mapUndoStack` 快照撤销地图物件操作（连续移动同一物件按 key 合并）。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
+- 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/选中/拖动/旋转/缩放/调图层/标题开关写入冻结时间点。未选中时首次 pointerdown 只选中、不开始拖动。右键空白 →「放置板块物件」复用引用板块弹窗选目标板块；物件悬停预览复用 `linkPreviewHit()`；`Ctrl+Z` 使用 `mapUndoStack` 快照撤销地图物件操作（连续移动同一物件按 key 合并）。切换时间点时 `mapRenderTimes` 判断显示时间是否变化，对同一物件的 `x/y/rotation/scale` 启动 280ms RAF 过渡（角度走最短弧）；打开/返回档案库清空动画状态。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
 - 导出 PNG 用 canvas 按底图自然尺寸重画（标记宽 = 底图宽 × 8%），Tauri 通过 `write_binary_file` 写盘；冻结分屏导出时用 `frozenCursor` 投影。
 
 ## 渲染管线
@@ -147,6 +147,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 板块物件调整框 `.map-selection` | 选中后挂在 `.map-world`；四角等比例缩放、顶部圆点旋转（Shift/Ctrl 吸附 22.5°）；地图缩放下随 world 缩放，不写存档 |
 | 板块物件菜单 `#map-marker-menu` | 右键物件：选择（附近/重叠的其它物件）、调整图层（顶层/上一层/下一层/底层）、开启/关闭标题显示、删除关键帧、删除；Delete 键=删除版本链 |
 | 地图右键菜单 `#map-context-menu` | 右键地图空白处：放置板块物件…；选中目标后按右键位置 `addEntry` |
+| 地图时间动画 `mapMarkerAnimations` | `renderView` 切换时间点时对同一地图物件位置/缩放/角度做 280ms RAF 过渡；角度走最短弧；调整框同步 |
 | 地图图片标记 `.map-marker`（旧版） | 兼容旧存档的图片条目（不能新建）；拖动/单击仍用 `#map-entry-dialog` |
 | 地图视口 `.map-viewport` | `mapViewStates` 按 pane + section 保存 `{zoom,x,y}`；最小缩放=复位大小并居中锁定；不写存档 |
 | 行内图片 `.rich-editor__inline-image` | 正文里的原子图片（随文字排版，可拖拽调整位置）；双击 `#image-preview-dialog` 预览（视口滚轮缩放/拖动平移/双击复位），Backspace/Delete 删除 |
@@ -158,13 +159,15 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 组件 | 说明 |
 | --- | --- |
-| 新建档案 `#archive-dialog` | 档案名 + 可增删的时间格式行（`[上限](单位)`，上限空=∞）+ 四个预设 + 实时预览；提交前校验名称与至少一级单位 |
+| 新建档案 `#archive-dialog` | 档案名 + 可增删的时间格式行（`[上限](单位)`，上限空=∞）+ 四个预设 + 实时预览；提交前校验名称与至少一级单位；创建后点击顶栏时间徽标可继续调整历法 |
+| 历法设置 `#calendar-dialog` | 真实公历/自定义历法切换；开始/结束时间、公元前、省略区间；自定义历法可视化编辑 年/纪元→月→日、数字循环/范围或文字列表、特殊年份/月份和无限范围；实时校验已有内容和关键帧 |
+| 跳转时间 `#jump-dialog` | 点击底部时间标签打开；支持公历、公元前、自定义文字纪元/月名和混合进制输入；解析后的时间必须落在开始/结束范围内且不在省略区间内 |
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
 | 板块头像 `#section-avatar-dialog` | 候选图片列表 + 正方形裁剪视口（圆形遮罩）；拖动平移、滚轮缩放、双击复位；保存生成 192×192 WebP 并写 `Section.avatar`；可恢复默认 |
 | 地图图片条目 `#map-entry-dialog` | 旧版图片条目的兼容编辑弹窗：标题、换图、移除当前时间点/彻底删除 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.5 · 存档格式 v4 · Tauri 2 · Vite 8 · TypeScript」） |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.6 · 存档格式 v5 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
@@ -213,8 +216,8 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 组件 | 说明 |
 | --- | --- |
-| `.timeline__bar` | 回到最新 / 当前时间点文本 / 「历史快照」徽标 / 缩放 −＋ / 适配 |
-| 时间轴本体 | 见 [`ui/README.md`](ui/README.md) |
+| `.timeline__bar` | 回到最新 / **可点击的当前时间点（打开时间跳转）** / 「历史快照」徽标 / 缩放 −＋ / 适配 |
+| 时间轴本体 | 见 [`ui/README.md`](ui/README.md)；显示坐标由 `displayIndex` / `stampFromDisplayIndex` 经省略区间压缩，折叠处有 `.timeline__break`「⋯」标记 |
 
 ## 关键时序与常量
 

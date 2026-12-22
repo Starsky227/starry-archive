@@ -7,6 +7,8 @@
 
 import type {
   ArchiveDoc,
+  ArchiveTimeConfig,
+  CustomCalendarSpec,
   Entry,
   ImageAsset,
   MapPosition,
@@ -14,11 +16,15 @@ import type {
   Section,
   SectionAvatar,
   SectionMap,
+  SpecialYearSpec,
   TextSpan,
   TimeUnit,
+  TimeValueSpec,
+  YearPatternSpec,
 } from "./types.ts";
 import { defaultUnits } from "./time.ts";
 import { normalizeSpans } from "./marks.ts";
+import { validateCustomCalendar } from "./custom.ts";
 
 function toUnits(raw: unknown): TimeUnit[] {
   if (!Array.isArray(raw) || raw.length === 0) return defaultUnits();
@@ -40,6 +46,135 @@ function toUnits(raw: unknown): TimeUnit[] {
 
 function toStringArray(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+}
+
+function toFiniteInt(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? Math.round(raw) : null;
+}
+
+function toTimeValueSpec(raw: unknown): TimeValueSpec | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.kind === "text") {
+    if (!Array.isArray(record.values)) return null;
+    const values = record.values
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (values.length === 0 || new Set(values).size !== values.length) return null;
+    return { kind: "text", values };
+  }
+  if (record.kind !== "number") return null;
+  const min = toFiniteInt(record.min);
+  const max = record.max === null || record.max === undefined ? null : toFiniteInt(record.max);
+  const label = typeof record.label === "string" ? record.label.trim() : "";
+  if (min === null || min < 1 || !label) return null;
+  if (max !== null && max < min) return null;
+  return { kind: "number", min, max, label };
+}
+
+function toSpecialDayList(raw: unknown): { values: number[]; days: TimeValueSpec }[] {
+  if (!Array.isArray(raw)) return [];
+  const result: { values: number[]; days: TimeValueSpec }[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const record = item as Record<string, unknown>;
+    const days = toTimeValueSpec(record.days);
+    if (!days) continue;
+    const values = Array.isArray(record.values)
+      ? record.values
+          .map((value) => toFiniteInt(value))
+          .filter((value): value is number => value !== null)
+      : [];
+    if (values.length === 0) continue;
+    result.push({ values, days });
+  }
+  return result;
+}
+
+function toYearPattern(raw: unknown): YearPatternSpec | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const months = toTimeValueSpec(record.months);
+  if (!months) return null;
+  let days: TimeValueSpec | undefined;
+  if (record.days !== undefined && record.days !== null) {
+    const parsedDays = toTimeValueSpec(record.days);
+    if (!parsedDays) return null;
+    days = parsedDays;
+  }
+  return {
+    months,
+    days,
+    specialDays: toSpecialDayList(record.specialDays),
+  };
+}
+
+function toCustomCalendar(raw: unknown): CustomCalendarSpec | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const years = toTimeValueSpec(record.years);
+  const defaultPattern = toYearPattern(record.defaultPattern);
+  if (!years || !defaultPattern) return null;
+  const specialYears: SpecialYearSpec[] = [];
+  if (Array.isArray(record.specialYears)) {
+    for (const item of record.specialYears) {
+      if (typeof item !== "object" || item === null) continue;
+      const entry = item as Record<string, unknown>;
+      const values = Array.isArray(entry.values)
+        ? entry.values
+            .map((value) => toFiniteInt(value))
+            .filter((value): value is number => value !== null)
+        : [];
+      const pattern = toYearPattern(entry.pattern);
+      if (values.length === 0 || !pattern) continue;
+      specialYears.push({ values, pattern });
+    }
+  }
+  return { years, defaultPattern, specialYears };
+}
+
+function toTimeConfig(raw: unknown): ArchiveTimeConfig | null | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const mode = record.mode;
+  if (mode !== "calendar" && mode !== "custom" && mode !== "radix") return null;
+
+  const time: ArchiveTimeConfig = {
+    mode,
+    bce: record.bce === true,
+    start: record.start === null || record.start === undefined ? null : toFiniteInt(record.start),
+    end: record.end === null || record.end === undefined ? null : toFiniteInt(record.end),
+    hidden: [],
+  };
+  if (
+    record.start !== null &&
+    record.start !== undefined &&
+    time.start === null
+  ) {
+    return null;
+  }
+  if (record.end !== null && record.end !== undefined && time.end === null) return null;
+
+  if (Array.isArray(record.hidden)) {
+    for (const item of record.hidden) {
+      if (typeof item !== "object" || item === null) continue;
+      const range = item as Record<string, unknown>;
+      const from = toFiniteInt(range.from);
+      const to = toFiniteInt(range.to);
+      if (from === null || to === null) continue;
+      time.hidden?.push({ from, to });
+    }
+  }
+
+  if (mode === "custom") {
+    const custom = toCustomCalendar(record.custom);
+    if (!custom) return null;
+    time.custom = custom;
+    if (validateCustomCalendar(custom, time).length > 0) return null;
+  }
+  return time;
 }
 
 function uniqueStrings(values: readonly string[]): string[] {
@@ -293,11 +428,15 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   if (typeof parsed !== "object" || parsed === null) return null;
 
   const record = parsed as Record<string, unknown>;
-  if (record.version !== 2 && record.version !== 3 && record.version !== 4) return null;
+  if (record.version !== 2 && record.version !== 3 && record.version !== 4 && record.version !== 5) {
+    return null;
+  }
   if (typeof record.meta !== "object" || record.meta === null) return null;
 
   const meta = record.meta as Record<string, unknown>;
   if (typeof meta.id !== "string") return null;
+  const time = toTimeConfig(meta.time);
+  if (time === null) return null;
 
   const sections = toSections(record.sections);
   const pinnedTags = toStringArray(meta.pinnedTags);
@@ -309,11 +448,12 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   ]);
 
   return {
-    version: 4,
+    version: 5,
     meta: {
       id: meta.id,
       name: typeof meta.name === "string" ? meta.name : "未命名档案",
       units: toUnits(meta.units),
+      time,
       pinnedTags,
       tagPool,
       createdAt: typeof meta.createdAt === "number" ? meta.createdAt : Date.now(),
