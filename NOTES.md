@@ -121,10 +121,11 @@
 - **0.4.2 已于 2026-12-16 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.2>；资产 `StarryArchive_0.4.2_x64-setup.exe` + `StarryArchive-0.4.2-portable.exe`，tag `v0.4.2` 指向提交 `9fd10ed`。
 - **0.4.3 已于 2026-12-20 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.3>；资产 `StarryArchive_0.4.3_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.3-portable.exe` + `latest.json`，tag `v0.4.3` 指向提交 `52e0012`。本机已安装 0.4.3 实测检查更新会读取 `latest.json` 并提示「已是最新版本（0.4.3）」。
 - **0.4.4 已于 2026-12-21 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.4>；资产 `StarryArchive_0.4.4_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.4-portable.exe` + `latest.json`，tag `v0.4.4` 指向提交 `8f66f54`。**已完整验证自动更新**：在已安装的 0.4.3 里点「检查更新 → 立刻更新软件」，下载/验签后自动重启并变为 0.4.4；再次检查提示「已是最新版本（0.4.4）」。
+- **0.4.6 已于 2026-12-22 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.6>；资产 `StarryArchive_0.4.6_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.6-portable.exe` + `latest.json`，tag `v0.4.6` 指向提交 `c7714ea`。本版包含历法设置、自定义历法、开始/结束时间、公元前、省略时间段、时间跳转和地图时间动画。0.4.5 只有代码提交，未单独发布 GitHub Release，其内容含在本版。本机安装版/便携版已更新到 0.4.6。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
-- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.1.0 读不了 v3**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.4_x64-setup.exe /S` 可静默覆盖安装。
+- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，`.stararchive` 双击关联指向它；**0.4.5 及更早读不了 v5**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.6_x64-setup.exe /S` 可静默覆盖安装。
 - 下一步候选：地图进阶（区域/图层/时间点探索状态）、全文搜索、撤销/重做、Word 列表编号文本化、Word 导入还原行内格式、表格。
 
 ## 文档
