@@ -13,7 +13,7 @@ import type {
   TextSpan,
   TimeUnit,
 } from "./types.ts";
-import { compareStamps, sameStamp } from "./time.ts";
+import { compareStamps, sameStamp, stampKey } from "./time.ts";
 import { normalizeSpans } from "./marks.ts";
 
 /** 新建板块的默认名与默认备注（板块不随时间线变化）。 */
@@ -95,7 +95,7 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
 export function newArchive(name: string, units: TimeUnit[], time?: ArchiveDoc["meta"]["time"]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 5,
+    version: 6,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
@@ -140,10 +140,12 @@ export function addSection(
 ): ArchiveDoc {
   const isMap = input.kind === "map";
   const note = isMap ? (input.note ?? "") : (input.note ?? NEW_SECTION_NOTE);
+  const tags =
+    isMap && !input.tags.includes("地图") ? [...input.tags, "地图"] : input.tags;
   const section: Section = {
     id: newId("sec"),
     name: input.name.trim() || (isMap ? NEW_MAP_SECTION_NAME : NEW_SECTION_NAME),
-    tags: input.tags,
+    tags,
     note,
     updatedAt: Date.now(),
   };
@@ -172,8 +174,12 @@ export function updateSection(
   sectionId: string,
   patch: SectionPatch,
 ): ArchiveDoc {
-  const meta = patch.tags
-    ? { ...doc.meta, tagPool: mergeTagPool(doc.meta.tagPool, patch.tags) }
+  const addedMapTag = patch.map !== undefined ? ["地图"] : [];
+  const meta = patch.tags || addedMapTag.length > 0
+    ? {
+        ...doc.meta,
+        tagPool: mergeTagPool(doc.meta.tagPool, [...(patch.tags ?? []), ...addedMapTag]),
+      }
     : doc.meta;
   return touch({
     ...doc,
@@ -188,6 +194,7 @@ export function updateSection(
       if (patch.map !== undefined) {
         next.map = cloneMap(patch.map);
         next.kind = "map";
+        if (!next.tags.includes("地图")) next.tags = [...next.tags, "地图"];
       }
       // 备注文本变了但没带新的格式：旧区间已经失效，必须清掉，不能让它错位。
       if (patch.note !== undefined || patch.noteSpans !== undefined) {
@@ -233,10 +240,14 @@ export function duplicateSection(
   const source = doc.sections[sourceIndex];
 
   const newSectionId = newId("sec");
+  const copyTags =
+    source.kind === "map" && !source.tags.includes("地图")
+      ? [...source.tags, "地图"]
+      : [...source.tags];
   const copy: Section = {
     id: newSectionId,
     name: `${source.name}（副本）`,
-    tags: [...source.tags],
+    tags: copyTags,
     note: source.note,
     updatedAt: Date.now(),
   };
@@ -604,6 +615,30 @@ export function removeEntryAt(doc: ArchiveDoc, entryId: string, stamp: Stamp): A
 }
 
 /** 只删除某一个时间点的关键帧；如果删空了，这个条目也一起移除。 */
+/** 批量删掉若干时间点上的全部条目版本；没有剩余版本的条目一并移除。 */
+export function deleteRevisionsAtStamps(doc: ArchiveDoc, stamps: readonly Stamp[]): ArchiveDoc {
+  if (stamps.length === 0) return doc;
+  const keys = new Set(stamps.map(stampKey));
+  const touchedSections = new Set<string>();
+  const entries: Entry[] = [];
+  for (const entry of doc.entries) {
+    const revisions = entry.revisions.filter((revision) => !keys.has(stampKey(revision.stamp)));
+    if (revisions.length !== entry.revisions.length) touchedSections.add(entry.sectionId);
+    if (revisions.length > 0) {
+      entries.push(revisions.length === entry.revisions.length ? entry : { ...entry, revisions });
+    }
+  }
+  if (touchedSections.size === 0) return doc;
+  const now = Date.now();
+  return touch({
+    ...doc,
+    sections: doc.sections.map((section) =>
+      touchedSections.has(section.id) ? { ...section, updatedAt: now } : section,
+    ),
+    entries,
+  });
+}
+
 export function deleteRevisionAt(
   doc: ArchiveDoc,
   entryId: string,

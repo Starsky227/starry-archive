@@ -17,7 +17,7 @@
 | `update.ts` | 检查更新：`APP_VERSION`、`releaseTagUrl`、GitHub 最新 release 的 `fetch`、版本比较 |
 | `docx.ts` | Word 桥：`import_docx` / `export_docx` 两个 `invoke` 的类型化包装 |
 | `styles.css` | 全部样式（菜单、版面、卡片、浮层、富文本、时间轴） |
-| `../index.html` | 菜单栏、两个屏幕、10 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
+| `../index.html` | 菜单栏、两个屏幕、12 个 `<dialog>`、7 个原生 `popover`，以及格式工具栏、右键菜单、板块预览 |
 
 依赖方向是单向的：
 
@@ -37,7 +37,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 5. **版面渲染**：`renderArchive()` / `renderView()` 及其子过程（见下）。
 6. **时间轴联动**：构造 `Timeline`，`onCursor` 回调里只做 `state.cursor = stamp; renderView()`；反向操作（跳转/缩放/适配/步进）调 `Timeline` 的方法。
 7. **草稿与保存**：见「草稿模型」和「落盘调度」。
-8. **对话框与浮层**：对话框用 `showModal()` / `close()`（新建档案、确认、引用/放置物件、Word 匹配、地图图片、板块头像、图片预览、关于等）；侧栏/标签浮层用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、地图右键菜单 `#map-context-menu`、板块物件菜单 `#map-marker-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
+8. **对话框与浮层**：对话框用 `showModal()` / `close()`（新建档案、历法设置、历法删除确认、省略时间段、确认、引用/放置物件、Word 匹配、地图图片、板块头像、图片预览、关于等）；侧栏/标签浮层用「状态对象 + 手算定位 + 列表重绘」；另外有文本右键菜单 `#context-menu`、板块右键菜单 `#section-context-menu`、地图右键菜单 `#map-context-menu`、板块物件菜单 `#map-marker-menu`、时间轴右键菜单 `#timeline-context-menu`、格式工具条 `#format-toolbar`、插入标签浮窗 `#tag-picker`、板块预览 `#link-preview` 和离屏跳转 `#pending-jump`。
 9. **富文本编辑**：正文与板块备注使用 `editor/rich-text.ts`；每次输入把 DOM 序列化成 `{ text, spans }`，再交给草稿或 `updateSection`。格式工具栏是全局单例，按选区显示。行内引用由 `app.ts` 做事件委托：右键 `[引用]` 打开板块选择器（选中文字会预填搜索；标签按使用板块数降序、同次数按字母排序），`Ctrl+点击` 跳转，双击选中链接文字改名，悬停显示整个板块内容并可图钉固定；预览里的「打开板块」可拖到任意分屏。行内图片按住可拖到正文其他位置（同一 DOM img 移动后重新序列化），双击打开预览；预览视口支持滚轮缩放、拖动平移、双击复位。
 10. **行内标签**：右键正文 → `插入标签` 打开小浮窗，可选「临时」或「待更新」；临时标签在游标晚于写入时间点时自动变待更新。`app.ts` 在侧栏板块行和板块内跳转列表上加橙色圆点，并在当前板块有看不到的待更新标签时显示顶部/底部快速跳转按钮。
 11. **Word 导入导出**：选文件 → 解析（图片 data URL 在应用层转成 WebP）→ （已有条目时）标题匹配窗口 → 确认 → 备份 → 按连接写新关键帧/新条目（或反向导出；导出前把图片转 PNG 放进 `DocxRun.image`）。
@@ -60,7 +60,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | `activePaneId` | 当前活动分屏；新建板块、Ctrl+N 等操作落在这里 |
 | `selectedSectionId` | 侧栏选中的板块，只负责高亮和右键目标，和任何分屏展示的板块都独立 |
 | `tagFilter` | 选中的标签（多选为「与」） |
-| `unitDraft` | 新建档案对话框里的时间格式草稿 |
+
 | `drafts` | 未提交的条目改动（见下） |
 | `tagPicker` / `sectionMenu` / `entryJump` / `entryMenu` / `entryPicker` | 各浮层的 `{ 目标 id, trigger 元素 }`；`entryJump` 还带 `at` / `paneId` / `readOnly`（冻结跳转） |
 | `linkPicker` / `linkPickerTags` | 引用板块弹窗的待插入选区、模式（新建/改目标）和局部标签筛选 |
@@ -95,7 +95,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 - `ImageAsset` = `{ id, data, width, height, name }`，`data` 是 `data:image/...;base64,...`，直接内嵌进 `.stararchive`；`src/media/image.ts` 负责文件选择、`canvas` 缩放和 WebP 编码（条目图长边 2000px，底图 4096px）。
 - 板块头像在 `Section.avatar`（可选）：`{ sourceImageId, x, y, size, data, width, height, name }`，显示用 `data` 是 192×192 WebP 缩略图；`x/y/size` 记录原图裁剪（中心归一化 + 正方形边长占短边比例），便于再次打开时定位原图和裁剪。候选源图片 = 地图底图 + 本板块所有条目所有版本的图片（按 id 去重），不扫侧栏/其它板块。
 - 文字板块的图片挂在 `Revision.images`，用正文 `spans[].imageId` 记录行内位置（旧存档没有位置时渲染在正文末尾，下次编辑写入）；`EntryDraft.images` 让图片和正文一起走草稿/版本链。编辑器拖拽图片时移动 DOM 节点后重新序列化，不手工改 spans。
-- 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。新板块物件用 `Revision.mapTargetSectionId` 指向目标板块，另有 `Revision.mapRotation`（0~360）、`Revision.mapScale`（0.25~3）、`Revision.mapLayer`（越大越靠上）和 `Revision.mapShowLabel`（缺省 true）；旧图片条目没有 `mapTargetSectionId`，仍按 `images[0]` 显示。
+- 地图板块由 `Section.kind = "map"` 标记，底图在 `Section.map.background`；新建/读档/复制地图板块时自动补「地图」标签；坐标 `Revision.mapPos = {x,y}`（0~1，默认中心）。新板块物件用 `Revision.mapTargetSectionId` 指向目标板块，另有 `Revision.mapRotation`（0~360）、`Revision.mapScale`（0.25~3）、`Revision.mapLayer`（越大越靠上）和 `Revision.mapShowLabel`（缺省 true）；旧图片条目没有 `mapTargetSectionId`，仍按 `images[0]` 显示。
 - `mapSectionCard()` 渲染 `.map-viewport`（固定裁剪）+ `.map-world`（底图像素世界层，`translate/scale`）；标记绝对定位在 world 里。滚轮围绕鼠标缩放、拖拽/WASD 平移、双击复位，状态按 `paneId::sectionId` 存在模块级 `mapViewStates`，不写存档。
 - 底图导入/更换和 PNG 导出都在板块头 ⋮ 菜单；冻结地图也使用同一可编辑卡，新增/选中/拖动/旋转/缩放/调图层/标题开关写入冻结时间点。未选中时首次 pointerdown 只选中、不开始拖动。右键空白 →「放置板块物件」复用引用板块弹窗选目标板块；物件悬停预览复用 `linkPreviewHit()`；`Ctrl+Z` 使用 `mapUndoStack` 快照撤销地图物件操作（连续移动同一物件按 key 合并）。切换时间点时 `mapRenderTimes` 判断显示时间是否变化，对同一物件的 `x/y/rotation/scale` 启动 280ms RAF 过渡（角度走最短弧）；打开/返回档案库清空动画状态。地图分屏加 `.pane__scroll--map`，关掉常规上下滚动。
 - 导出 PNG 用 canvas 按底图自然尺寸重画（标记宽 = 底图宽 × 8%），Tauri 通过 `write_binary_file` 写盘；冻结分屏导出时用 `frozenCursor` 投影。
@@ -109,7 +109,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 `renderView()` 的顺序是刻意排的：
 
-1. 无条件关闭 11 个浮层/工具条（格式工具条、右键菜单、插入标签、板块预览、引用弹窗、板块标签、板块菜单、新建板块菜单、板块内跳转、条目菜单、找回条目），它们锚在即将被重建的 DOM 或旧选区上；
+1. 无条件关闭这些浮层/工具条（格式工具条、文本/地图/时间轴右键菜单、插入标签、板块预览、引用弹窗、板块标签、板块菜单、新建板块菜单、板块内跳转、条目菜单、找回条目），它们锚在即将被重建的 DOM 或旧选区上；
 2. `renderBoard()` 先 `capturePaneScrolls()` 记录各分屏滚动位置；
 3. 用全局 `state.cursor` 投影一次给侧栏；每个分屏用 `paneDisplayCursor()` 自己投影；
 4. `renderHeader` → `renderSidebar` → `renderBoard`（递归分屏树）→ 刷新保存按钮；
@@ -128,7 +128,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | --- | --- |
 | 菜单栏 `#menubar` | 文件（新建档案 / 打开存档 / 另存为 / 立即保存 / 在文件夹中显示 / 返回档案库 / 退出）、编辑（新建板块 / 新建条目）、视图（放大 / 缩小 / 适配 / 回到最新）、帮助（关于）；右侧 `#menubar-path` 显示当前档案完整路径或「未命名（尚未保存）」 |
 | 档案库 `#screen-picker` | 最近打开卡片（名称 + 路径 + 最后修改 + 📂/定位/✕）、打开存档 / 检查更新 / 新建档案、空态提示、底部说明 |
-| 档案主页 `#screen-archive` | 顶栏（← 档案库 / 标题 / 时间格式徽标 / ＋板块 / 保存）、侧栏、版面、时间轴 |
+| 档案主页 `#screen-archive` | 顶栏（← 档案库 / 标题 / ＋板块 / 保存）、侧栏、版面、时间轴；历法设置按钮在时间轴最左侧 |
 
 ### 侧栏
 
@@ -136,7 +136,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | --- | --- |
 | 置顶标签 `#pinned-tags` | 已选未置顶的标签临时排最前 + 真正置顶的标签；chip 点击切筛选，`Ctrl+点击` 切置顶；☆/★ 普通点击不动作 |
 | 全部标签 `#tags-popover` | 原生 popover，左上角对准按钮右上角、宽度=侧栏宽、向右展开；空查询按 `Intl.Collator("zh-Hans-CN")` 拼音排序，搜索为「包含 + 子序列」模糊匹配；点标签加入/移出筛选且不关浮层 |
-| 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。单击只选（和右侧展示解耦），拖到任意分屏或 Enter 打开；标签筛选只影响排序和高亮；`.is-active` = 任一分屏已打开，`.is-active-pane` = 活动分屏正在显示 |
+| 板块列表 `#section-list` | 顶部是板块搜索框；列表按最后编辑时间倒序。单击只选（和右侧展示解耦），拖到任意分屏或 Enter 打开；标签筛选只影响排序和高亮；`.is-active` = 任一分屏已打开，`.is-active-pane` = 活动分屏正在显示；`renderSectionList()` 用当前 cursor 扫描所有 revision 建立 `keyframeSections`，`sectionRow()` 给没有当前关键帧的名称加 `.is-dim` |
 | 板块右键 `#section-context-menu` | 打开板块 / 复制板块 / 删除板块；点外部、`Esc`、侧栏滚动、resize、重绘时关闭；右键同时屏蔽 WebView2 原生菜单 |
 | 分屏 `#board .pane` / `.pane-split` | 递归分屏树；`.pane__scroll` 各自滚动；`.pane__split-handle` 是右上角三角；`.pane.is-frozen` 是浅蓝光晕的冻结分屏（仍可编辑） |
 | 冻结时间浮窗 `#frozen-time-popover` | `❄ 时间点` 徽标打开；迷你 `Timeline`（默认刻度 ≤90px）调整当前分屏的 `frozenCursor`，右上角 `− / ＋` 缩放，不重复显示时间；renderView 不关闭 |
@@ -147,6 +147,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 板块物件调整框 `.map-selection` | 选中后挂在 `.map-world`；四角等比例缩放、顶部圆点旋转（Shift/Ctrl 吸附 22.5°）；地图缩放下随 world 缩放，不写存档 |
 | 板块物件菜单 `#map-marker-menu` | 右键物件：选择（附近/重叠的其它物件）、调整图层（顶层/上一层/下一层/底层）、开启/关闭标题显示、删除关键帧、删除；Delete 键=删除版本链 |
 | 地图右键菜单 `#map-context-menu` | 右键地图空白处：放置板块物件…；选中目标后按右键位置 `addEntry` |
+| 时间轴右键菜单 `#timeline-context-menu` | 右键时间轴：省略时间段…；点菜单项打开 `#hidden-dialog` |
 | 地图时间动画 `mapMarkerAnimations` | `renderView` 切换时间点时对同一地图物件位置/缩放/角度做 280ms RAF 过渡；角度走最短弧；调整框同步 |
 | 地图图片标记 `.map-marker`（旧版） | 兼容旧存档的图片条目（不能新建）；拖动/单击仍用 `#map-entry-dialog` |
 | 地图视口 `.map-viewport` | `mapViewStates` 按 pane + section 保存 `{zoom,x,y}`；最小缩放=复位大小并居中锁定；不写存档 |
@@ -159,15 +160,17 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 组件 | 说明 |
 | --- | --- |
-| 新建档案 `#archive-dialog` | 档案名 + 可增删的时间格式行（`[上限](单位)`，上限空=∞）+ 四个预设 + 实时预览；提交前校验名称与至少一级单位；创建后点击顶栏时间徽标可继续调整历法 |
-| 历法设置 `#calendar-dialog` | 真实公历/自定义历法切换；开始/结束时间、公元前、省略区间；自定义历法可视化编辑 年/纪元→月→日、数字循环/范围或文字列表、特殊年份/月份和无限范围；实时校验已有内容和关键帧 |
-| 跳转时间 `#jump-dialog` | 点击底部时间标签打开；支持公历、公元前、自定义文字纪元/月名和混合进制输入；解析后的时间必须落在开始/结束范围内且不在省略区间内 |
+| 新建档案 `#archive-dialog` | 档案名 + 完整历法设置（`#archive-calendar-slot` 承载被移动的 `#calendar-editor-body`，三页签、开始时间、固定顶栏/底部操作栏）；默认预置一级单位（年，上限空=∞）；提交前校验名称和历法设置 |
+| 历法设置 `#calendar-dialog` | `.calendar-sticky` 固定窗口标题、页签和开始时间（空=1，所有模式通用），`.calendar-actions` 固定取消/应用；基础复用时间格式编辑器并可增删单位行，但不显示公元前/结束；进阶是任意层级自定义历法（无预设，从基础切入时用当前基础单位自动生成）；模板可点，里面有现实历法按钮（基础格式须年月日）；下方 `#calendar-range-section` 只放结束时间与公元前（基础/文字顶层隐藏）；不包含省略区间；实时校验已有内容和关键帧 |
+| 历法删除确认 `#calendar-delete-dialog` | 由 `#calendar-dialog` 的“应用”在检测到时间格式/范围变化会让已有时间点无法保留时打开；每行是一个 `查看` 按钮（跳转到该时间点），底部确认按钮会批量删掉这些时间点的全部版本/草稿并应用新格式 |
+| 省略时间段 `#hidden-dialog` | 由时间轴右键菜单打开；复用 `#calendar-hidden-list` / `#calendar-add-hidden` 和 `calendarDraft` 临时草稿，只编辑 `time.hidden`，应用时保留其他时间设置 |
+| 跳转时间 `#jump-dialog` | 点击底部时间标签打开；不再有文本输入，`#jump-wheels` 为每个时间维度生成一个 `.jump-wheel` 数字/文字轮盘和单位标签；scroll-snap + Pointer Events 上下拖拽，松手对齐，提交时校验范围/历法和省略区间 |
 | 通用确认 `#confirm-dialog` | 单例：新请求把旧请求以「取消」收场；支持「确定 / 取消」和三选一（`alt` 按钮）；`Esc` = 取消 |
 | 引用板块 `#link-dialog` | 搜索板块（名称模糊 + 标签多选筛选）、显示当前时间点条目数；↑/↓ 选择、Enter 插入、Esc 取消 |
 | Word 匹配 `#match-dialog` | 左右两栏（已有条目 / Word 条目）+ 自动匹配 + 手动点击配对 + 两侧「＋ 空条目」；连接结果以新关键帧导入 |
 | 板块头像 `#section-avatar-dialog` | 候选图片列表 + 正方形裁剪视口（圆形遮罩）；拖动平移、滚轮缩放、双击复位；保存生成 192×192 WebP 并写 `Section.avatar`；可恢复默认 |
 | 地图图片条目 `#map-entry-dialog` | 旧版图片条目的兼容编辑弹窗：标题、换图、移除当前时间点/彻底删除 |
-| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.6 · 存档格式 v5 · Tauri 2 · Vite 8 · TypeScript」） |
+| 关于 `#about-dialog` | 版本信息（`app.ts` 读 `update.ts` 的 `APP_VERSION`，当前是「0.4.7 · 存档格式 v6 · Tauri 2 · Vite 8 · TypeScript」） |
 
 ### 浮层（原生 `popover`，手算定位）
 
@@ -191,6 +194,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | `#link-preview` | 悬停链接时出现，优先出现在链接右侧，右侧空间不足翻到左侧；展示目标板块的名称、标签、备注和当前时间点的全部条目；右上角图钉固定，固定后鼠标离开不消失，并可拖动标题栏移动；`打开板块` 可单击跳转，也可拖到任意分屏打开 |
 | `#tag-picker` | 右键正文「插入标签」后出现：选 `临时` 或 `待更新`；点外部、`Esc`、滚动、resize、重绘时关闭 |
 | `#pending-jump` | 当前板块有「待更新」标签但不在视窗内时出现；在上方显示 `待更新 ↑`，在下方显示 `待更新 ↓`，点击滚动到标签并闪一下 |
+| `#calendar-resume` | 从待删除时间列表跳到某个时间点后出现；显示 `待删除时间 i/N：时间`，提供上一个/下一个、返回历法设置、放弃调整；`calendarSuspended` 为真时保留 `calendarDraft`，跳转本身走 `timeline.goToExact()` |
 
 所有浮层宽度是常量（168 / 206 / 260 / 286 / 300px），一律 clamp 到窗口内，下方放不下就翻到上方。两个标签浮层都保存/恢复列表滚动位置（搜索时归零）。板块浮窗宽度 360px、高度不超过窗口；默认放在链接右侧，放不下翻左侧；固定后拖动标题栏可以移动，位置 clamp 在窗口内。引用板块弹窗是 `<dialog>`，宽度自适应但不超过窗口。
 
@@ -216,7 +220,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 组件 | 说明 |
 | --- | --- |
-| `.timeline__bar` | 回到最新 / **可点击的当前时间点（打开时间跳转）** / 「历史快照」徽标 / 缩放 −＋ / 适配 |
+| `.timeline__bar` | 「设置」按钮（与时间标签同款浅蓝描边/深蓝底） / `<< < > >>` 关键帧导航 / **可点击的当前时间点（打开时间轮盘）** / 「历史快照」徽标 / 缩放 −＋ / 适配；整个时间轴可右键打开 `#timeline-context-menu` |
 | 时间轴本体 | 见 [`ui/README.md`](ui/README.md)；显示坐标由 `displayIndex` / `stampFromDisplayIndex` 经省略区间压缩，折叠处有 `.timeline__break`「⋯」标记 |
 
 ## 关键时序与常量

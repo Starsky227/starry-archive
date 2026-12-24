@@ -1,20 +1,20 @@
 /**
- * 自定义历法的数学。
+ * 通用自定义历法的数学。
  *
- * 模型固定为「顶层（年/纪元）→ 月 → 日（可选）」，但每一层都可以是数字范围或文字列表，
- * 并能为指定值覆盖下一层规则。顶层数字的有限范围是循环相位；实际年份仍然按绝对年份增长。
- * 例如 [1][年]-[4][年] 表示每年相位 1..4，2026 对应相位 2，2028 对应相位 4。
+ * 历法是一棵可以任意加深的树：每个节点有「单位名 + 取值方式 + 可选的下一层 + 特殊值覆盖」。
+ * 顶层数字的有限范围是循环相位（实际年份仍然按绝对年份增长）；低层数字有限范围是每个上级值下
+ * 的有限枚举；文字列表有限；未写上限的数字表示无限。
  *
- * 这里也负责把时间点映射成从「开始时间的第一个叶子」起算的叶子坐标。时间轴只关心坐标，
- * 归档内容（Revision.stamp / 草稿 / 标签时间）永远保存语义时间点，不会被历法调整改写。
+ * 这里只做语义时间点（Stamp）与叶子坐标的换算、格式化、校验和周期推进；
+ * 时间轴真正显示时再由 time.ts 把叶子坐标压缩成显示坐标。
  */
 
 import type {
   ArchiveTimeConfig,
+  CalendarLevelSpec,
   CustomCalendarSpec,
   Stamp,
   TimeValueSpec,
-  YearPatternSpec,
 } from "./types.ts";
 
 export const INFINITE = Number.POSITIVE_INFINITY;
@@ -27,19 +27,6 @@ function roundInt(value: number, fallback = 1): number {
   return Number.isFinite(value) ? Math.round(value) : fallback;
 }
 
-export function customDepthOf(spec: CustomCalendarSpec): 2 | 3 {
-  return spec.defaultPattern.days ? 3 : 2;
-}
-
-export function topIsText(spec: CustomCalendarSpec): boolean {
-  return spec.years.kind === "text";
-}
-
-export function topIsCycle(spec: CustomCalendarSpec): boolean {
-  return spec.years.kind === "number" && spec.years.max !== null;
-}
-
-/** 公元前开启时，显示年份跳 0：-1 → 1；用连续年份序数参与周期/距离计算。 */
 export function yearOrdinal(year: number, bce: boolean): number {
   return bce && year < 0 ? year + 1 : year;
 }
@@ -55,107 +42,169 @@ export function incrementYear(year: number, bce: boolean): number {
 
 function validYear(year: number, bce: boolean): number {
   const rounded = roundInt(year, 1);
-  if (bce) {
-    if (rounded === 0) return 1;
-    return rounded;
-  }
+  if (bce) return rounded === 0 ? 1 : rounded;
   return Math.max(1, rounded);
 }
 
-function monthCount(months: TimeValueSpec): number {
-  if (months.kind === "text") return months.values.length;
-  return months.max === null ? INFINITE : months.max - months.min + 1;
+function valueCount(values: TimeValueSpec): number {
+  if (values.kind === "text") return values.values.length;
+  return values.max === null ? INFINITE : values.max - values.min + 1;
 }
 
-function dayCount(days: TimeValueSpec | undefined): number {
-  if (!days) return 1;
-  if (days.kind === "text") return days.values.length;
-  return days.max === null ? INFINITE : days.max - days.min + 1;
+function firstValue(values: TimeValueSpec): number {
+  return values.kind === "text" ? 1 : values.min;
 }
 
-function firstMonth(months: TimeValueSpec): number {
-  return months.kind === "text" ? 1 : months.min;
+function lastValue(values: TimeValueSpec): number | null {
+  if (values.kind === "text") return values.values.length;
+  return values.max;
 }
 
-function firstDay(days: TimeValueSpec): number {
-  return days.kind === "text" ? 1 : days.min;
+function valueAt(values: TimeValueSpec, index: number): number {
+  return values.kind === "text" ? index + 1 : values.min + index;
 }
 
-function monthValueAt(months: TimeValueSpec, index: number): number {
-  if (months.kind === "text") return index + 1;
-  return months.min + index;
+function valueIndexOf(values: TimeValueSpec, value: number): number {
+  return values.kind === "text" ? value - 1 : value - values.min;
 }
 
-function monthIndex(months: TimeValueSpec, value: number): number {
-  return months.kind === "text" ? value - 1 : value - months.min;
+function clampValue(values: TimeValueSpec, raw: number, isRoot: boolean, bce: boolean): number {
+  const rounded = roundInt(raw, firstValue(values));
+  if (isRoot) {
+    if (values.kind === "text") {
+      return Math.min(values.values.length, Math.max(1, rounded));
+    }
+    return validYear(rounded, bce);
+  }
+  if (values.kind === "text") {
+    return Math.min(values.values.length, Math.max(1, rounded));
+  }
+  let value = Math.max(values.min, rounded);
+  if (values.max !== null) value = Math.min(values.max, value);
+  return value;
 }
 
-function dayValueAt(days: TimeValueSpec, index: number): number {
-  if (days.kind === "text") return index + 1;
-  return days.min + index;
+function valueIsValid(
+  values: TimeValueSpec,
+  value: number,
+  isRoot: boolean,
+  bce: boolean,
+): boolean {
+  if (!Number.isInteger(value)) return false;
+  if (isRoot && values.kind === "number") {
+    if (!bce) return value >= 1;
+    return value !== 0;
+  }
+  if (values.kind === "text") return value >= 1 && value <= values.values.length;
+  return value >= values.min && (values.max === null || value <= values.max);
 }
 
-function dayIndex(days: TimeValueSpec, value: number): number {
-  return days.kind === "text" ? value - 1 : value - days.min;
+export function nodeDepthOf(node: CalendarLevelSpec): number {
+  return 1 + (node.child ? nodeDepthOf(node.child) : 0);
 }
 
-function monthDaysSpec(pattern: YearPatternSpec, monthValue: number): TimeValueSpec | undefined {
-  if (!pattern.days) return undefined;
-  return (
-    pattern.specialDays?.find((entry) => entry.values.includes(monthValue))?.days ?? pattern.days
-  );
+export function customDepthOf(spec: CustomCalendarSpec): number {
+  return nodeDepthOf(spec.root);
 }
 
-function patternLeafCount(pattern: YearPatternSpec): number {
-  const count = monthCount(pattern.months);
-  if (!pattern.days) return count;
+export function topIsText(spec: CustomCalendarSpec): boolean {
+  return spec.root.values.kind === "text";
+}
+
+export function topIsCycle(spec: CustomCalendarSpec): boolean {
+  const values = spec.root.values;
+  return values.kind === "number" && values.max !== null;
+}
+
+function cycleLength(values: TimeValueSpec): number {
+  if (values.kind !== "number" || values.max === null) return 0;
+  return values.max - values.min + 1;
+}
+
+/** 数字顶层有限范围时，把绝对年份换算成循环相位。 */
+export function cyclePhaseForYear(
+  spec: CustomCalendarSpec,
+  year: number,
+  bce: boolean,
+): number {
+  const values = spec.root.values;
+  const length = cycleLength(values);
+  if (values.kind !== "number" || length === 0) return year;
+  return values.min + mod(yearOrdinal(year, bce) - values.min, length);
+}
+
+/** 当前节点用来匹配 specials 的键。顶层数字有限范围用相位，其余用实际值/索引。 */
+function specialMatchKey(
+  spec: CustomCalendarSpec,
+  value: number,
+  depth: number,
+  bce: boolean,
+): number {
+  if (depth !== 0) return value;
+  const values = spec.root.values;
+  if (values.kind === "number" && values.max !== null) {
+    return cyclePhaseForYear(spec, value, bce);
+  }
+  return value;
+}
+
+function childNodeFor(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  value: number,
+  depth: number,
+  bce: boolean,
+): CalendarLevelSpec | undefined {
+  const key = specialMatchKey(spec, value, depth, bce);
+  const special = node.specials?.find((entry) => entry.values.includes(key));
+  return special?.child ?? node.child;
+}
+
+/**
+ * 一个节点完整遍历一次产生的叶子数。
+ * 顶层数字无限/循环由上层另外处理；这里给低层递归和“是否有无限下级”判断使用。
+ */
+function leafCountOfNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  depth: number,
+  bce: boolean,
+): number {
+  const count = valueCount(node.values);
   if (!Number.isFinite(count)) return INFINITE;
-
+  if (!node.child) return count;
   let total = 0;
-  for (let i = 0; i < count; i += 1) {
-    const monthValue = monthValueAt(pattern.months, i);
-    const days = monthDaysSpec(pattern, monthValue);
-    const dayTotal = dayCount(days);
-    if (!Number.isFinite(dayTotal)) return INFINITE;
-    total += dayTotal;
+  for (let index = 0; index < count; index += 1) {
+    const value = valueAt(node.values, index);
+    const child = childNodeFor(spec, node, value, depth, bce);
+    if (!child) {
+      total += 1;
+      continue;
+    }
+    const leaves = leafCountOfNode(spec, child, depth + 1, bce);
+    if (!Number.isFinite(leaves)) return INFINITE;
+    total += leaves;
   }
   return total;
 }
 
-/** 数字顶层有限范围时，把年份换算成循环相位。 */
-export function cyclePhaseForYear(spec: CustomCalendarSpec, year: number, bce: boolean): number {
-  const years = spec.years;
-  if (years.kind !== "number" || years.max === null) return year;
-  const length = years.max - years.min + 1;
-  return years.min + mod(yearOrdinal(year, bce) - years.min, length);
-}
-
-function patternForCyclePhase(spec: CustomCalendarSpec, phase: number): YearPatternSpec {
-  return spec.specialYears?.find((entry) => entry.values.includes(phase))?.pattern ?? spec.defaultPattern;
-}
-
-export function patternForTopValue(
+function leafCountForValue(
   spec: CustomCalendarSpec,
-  topValue: number,
+  node: CalendarLevelSpec,
+  value: number,
+  depth: number,
   bce: boolean,
-): YearPatternSpec {
-  if (spec.years.kind === "text") {
-    return (
-      spec.specialYears?.find((entry) => entry.values.includes(topValue))?.pattern ??
-      spec.defaultPattern
-    );
-  }
-  if (spec.years.max !== null) {
-    return patternForCyclePhase(spec, cyclePhaseForYear(spec, topValue, bce));
-  }
-  return (
-    spec.specialYears?.find((entry) => entry.values.includes(topValue))?.pattern ??
-    spec.defaultPattern
-  );
+): number {
+  const child = childNodeFor(spec, node, value, depth, bce);
+  if (!child) return 1;
+  return leafCountOfNode(spec, child, depth + 1, bce);
 }
 
-export function customStartTop(spec: CustomCalendarSpec, time: ArchiveTimeConfig | undefined): number {
-  if (spec.years.kind === "text") return 1;
+export function customStartTop(
+  spec: CustomCalendarSpec,
+  time: ArchiveTimeConfig | undefined,
+): number {
+  if (spec.root.values.kind === "text") return 1;
   return validYear(time?.start ?? 1, Boolean(time?.bce));
 }
 
@@ -164,55 +213,16 @@ export function customEndTop(
   spec: CustomCalendarSpec,
   time: ArchiveTimeConfig | undefined,
 ): number | null {
-  if (spec.years.kind === "text") {
-    const total = spec.years.values.length;
-    // 有限文字顶层一般固定；如果某个顶层值下面出现无限下级，结束就只能是无限。
-    let infinite = false;
+  if (spec.root.values.kind === "text") {
+    const total = spec.root.values.values.length;
     for (let index = 1; index <= total; index += 1) {
-      if (!Number.isFinite(patternLeafCount(patternForTopValue(spec, index, false)))) {
-        infinite = true;
-        break;
-      }
+      if (!Number.isFinite(leafCountForValue(spec, spec.root, index, 0, false))) return null;
     }
-    return infinite ? null : total;
+    return total;
   }
   return time?.end ?? null;
 }
 
-function patternLeafCountForTopValue(
-  spec: CustomCalendarSpec,
-  topValue: number,
-  bce: boolean,
-): number {
-  return patternLeafCount(patternForTopValue(spec, topValue, bce));
-}
-
-function patternForTop(spec: CustomCalendarSpec, topValue: number, bce: boolean): YearPatternSpec {
-  return patternForTopValue(spec, topValue, bce);
-}
-
-/** 一年里某个时间点的叶子偏移。调用前应保证月/日在合法范围内。 */
-function leafOffsetInYear(spec: CustomCalendarSpec, stamp: Stamp, year: number, bce: boolean): number {
-  const pattern = patternForTopValue(spec, year, bce);
-  const month = roundInt(stamp[1] ?? 1);
-  const monthPos = monthIndex(pattern.months, month);
-  if (!pattern.days) return Math.max(0, monthPos);
-
-  let offset = 0;
-  const limit = Math.max(0, monthPos);
-  for (let i = 0; i < limit; i += 1) {
-    const priorMonth = monthValueAt(pattern.months, i);
-    const days = monthDaysSpec(pattern, priorMonth);
-    const count = dayCount(days);
-    if (!Number.isFinite(count)) return INFINITE;
-    offset += count;
-  }
-  const days = monthDaysSpec(pattern, month);
-  const day = roundInt(stamp[2] ?? 1);
-  return offset + Math.max(0, dayIndex(days ?? { kind: "number", min: 1, max: 1, label: "" }, day));
-}
-
-/** 某一顶层值之前（从开始顶层算起）有多少叶子；在开始之前返回负数。 */
 function topLeafStart(
   spec: CustomCalendarSpec,
   topValue: number,
@@ -220,94 +230,87 @@ function topLeafStart(
   bce: boolean,
 ): number {
   const start = customStartTop(spec, time);
-  if (spec.years.kind === "text") {
+  if (spec.root.values.kind === "text") {
     let total = 0;
     if (topValue >= start) {
-      for (let i = start; i < topValue; i += 1) total += patternLeafCountForTopValue(spec, i, bce);
+      for (let index = start; index < topValue; index += 1) {
+        const count = leafCountForValue(spec, spec.root, index, 0, bce);
+        if (!Number.isFinite(count)) return INFINITE;
+        total += count;
+      }
       return total;
     }
-    for (let i = topValue; i < start; i += 1) {
-      const count = patternLeafCountForTopValue(spec, i, bce);
+    for (let index = topValue; index < start; index += 1) {
+      const count = leafCountForValue(spec, spec.root, index, 0, bce);
       if (!Number.isFinite(count)) return -INFINITE;
       total -= count;
     }
     return total;
   }
-
   if (topValue >= start) return countYearLeaves(spec, start, topValue, bce);
   return -countYearLeaves(spec, topValue, start, bce);
 }
 
-/**
- * 数字顶层 [fromYear, toYear) 的叶子总数。顶层数字有限范围按循环相位累加。
- * 这个函数用于从开始年向后数；开始年之前不要调用（用负数反向处理）。
- */
+/** 数字顶层 [fromYear, toYear) 的叶子总数。 */
 function countYearLeaves(
   spec: CustomCalendarSpec,
   fromYear: number,
   toYear: number,
   bce: boolean,
 ): number {
+  const values = spec.root.values;
+  if (values.kind !== "number") return 0;
   if (toYear <= fromYear) return 0;
-  const years = spec.years;
-  if (years.kind !== "number") return 0;
+  const fromOrdinal = yearOrdinal(fromYear, bce);
+  const toOrdinal = yearOrdinal(toYear, bce);
+  const yearCount = toOrdinal - fromOrdinal;
+  if (yearCount <= 0) return 0;
 
-  if (years.max === null) {
-    const fromOrdinal = yearOrdinal(fromYear, bce);
-    const toOrdinal = yearOrdinal(toYear, bce);
-    const yearsCount = toOrdinal - fromOrdinal;
-    if (yearsCount <= 0) return 0;
-    const base = patternLeafCount(spec.defaultPattern);
-    let total = base * yearsCount;
-    for (const entry of spec.specialYears ?? []) {
-      for (const value of entry.values) {
-        const specialYear = roundInt(value);
-        const ordinal = yearOrdinal(specialYear, bce);
-        if (ordinal < fromOrdinal || ordinal >= toOrdinal) continue;
-        const specialCount = patternLeafCount(entry.pattern);
-        if (!Number.isFinite(specialCount) || !Number.isFinite(base)) return INFINITE;
-        total += specialCount - base;
-      }
+  if (values.max === null) {
+    const base = spec.root.child ? leafCountOfNode(spec, spec.root.child, 1, bce) : 1;
+    if (!Number.isFinite(base)) return INFINITE;
+    let total = base * yearCount;
+    const specialKeys = new Set<number>();
+    for (const entry of spec.root.specials ?? []) {
+      for (const value of entry.values) specialKeys.add(value);
+    }
+    for (const value of specialKeys) {
+      const ordinal = yearOrdinal(value, bce);
+      if (ordinal < fromOrdinal || ordinal >= toOrdinal) continue;
+      const count = leafCountForValue(spec, spec.root, value, 0, bce);
+      if (!Number.isFinite(count)) return INFINITE;
+      total += count - base;
     }
     return total;
   }
 
-  const phaseLength = years.max - years.min + 1;
-  const phaseCounts: number[] = [];
+  const length = values.max - values.min + 1;
+  const countsByResidue: number[] = [];
   let cycleTotal = 0;
-  for (let phase = years.min; phase <= years.max; phase += 1) {
-    const count = patternLeafCount(patternForCyclePhase(spec, phase));
-    phaseCounts.push(count);
+  for (let phase = values.min; phase <= values.max; phase += 1) {
+    const count = leafCountForValue(spec, spec.root, phase, 0, bce);
     if (!Number.isFinite(count)) return INFINITE;
+    countsByResidue.push(count);
     cycleTotal += count;
   }
   const prefix: number[] = [0];
-  for (const count of phaseCounts) prefix.push(prefix[prefix.length - 1] + count);
+  for (const count of countsByResidue) prefix.push(prefix[prefix.length - 1] + count);
 
-  const fromOrdinal = yearOrdinal(fromYear, bce);
-  const toOrdinal = yearOrdinal(toYear, bce);
-  const count = toOrdinal - fromOrdinal;
-  if (count <= 0) return 0;
-  const startResidue = mod(fromOrdinal - years.min, phaseLength);
-  const fullCycles = Math.floor(count / phaseLength);
-  const remainder = count % phaseLength;
+  const startResidue = mod(fromOrdinal - values.min, length);
+  const fullCycles = Math.floor(yearCount / length);
+  const remainder = yearCount % length;
   let total = fullCycles * cycleTotal;
   if (remainder > 0) {
     const end = startResidue + remainder;
-    if (end <= phaseLength) {
+    if (end <= length) {
       total += prefix[end] - prefix[startResidue];
     } else {
-      total += prefix[phaseLength] - prefix[startResidue] + prefix[end - phaseLength];
+      total += prefix[length] - prefix[startResidue] + prefix[end - length];
     }
   }
   return total;
 }
 
-function topLeafCount(spec: CustomCalendarSpec, topValue: number, bce: boolean): number {
-  return patternLeafCountForTopValue(spec, topValue, bce);
-}
-
-/** 顶层值的叶子范围 [start, end)。 */
 export function customTopLeafRange(
   spec: CustomCalendarSpec,
   topValue: number,
@@ -315,7 +318,7 @@ export function customTopLeafRange(
 ): { start: number; end: number } {
   const bce = Boolean(time?.bce);
   const start = topLeafStart(spec, topValue, time, bce);
-  return { start, end: start + topLeafCount(spec, topValue, bce) };
+  return { start, end: start + leafCountForValue(spec, spec.root, topValue, 0, bce) };
 }
 
 export function customMaxLeafIndex(
@@ -332,23 +335,69 @@ export function customMinLeafIndex(): number {
   return 0;
 }
 
+function leafOffsetInNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  stamp: Stamp,
+  depth: number,
+  bce: boolean,
+): number {
+  const target = clampValue(node.values, roundInt(stamp[depth] ?? firstValue(node.values)), false, bce);
+  const count = valueCount(node.values);
+  if (!Number.isFinite(count)) {
+    // 目标值本身是合法且有限的；只数它前面有限个值即可。
+  }
+  let offset = 0;
+  const endIndex = valueIndexOf(node.values, target);
+  for (let index = 0; index < endIndex; index += 1) {
+    const value = valueAt(node.values, index);
+    const leaves = leafCountForValue(spec, node, value, depth, bce);
+    if (!Number.isFinite(leaves)) return INFINITE;
+    offset += leaves;
+  }
+  const child = childNodeFor(spec, node, target, depth, bce);
+  if (!child) return offset;
+  return offset + leafOffsetInNode(spec, child, stamp, depth + 1, bce);
+}
+
+function leafOffsetForTopValue(
+  spec: CustomCalendarSpec,
+  topValue: number,
+  stamp: Stamp,
+  bce: boolean,
+): number {
+  const child = childNodeFor(spec, spec.root, topValue, 0, bce);
+  if (!child) return 0;
+  return leafOffsetInNode(spec, child, stamp, 1, bce);
+}
+
 export function customLeafIndex(
   stamp: Stamp,
   spec: CustomCalendarSpec,
   time: ArchiveTimeConfig | undefined,
 ): number {
   const bce = Boolean(time?.bce);
-  const topValue = normalizeTopValue(spec, stamp[0], bce);
-  const start = topLeafStart(spec, topValue, time, bce);
-  return start + leafOffsetInYear(spec, stamp, topValue, bce);
+  const normalized = normalizeCustomStamp(stamp, spec, time);
+  const topValue = normalized[0] ?? customStartTop(spec, time);
+  return (
+    topLeafStart(spec, topValue, time, bce) +
+    leafOffsetForTopValue(spec, topValue, normalized, bce)
+  );
 }
 
-function normalizeTopValue(spec: CustomCalendarSpec, raw: number, bce: boolean): number {
-  if (spec.years.kind === "text") {
-    const count = spec.years.values.length;
-    return Math.min(count, Math.max(1, roundInt(raw)));
-  }
-  return validYear(raw, bce);
+function normalizeAtNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  raw: Stamp,
+  depth: number,
+  isRoot: boolean,
+  bce: boolean,
+  out: Stamp,
+): void {
+  const value = clampValue(node.values, raw[depth] ?? firstValue(node.values), isRoot, bce);
+  out.push(value);
+  const child = childNodeFor(spec, node, value, depth, bce);
+  if (child) normalizeAtNode(spec, child, raw, depth + 1, false, bce, out);
 }
 
 export function normalizeCustomStamp(
@@ -356,105 +405,111 @@ export function normalizeCustomStamp(
   spec: CustomCalendarSpec,
   time: ArchiveTimeConfig | undefined,
 ): Stamp {
-  const bce = Boolean(time?.bce);
-  const topValue = normalizeTopValue(spec, stamp[0], bce);
-  const pattern = patternForTopValue(spec, topValue, bce);
-  const months = pattern.months;
-  const rawMonth = roundInt(stamp[1] ?? firstMonth(months));
-  let month: number;
-  if (months.kind === "text") {
-    month = Math.min(months.values.length, Math.max(1, rawMonth));
-  } else {
-    month = Math.max(months.min, rawMonth);
-    if (months.max !== null) month = Math.min(months.max, month);
-  }
-
-  if (!pattern.days) return [topValue, month];
-
-  const days = monthDaysSpec(pattern, month) ?? pattern.days;
-  const rawDay = roundInt(stamp[2] ?? firstDay(days));
-  let day: number;
-  if (days.kind === "text") {
-    day = Math.min(days.values.length, Math.max(1, rawDay));
-  } else {
-    day = Math.max(days.min, rawDay);
-    if (days.max !== null) day = Math.min(days.max, day);
-  }
-  return [topValue, month, day];
+  const out: Stamp = [];
+  normalizeAtNode(spec, spec.root, stamp, 0, true, Boolean(time?.bce), out);
+  return out;
 }
-
-const DAY_FALLBACK: TimeValueSpec = { kind: "number", min: 1, max: null, label: "" };
-const MONTH_FALLBACK: TimeValueSpec = { kind: "number", min: 1, max: null, label: "" };
 
 export function customStampIsValid(
   stamp: Stamp,
   spec: CustomCalendarSpec,
   time: ArchiveTimeConfig | undefined,
 ): boolean {
-  const bce = Boolean(time?.bce);
   const depth = customDepthOf(spec);
   if (!Array.isArray(stamp) || stamp.length !== depth) return false;
-  if (spec.years.kind === "number") {
-    // 顶层数字（无论有限循环还是无限）的值都必须是整数；不能是 0（跳 0 规则）。
-    if (!Number.isFinite(stamp[0]) || !Number.isInteger(stamp[0])) return false;
-    if (!bce && stamp[0] < 1) return false;
-    if (bce && stamp[0] === 0) return false;
-  }
-  if (spec.years.kind === "text") {
-    if (!Number.isInteger(stamp[0]) || stamp[0] < 1 || stamp[0] > spec.years.values.length) return false;
-  }
-  const topValue = normalizeTopValue(spec, stamp[0], bce);
-  const pattern = patternForTopValue(spec, topValue, bce);
-  const months = pattern.months;
-  const month = stamp[1];
-  if (!Number.isInteger(month)) return false;
-  if (months.kind === "text") {
-    if (month < 1 || month > months.values.length) return false;
-  } else {
-    if (month < months.min || (months.max !== null && month > months.max)) return false;
-  }
-  if (depth === 3) {
-    if (!Number.isInteger(stamp[2])) return false;
-    const days = monthDaysSpec(pattern, month) ?? pattern.days;
-    if (!days) return false;
-    if (days.kind === "text") {
-      if (stamp[2] < 1 || stamp[2] > days.values.length) return false;
-    } else if (stamp[2] < days.min || (days.max !== null && stamp[2] > days.max)) {
-      return false;
+  const bce = Boolean(time?.bce);
+  let node: CalendarLevelSpec | undefined = spec.root;
+  for (let index = 0; index < depth; index += 1) {
+    if (!node) return false;
+    const isRoot = index === 0;
+    const raw = stamp[index];
+    if (typeof raw !== "number" || !valueIsValid(node.values, raw, isRoot, bce)) return false;
+    if (index + 1 < depth) {
+      node = childNodeFor(spec, node, raw, index, bce);
+      if (!node) return false;
+    } else {
+      if (childNodeFor(spec, node, raw, index, bce)) return false;
     }
   }
   return true;
 }
 
-/** 叶子坐标 → 时间点（相对开始时间）。超出范围时夹到最近合法值。 */
+function stampFromNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  offset: number,
+  depth: number,
+  bce: boolean,
+  out: Stamp,
+): void {
+  const values = node.values;
+  let chosen = firstValue(values);
+  let remaining = Math.max(0, offset);
+  if (values.kind === "text") {
+    for (let index = 0; index < values.values.length; index += 1) {
+      const value = index + 1;
+      const leaves = leafCountForValue(spec, node, value, depth, bce);
+      if (remaining < leaves || !Number.isFinite(leaves) || index === values.values.length - 1) {
+        chosen = value;
+        break;
+      }
+      remaining -= leaves;
+    }
+  } else {
+    let value = values.min;
+    for (;;) {
+      const leaves = leafCountForValue(spec, node, value, depth, bce);
+      if (remaining < leaves || !Number.isFinite(leaves) || (values.max !== null && value >= values.max)) {
+        chosen = value;
+        break;
+      }
+      remaining -= leaves;
+      value += 1;
+    }
+  }
+  out.push(chosen);
+  const child = childNodeFor(spec, node, chosen, depth, bce);
+  if (child) stampFromNode(spec, child, remaining, depth + 1, bce, out);
+}
+
+function stampFromTopValue(
+  spec: CustomCalendarSpec,
+  topValue: number,
+  offset: number,
+  bce: boolean,
+): Stamp {
+  const out: Stamp = [topValue];
+  const child = childNodeFor(spec, spec.root, topValue, 0, bce);
+  if (child) stampFromNode(spec, child, offset, 1, bce, out);
+  return out;
+}
+
 export function customStampFromLeafIndex(
   index: number,
   spec: CustomCalendarSpec,
   time: ArchiveTimeConfig | undefined,
 ): Stamp {
   const bce = Boolean(time?.bce);
-  const depth = customDepthOf(spec);
   const max = customMaxLeafIndex(spec, time);
   let target = Math.max(0, Math.floor(Number.isFinite(index) ? index : 0));
   if (max !== null) target = Math.min(max, target);
 
-  if (spec.years.kind === "text") {
-    const access = spec.years;
+  if (spec.root.values.kind === "text") {
     let cursor = 0;
-    for (let i = 1; i <= access.values.length; i += 1) {
-      const count = patternLeafCountForTopValue(spec, i, bce);
-      if (target < cursor + count || i === access.values.length && !Number.isFinite(count)) {
-        return stampWithinPattern(spec, i, target - cursor, bce, depth);
+    const total = spec.root.values.values.length;
+    for (let top = 1; top <= total; top += 1) {
+      const count = leafCountForValue(spec, spec.root, top, 0, bce);
+      if (target < cursor + count || top === total || !Number.isFinite(count)) {
+        return stampFromTopValue(spec, top, target - cursor, bce);
       }
       if (!Number.isFinite(count)) break;
       cursor += count;
     }
-    return stampWithinPattern(spec, Math.max(1, access.values.length), 0, bce, depth);
+    return stampFromTopValue(spec, total, 0, bce);
   }
 
   const start = customStartTop(spec, time);
   const startOrdinal = yearOrdinal(start, bce);
-  // 每个顶层至少有一个叶子，所以目标一定在 start 之后第 target+1 个顶层之内。
   let low = startOrdinal;
   let high = startOrdinal + Math.max(1, target + 1);
   while (low < high) {
@@ -465,69 +520,34 @@ export function customStampFromLeafIndex(
   }
   const year = yearFromOrdinal(low, bce);
   const before = countYearLeaves(spec, start, year, bce);
-  return stampWithinPattern(spec, year, target - before, bce, depth);
+  return stampFromTopValue(spec, year, target - before, bce);
 }
 
-function stampWithinPattern(
-  spec: CustomCalendarSpec,
-  topValue: number,
-  offset: number,
+function valueText(
+  node: CalendarLevelSpec,
+  value: number,
+  isRoot: boolean,
   bce: boolean,
-  depth: 2 | 3,
-): Stamp {
-  const pattern = patternForTop(spec, topValue, bce);
-  const months = pattern.months;
-  if (!pattern.days) {
-    const count = monthCount(months);
-    const index = Number.isFinite(count) ? Math.min(Math.max(0, offset), count - 1) : Math.max(0, offset);
-    return [topValue, monthValueAt(months, index)];
-  }
-
-  let remaining = Math.max(0, offset);
-  const monthsCount = monthCount(months);
-  let foundMonth = firstMonth(months);
-  let foundDays: TimeValueSpec | undefined;
-  const loopCount = Number.isFinite(monthsCount) ? monthsCount : remaining + 1;
-  for (let i = 0; i < loopCount; i += 1) {
-    const monthValue = monthValueAt(months, i);
-    const days = monthDaysSpec(pattern, monthValue);
-    const count = dayCount(days);
-    if (remaining < count || !Number.isFinite(count)) {
-      foundMonth = monthValue;
-      foundDays = days;
-      break;
-    }
-    remaining -= count;
-    foundMonth = monthValue;
-    foundDays = days;
-  }
-  const days = foundDays ?? DAY_FALLBACK;
-  const dayCountValue = dayCount(days);
-  const dayOffset = Number.isFinite(dayCountValue)
-    ? Math.min(remaining, Math.max(0, dayCountValue - 1))
-    : remaining;
-  return depth === 3 ? [topValue, foundMonth, dayValueAt(days, dayOffset)] : [topValue, foundMonth];
+): string {
+  if (node.values.kind === "text") return node.values.values[value - 1] ?? `?${value}`;
+  if (isRoot && bce && value < 0) return `公元前${-value}${node.label}`;
+  return `${value}${node.label}`;
 }
 
-function valueText(spec: CustomCalendarSpec, level: "top" | "month" | "day", value: number, bce: boolean): string {
-  if (level === "top") {
-    if (spec.years.kind === "text") return spec.years.values[value - 1] ?? `?${value}`;
-    if (bce && value < 0) return `公元前${-value}${spec.years.label}`;
-    return `${value}${spec.years.label}`;
+function nodesForStamp(
+  spec: CustomCalendarSpec,
+  stamp: Stamp,
+  bce: boolean,
+): CalendarLevelSpec[] {
+  const nodes: CalendarLevelSpec[] = [];
+  let node: CalendarLevelSpec | undefined = spec.root;
+  for (let depth = 0; depth < stamp.length && node; depth += 1) {
+    nodes.push(node);
+    const value = stamp[depth];
+    if (typeof value !== "number") break;
+    node = childNodeFor(spec, node, value, depth, bce);
   }
-  if (level === "month") {
-    const months = spec.defaultPattern.months;
-    // 当前月对应的规则可能因年份不同；显示只需要值本身 + 默认标签。
-    if (months.kind === "text") {
-      const labelText = months.values[value - 1];
-      if (labelText !== undefined) return labelText;
-      return `?${value}`;
-    }
-    return `${value}${months.label}`;
-  }
-  const days = spec.defaultPattern.days ?? MONTH_FALLBACK;
-  if (days.kind === "text") return days.values[value - 1] ?? `?${value}`;
-  return `${value}${days.label}`;
+  return nodes;
 }
 
 export function customFormatStamp(
@@ -537,62 +557,22 @@ export function customFormatStamp(
   separator = "",
 ): string {
   const bce = Boolean(time?.bce);
-  const depth = customDepthOf(spec);
-  const parts = [valueText(spec, "top", stamp[0] ?? 1, bce)];
-  if (stamp[1] !== undefined) parts.push(customMonthText(spec, stamp, stamp[1], bce));
-  if (depth === 3 && stamp[2] !== undefined) parts.push(customDayText(spec, stamp, stamp[2], bce));
-  return parts.join(separator);
+  const nodes = nodesForStamp(spec, stamp, bce);
+  return nodes
+    .map((node, index) => valueText(node, stamp[index] ?? firstValue(node.values), index === 0, bce))
+    .join(separator);
 }
 
-function customMonthText(spec: CustomCalendarSpec, stamp: Stamp, month: number, bce: boolean): string {
-  const topValue = normalizeTopValue(spec, stamp[0] ?? 1, bce);
-  const pattern = patternForTop(spec, topValue, bce);
-  const months = pattern.months;
-  if (months.kind === "text") return months.values[month - 1] ?? `?${month}`;
-  return `${month}${months.label}`;
-}
-
-function customDayText(spec: CustomCalendarSpec, stamp: Stamp, day: number, bce: boolean): string {
-  const topValue = normalizeTopValue(spec, stamp[0] ?? 1, bce);
-  const pattern = patternForTop(spec, topValue, bce);
-  const month = stamp[1] ?? 1;
-  const days = monthDaysSpec(pattern, month) ?? pattern.days;
-  if (!days) return `${day}`;
-  if (days.kind === "text") return days.values[day - 1] ?? `?${day}`;
-  return `${day}${days.label}`;
-}
-
-/** 当前层的一个值文本（用于时间轴刻度）。 */
-export function customLevelValueText(
-  spec: CustomCalendarSpec,
-  level: number,
-  value: number,
-  bce: boolean,
-): string {
-  if (level === 0) return valueText(spec, "top", value, bce);
-  if (level === 1) {
-    const months = spec.defaultPattern.months;
-    if (months.kind === "text") return months.values[value - 1] ?? `?${value}`;
-    return `${value}${months.label}`;
-  }
-  const days = spec.defaultPattern.days;
-  if (!days) return `${value}`;
-  if (days.kind === "text") return days.values[value - 1] ?? `?${value}`;
-  return `${value}${days.label}`;
-}
-
-export function customMajorLabel(
+function levelValueText(
   spec: CustomCalendarSpec,
   stamp: Stamp,
   bce: boolean,
   dim: number,
 ): string {
-  const top = customLevelValueText(spec, 0, stamp[0] ?? 1, bce);
-  if (dim <= 0) return top;
-  const month = customLevelValueText(spec, 1, stamp[1] ?? 1, bce);
-  if (dim === 1) return `${top}${month}`;
-  const day = customLevelValueText(spec, 2, stamp[2] ?? 1, bce);
-  return `${month}${day}`;
+  const nodes = nodesForStamp(spec, stamp, bce);
+  const node = nodes[dim];
+  if (!node) return "";
+  return valueText(node, stamp[dim] ?? firstValue(node.values), dim === 0, bce);
 }
 
 export function customShortLabel(
@@ -601,15 +581,111 @@ export function customShortLabel(
   bce: boolean,
   dim: number,
 ): string {
-  return customLevelValueText(spec, dim, stamp[dim] ?? 1, bce);
+  return levelValueText(spec, stamp, bce, dim);
 }
 
-function firstStampInYear(spec: CustomCalendarSpec, topValue: number, bce: boolean): Stamp {
-  const pattern = patternForTop(spec, topValue, bce);
-  const month = firstMonth(pattern.months);
-  if (!pattern.days) return [topValue, month];
-  const days = monthDaysSpec(pattern, month) ?? pattern.days;
-  return [topValue, month, firstDay(days)];
+export function customMajorLabel(
+  spec: CustomCalendarSpec,
+  stamp: Stamp,
+  bce: boolean,
+  dim: number,
+): string {
+  if (dim <= 0) return levelValueText(spec, stamp, bce, 0);
+  return `${levelValueText(spec, stamp, bce, dim - 1)}${levelValueText(spec, stamp, bce, dim)}`;
+}
+
+function firstStampInNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  depth: number,
+  bce: boolean,
+  out: Stamp,
+): void {
+  const value = firstValue(node.values);
+  out.push(value);
+  const child = childNodeFor(spec, node, value, depth, bce);
+  if (child) firstStampInNode(spec, child, depth + 1, bce, out);
+}
+
+function lastStampInNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  depth: number,
+  bce: boolean,
+  out: Stamp,
+): boolean {
+  const value = lastValue(node.values);
+  if (value === null) return false;
+  out.push(value);
+  const child = childNodeFor(spec, node, value, depth, bce);
+  if (!child) return true;
+  return lastStampInNode(spec, child, depth + 1, bce, out);
+}
+
+/** 迁移 v5 顶层隐藏区间时用：某个顶层值下最早的完整时间点。 */
+export function customTopFirstStamp(
+  spec: CustomCalendarSpec,
+  topValue: number,
+  time: ArchiveTimeConfig | undefined,
+): Stamp {
+  const bce = Boolean(time?.bce);
+  const out: Stamp = [topValue];
+  const child = childNodeFor(spec, spec.root, topValue, 0, bce);
+  if (child) firstStampInNode(spec, child, 1, bce, out);
+  return out;
+}
+
+/** 迁移 v5 顶层隐藏区间时用：某个顶层值下最晚的完整时间点；该分支无限时返回 null。 */
+export function customTopLastStamp(
+  spec: CustomCalendarSpec,
+  topValue: number,
+  time: ArchiveTimeConfig | undefined,
+): Stamp | null {
+  const bce = Boolean(time?.bce);
+  const out: Stamp = [topValue];
+  const child = childNodeFor(spec, spec.root, topValue, 0, bce);
+  if (!child) return out;
+  if (!lastStampInNode(spec, child, 1, bce, out)) return null;
+  return out;
+}
+
+function stampFromNodePath(
+  spec: CustomCalendarSpec,
+  stamp: Stamp,
+  keepThroughDim: number,
+  bce: boolean,
+): Stamp {
+  const out: Stamp = [];
+  let node: CalendarLevelSpec | undefined = spec.root;
+  let depth = 0;
+  while (node) {
+    let value: number;
+    if (depth <= keepThroughDim && typeof stamp[depth] === "number") {
+      value = clampValue(node.values, stamp[depth]!, depth === 0, bce);
+    } else {
+      value = firstValue(node.values);
+    }
+    out.push(value);
+    if (!node.child) break;
+    node = childNodeFor(spec, node, value, depth, bce);
+    depth += 1;
+  }
+  return out;
+}
+
+function fillFirstBelow(
+  spec: CustomCalendarSpec,
+  stamp: Stamp,
+  startDepth: number,
+  bce: boolean,
+): void {
+  let node: CalendarLevelSpec | undefined = spec.root;
+  for (let depth = 0; node; depth += 1) {
+    if (depth >= startDepth) stamp[depth] = firstValue(node.values);
+    const value = stamp[depth] ?? firstValue(node.values);
+    if (!node.child) break;
+    node = childNodeFor(spec, node, value, depth, bce);
+  }
 }
 
 export function customPeriodStart(
@@ -620,14 +696,8 @@ export function customPeriodStart(
 ): Stamp {
   const bce = Boolean(time?.bce);
   const normalized = normalizeCustomStamp(stamp, spec, time);
-  if (dim === 0) return firstStampInYear(spec, normalized[0], bce);
-  if (dim === 1) {
-    const pattern = patternForTop(spec, normalized[0], bce);
-    if (!pattern.days) return normalized;
-    const days = monthDaysSpec(pattern, normalized[1]) ?? pattern.days;
-    return [normalized[0], normalized[1], firstDay(days)];
-  }
-  return normalized;
+  if (dim < 0 || dim >= customDepthOf(spec)) return normalized;
+  return stampFromNodePath(spec, normalized, dim, bce);
 }
 
 export function customNextPeriod(
@@ -639,77 +709,64 @@ export function customNextPeriod(
   const bce = Boolean(time?.bce);
   const depth = customDepthOf(spec);
   const normalized = normalizeCustomStamp(stamp, spec, time);
-  const top = normalized[0];
-  const month = normalized[1] ?? 1;
+  if (dim < 0 || dim >= depth) return normalized;
 
-  const advanceTop = (): Stamp | null => {
-    if (spec.years.kind === "text") {
-      if (top >= spec.years.values.length) return null;
-      return firstStampInYear(spec, top + 1, bce);
+  const working = [...normalized];
+  for (let target = dim; target >= 0; target -= 1) {
+    const nodes = nodesForStamp(spec, working, bce);
+    const node = nodes[target];
+    if (!node) break;
+    if (target === 0) {
+      if (spec.root.values.kind === "text") {
+        const current = working[0] ?? 1;
+        if (current >= spec.root.values.values.length) return normalized;
+        working[0] = current + 1;
+        fillFirstBelow(spec, working, 1, bce);
+        return working;
+      }
+      working[0] = incrementYear(working[0] ?? 1, bce);
+      fillFirstBelow(spec, working, 1, bce);
+      return working;
     }
-    return firstStampInYear(spec, incrementYear(top, bce), bce);
-  };
 
-  const advanceMonth = (): Stamp | null => {
-    const pattern = patternForTop(spec, top, bce);
-    const months = pattern.months;
-    if (months.kind === "text") {
-      if (month >= months.values.length) return advanceTop();
-      return firstStampInMonth(pattern, top, month + 1);
+    const current = working[target] ?? firstValue(node.values);
+    let next: number | null = null;
+    if (node.values.kind === "text") {
+      if (current < node.values.values.length) next = current + 1;
+    } else {
+      if (node.values.max === null || current < node.values.max) next = current + 1;
     }
-    const next = month + 1;
-    if (months.max !== null && next > months.max) return advanceTop();
-    return firstStampInMonth(pattern, top, next);
-  };
-
-  if (dim === 0) return advanceTop() ?? normalized;
-  if (dim === 1) return advanceMonth() ?? normalized;
-  if (depth !== 3) return normalized;
-
-  const pattern = patternForTop(spec, top, bce);
-  const days = monthDaysSpec(pattern, month) ?? pattern.days;
-  if (!days) return normalized;
-  const day = normalized[2] ?? firstDay(days);
-  const nextDay = day + 1;
-  const canNextDay =
-    days.kind === "text"
-      ? nextDay <= days.values.length
-      : days.max === null || nextDay <= days.max;
-  if (canNextDay) return [top, month, nextDay];
-  return advanceMonth() ?? normalized;
+    if (next !== null) {
+      working[target] = next;
+      fillFirstBelow(spec, working, target + 1, bce);
+      return working;
+    }
+    working[target] = firstValue(node.values);
+  }
+  return normalized;
 }
 
-function firstStampInMonth(
-  pattern: YearPatternSpec,
-  topValue: number,
-  month: number,
-): Stamp {
-  if (!pattern.days) return [topValue, month];
-  const days = monthDaysSpec(pattern, month) ?? pattern.days;
-  return [topValue, month, firstDay(days)];
+function defaultNodeAtDepth(spec: CustomCalendarSpec, depth: number): CalendarLevelSpec | null {
+  let node: CalendarLevelSpec | undefined = spec.root;
+  for (let index = 0; index < depth && node; index += 1) node = node.child;
+  return node ?? null;
 }
 
 export function customNominalStep(spec: CustomCalendarSpec, dim: number): number {
-  if (dim === 0) {
-    const count = patternLeafCount(spec.defaultPattern);
-    return Number.isFinite(count) ? Math.max(1, count) : 1;
+  const node = defaultNodeAtDepth(spec, dim);
+  if (!node) return 1;
+  const count = valueCount(node.values);
+  const sampleCount = Number.isFinite(count) ? Math.min(count, 64) : 16;
+  if (sampleCount <= 0) return 1;
+  let total = 0;
+  let samples = 0;
+  for (let index = 0; index < sampleCount; index += 1) {
+    const value = valueAt(node.values, index);
+    const leaves = leafCountForValue(spec, node, value, dim, false);
+    if (Number.isFinite(leaves)) total += leaves;
+    samples += 1;
   }
-  if (dim === 1) {
-    if (!spec.defaultPattern.days) return 1;
-    let total = 0;
-    let months = 0;
-    const count = monthCount(spec.defaultPattern.months);
-    const limit = Number.isFinite(count) ? count : 1;
-    for (let i = 0; i < limit; i += 1) {
-      const monthValue = monthValueAt(spec.defaultPattern.months, i);
-      const days = monthDaysSpec(spec.defaultPattern, monthValue);
-      const dayTotal = dayCount(days);
-      if (Number.isFinite(dayTotal)) total += dayTotal;
-      months += 1;
-    }
-    return months > 0 ? Math.max(1, total / months) : 1;
-  }
-  return 1;
+  return samples > 0 ? Math.max(1, total / samples) : 1;
 }
 
 export function customHiddenIntervals(
@@ -719,21 +776,146 @@ export function customHiddenIntervals(
   if (!time?.hidden || time.hidden.length === 0) return [];
   const result: { from: number; to: number }[] = [];
   for (const range of time.hidden) {
-    const rawFrom = topRounded(range.from);
-    const rawTo = topRounded(range.to);
-    if (!Number.isFinite(rawFrom) || !Number.isFinite(rawTo)) continue;
-    const from = Math.min(rawFrom, rawTo);
-    const to = Math.max(rawFrom, rawTo);
-    const fromRange = customTopLeafRange(spec, from, time);
-    const toRange = customTopLeafRange(spec, to, time);
-    if (!Number.isFinite(fromRange.start) || !Number.isFinite(toRange.end)) continue;
-    result.push({ from: fromRange.start, to: toRange.end });
+    const from = customLeafIndex(range.from, spec, time);
+    const to = customLeafIndex(range.to, spec, time) + 1;
+    if (Number.isFinite(from) && Number.isFinite(to) && to > from) result.push({ from, to });
   }
   return result.sort((a, b) => a.from - b.from);
 }
 
-function topRounded(value: number): number {
-  return Number.isFinite(value) ? Math.round(value) : NaN;
+function validateValues(
+  node: CalendarLevelSpec,
+  label: string,
+  errors: string[],
+): void {
+  if (!node.label.trim()) errors.push(`${label}需要一个单位名`);
+  const values = node.values;
+  if (values.kind === "number") {
+    if (!Number.isFinite(values.min) || !Number.isInteger(values.min) || values.min < 1) {
+      errors.push(`${label}的最小值至少为 1`);
+    }
+    if (values.max !== null) {
+      if (!Number.isFinite(values.max) || !Number.isInteger(values.max)) {
+        errors.push(`${label}的最大值必须是整数`);
+      } else if (values.max < values.min) {
+        errors.push(`${label}的最大值必须不小于最小值`);
+      }
+    }
+  } else {
+    if (values.values.length === 0) errors.push(`${label}至少需要一个文字值`);
+    if (new Set(values.values).size !== values.values.length) {
+      errors.push(`${label}的文字值不能重复`);
+    }
+    if (values.values.some((value) => value.trim().length === 0)) {
+      errors.push(`${label}的文字值不能为空`);
+    }
+  }
+}
+
+function specialValueValidForNode(
+  node: CalendarLevelSpec,
+  value: number,
+  isRoot: boolean,
+  bce: boolean,
+): boolean {
+  if (!Number.isInteger(value)) return false;
+  if (isRoot && node.values.kind === "number") {
+    if (node.values.max !== null) {
+      return value >= node.values.min && value <= node.values.max;
+    }
+    if (!bce) return value >= 1;
+    return value !== 0;
+  }
+  if (node.values.kind === "text") return value >= 1 && value <= node.values.values.length;
+  return value >= node.values.min && (node.values.max === null || value <= node.values.max);
+}
+
+function validateNode(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  depth: number,
+  isRoot: boolean,
+  bce: boolean,
+  errors: string[],
+): void {
+  const label = `第${depth + 1}层「${node.label || "未命名"}」`;
+  validateValues(node, label, errors);
+
+  if (!node.child && node.specials && node.specials.length > 0) {
+    errors.push(`${label}没有子层，不能添加特殊规则`);
+  }
+  if (node.values.kind === "number" && node.values.max === null && !isRoot && node.child) {
+    errors.push(`${label}的范围无限时不能再有子层`);
+  }
+
+  const expectedDepth = node.child ? nodeDepthOf(node.child) : null;
+  const seen = new Set<number>();
+  for (const special of node.specials ?? []) {
+    if (special.values.length === 0) errors.push(`${label}的特殊值至少需要一个`);
+    for (const value of special.values) {
+      if (!specialValueValidForNode(node, value, isRoot, bce)) {
+        errors.push(`${label}的特殊值 ${value} 不在取值范围内`);
+      }
+      if (seen.has(value)) errors.push(`${label}的特殊值 ${value} 重复了`);
+      seen.add(value);
+    }
+    if (special.child) {
+      if (expectedDepth !== null && nodeDepthOf(special.child) !== expectedDepth) {
+        errors.push(`${label}的特殊规则层级深度与默认规则不一致`);
+      }
+      validateNode(spec, special.child, depth + 1, false, bce, errors);
+    } else {
+      errors.push(`${label}的特殊规则缺少下一层`);
+    }
+  }
+  if (node.child) validateNode(spec, node.child, depth + 1, false, bce, errors);
+}
+
+function validateInfinitePlacement(
+  spec: CustomCalendarSpec,
+  node: CalendarLevelSpec,
+  depth: number,
+  isRoot: boolean,
+  errors: string[],
+): void {
+  const finiteValues = node.values.kind === "text" || node.values.max !== null;
+  if (isRoot && node.values.kind === "number") {
+    if (node.child) {
+      if (!Number.isFinite(leafCountOfNode(spec, node.child, depth + 1, false))) {
+        errors.push("数字顶层的下级不能无限（否则后面的年份永远到不了）");
+      }
+    }
+    for (const special of node.specials ?? []) {
+      if (!Number.isFinite(leafCountOfNode(spec, special.child, depth + 1, false))) {
+        errors.push("数字顶层的特殊规则下级不能无限");
+      }
+    }
+  } else if (finiteValues && node.child) {
+    const count = valueCount(node.values);
+    const last = valueAt(node.values, count - 1);
+    for (let index = 0; index < count; index += 1) {
+      const value = valueAt(node.values, index);
+      const leaves = leafCountForValue(spec, node, value, depth, false);
+      if (!Number.isFinite(leaves) && value !== last) {
+        errors.push(`${node.label}只有最后一个值可以使用无限下级`);
+      }
+    }
+  }
+
+  if (node.child) validateInfinitePlacement(spec, node.child, depth + 1, false, errors);
+  for (const special of node.specials ?? []) {
+    validateInfinitePlacement(spec, special.child, depth + 1, false, errors);
+  }
+}
+
+function compareStampVectors(a: Stamp, b: Stamp): number {
+  const length = Math.max(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    const left = a[index] ?? 0;
+    const right = b[index] ?? 0;
+    if (left !== right) return left - right;
+  }
+  return 0;
 }
 
 /** 给历法窗口做实时校验；返回中文错误列表。 */
@@ -743,177 +925,152 @@ export function validateCustomCalendar(
 ): string[] {
   const errors: string[] = [];
   const bce = Boolean(time?.bce);
-  const top = spec.years;
-  const depth = customDepthOf(spec);
+  const root = spec.root;
 
-  if (top.kind === "number") {
-    if (!top.label.trim()) errors.push("顶层数字需要一个单位名");
-    if (!Number.isFinite(top.min) || top.min < 1) errors.push("顶层数字的最小值至少为 1");
-    if (top.max !== null && (!Number.isFinite(top.max) || top.max < top.min)) {
-      errors.push("顶层数字的最大值必须不小于最小值");
-    }
-    if (top.max !== null && !Number.isFinite(top.max - top.min + 1)) {
-      errors.push("顶层循环范围太大");
-    }
-  } else if (top.values.length === 0) {
-    errors.push("顶层文字列表至少需要一个值");
-  }
-  if (top.kind === "text" && new Set(top.values).size !== top.values.length) {
-    errors.push("顶层文字值不能重复");
-  }
+  validateNode(spec, root, 0, true, bce, errors);
+  validateInfinitePlacement(spec, root, 0, true, errors);
 
-  const expectedDays = Boolean(spec.defaultPattern.days);
-  const validatePattern = (pattern: YearPatternSpec, label: string): void => {
-    if (Boolean(pattern.days) !== expectedDays) errors.push(`${label}的层级深度与默认规则不一致`);
-    const months = pattern.months;
-    if (months.kind === "number") {
-      if (!months.label.trim()) errors.push(`${label}的月份需要一个单位名`);
-      if (!Number.isFinite(months.min) || months.min < 1) errors.push(`${label}的月份最小值至少为 1`);
-      if (months.max !== null && (!Number.isFinite(months.max) || months.max < months.min)) {
-        errors.push(`${label}的月份最大值必须不小于最小值`);
-      }
-    } else {
-      if (months.values.length === 0) errors.push(`${label}的月份列表至少需要一个值`);
-      if (new Set(months.values).size !== months.values.length) errors.push(`${label}的月份文字不能重复`);
-    }
-
-    if (pattern.days) {
-      if (depth !== 3) errors.push(`${label}的日层结构与默认规则不一致`);
-      if (months.kind === "number" && months.max === null) {
-        errors.push(`${label}：有日层时月份范围不能无限`);
-      }
-      if (pattern.days.kind === "number") {
-        if (!pattern.days.label.trim()) errors.push(`${label}的日期需要一个单位名`);
-        if (!Number.isFinite(pattern.days.min) || pattern.days.min < 1) {
-          errors.push(`${label}的日期最小值至少为 1`);
-        }
-        if (pattern.days.max === null) errors.push(`${label}的日范围不能无限`);
-        else if (!Number.isFinite(pattern.days.max) || pattern.days.max < pattern.days.min) {
-          errors.push(`${label}的日期最大值必须不小于最小值`);
-        }
-      } else {
-        if (pattern.days.values.length === 0) errors.push(`${label}的日期文字列表至少需要一个值`);
-        if (new Set(pattern.days.values).size !== pattern.days.values.length) {
-          errors.push(`${label}的日期文字不能重复`);
-        }
-      }
-      for (const special of pattern.specialDays ?? []) {
-        if (special.days.kind === "number") {
-          if (!special.days.label.trim()) errors.push(`${label}的特殊月日需要一个单位名`);
-          if (!Number.isFinite(special.days.min) || special.days.min < 1) {
-            errors.push(`${label}的特殊月日最小值至少为 1`);
-          }
-          if (special.days.max !== null && !Number.isFinite(special.days.max)) {
-            errors.push(`${label}的特殊月日最大值不合法`);
-          }
-        } else {
-          if (special.days.values.length === 0) errors.push(`${label}的特殊月日列表不能为空`);
-        }
-        for (const value of special.values) {
-          if (months.kind === "text") {
-            if (!Number.isInteger(value) || value < 1 || value > months.values.length) {
-              errors.push(`${label}的特殊月份 ${value} 不在月份列表里`);
-            }
-          } else if (
-            !Number.isInteger(value) ||
-            value < months.min ||
-            (months.max !== null && value > months.max)
-          ) {
-            errors.push(`${label}的特殊月份 ${value} 不在月份范围内`);
-          }
-        }
-        if (special.days.kind === "number" && special.days.max === null) {
-          errors.push(`${label}的特殊月日范围不能无限`);
-        }
-      }
-    }
-    if (months.kind === "number" && months.max === null && pattern.days) {
-      errors.push(`${label}不能同时有无限月份和日层`);
-    }
-  };
-
-  validatePattern(spec.defaultPattern, "默认年份规则");
-  for (const entry of spec.specialYears ?? []) {
-    if (entry.values.length === 0) errors.push("特殊年份至少需要一个值");
-    for (const value of entry.values) {
-      if (!Number.isInteger(value)) errors.push("特殊年份必须是整数");
-      if (top.kind === "text") {
-        if (value < 1 || value > top.values.length) errors.push(`特殊年份 ${value} 不在顶层列表里`);
-      } else if (top.max !== null && (value < top.min || value > top.max)) {
-        errors.push(`特殊相位 ${value} 不在循环相位范围内`);
-      }
-    }
-    validatePattern(entry.pattern, "特殊年份规则");
-  }
-
-  if (top.kind === "number") {
+  if (root.values.kind === "number") {
     const start = validYear(time?.start ?? 1, bce);
-    if (!bce && (start <= 0 || (time?.start !== undefined && time?.start !== null && time.start < 1))) {
-      errors.push("未开启公元前时，开始时间不能早于 1 年");
-    }
-    if (bce && start === 0) errors.push("开启公元前后没有 0 年");
+    if (!bce && start < 1) errors.push("未开启公元前时，开始时间不能早于 1 年");
+    if (bce && time?.start === 0) errors.push("开启公元前后没有 0 年");
     if (time?.start !== undefined && time?.start !== null && !Number.isFinite(time.start)) {
       errors.push("开始时间必须是整数");
     }
     if (time?.end !== undefined && time?.end !== null && !Number.isFinite(time.end)) {
       errors.push("结束时间必须是整数");
     }
+    if (time?.start === 0 || time?.end === 0) errors.push("开启公元前后没有 0 年");
+    if (!bce && time?.start !== undefined && time?.start !== null && time.start < 1) {
+      errors.push("未开启公元前时，开始时间不能早于 1 年");
+    }
+    if (!bce && time?.end !== undefined && time?.end !== null && time.end < 1) {
+      errors.push("未开启公元前时，结束时间不能早于 1 年");
+    }
     if (
-      time?.end !== undefined &&
-      time?.end !== null &&
       time?.start !== undefined &&
       time?.start !== null &&
+      time?.end !== undefined &&
+      time?.end !== null &&
       yearOrdinal(time.end, bce) < yearOrdinal(time.start, bce)
     ) {
       errors.push("结束时间不能早于开始时间");
     }
-    if (time?.start === 0 || time?.end === 0) errors.push("开启公元前后没有 0 年");
-    if (!bce && time?.end !== undefined && time?.end !== null && time.end < 1) {
-      errors.push("未开启公元前时，结束时间不能早于 1 年");
-    }
-    if (bce && time?.end === 0) errors.push("开启公元前后没有 0 年");
+  }
 
-    const patterns = [spec.defaultPattern, ...(spec.specialYears ?? []).map((entry) => entry.pattern)];
-    for (const pattern of patterns) {
-      if (!Number.isFinite(patternLeafCount(pattern))) {
-        errors.push("数字顶层的下级不能无限（否则后面的年份永远到不了）");
-        break;
-      }
-    }
-  } else {
-    for (let index = 1; index <= top.values.length; index += 1) {
-      const count = patternLeafCountForTopValue(spec, index, false);
-      if (!Number.isFinite(count) && index !== top.values.length) {
-        errors.push("文字顶层只有最后一个顶层值下面可以使用无限范围，否则后面的值永远到不了");
-        break;
+  for (const range of time?.hidden ?? []) {
+    if (!customStampIsValid(range.from, spec, time)) errors.push("省略区间的开始不是合法时间");
+    if (!customStampIsValid(range.to, spec, time)) errors.push("省略区间的结束不是合法时间");
+    if (customStampIsValid(range.from, spec, time) && customStampIsValid(range.to, spec, time)) {
+      if (compareStampVectors(range.from, range.to) > 0) {
+        errors.push("省略区间的开始不能晚于结束");
       }
     }
   }
 
-  return errors;
+  return [...new Set(errors)];
 }
 
-/** 自定义历法要显示的文字单位（主要用于旧代码/兼容展示）。 */
 export function customUnits(spec: CustomCalendarSpec): { label: string; max: number | null }[] {
-  const top = spec.years;
-  const months = spec.defaultPattern.months;
-  const days = spec.defaultPattern.days;
-  const units: { label: string; max: number | null }[] = [
-    { label: top.kind === "text" ? "" : top.label, max: top.kind === "text" ? top.values.length : top.max },
-  ];
-  units.push({
-    label: months.kind === "text" ? "" : months.label,
-    max: months.kind === "text" ? months.values.length : months.max,
-  });
-  if (days) units.push({ label: days.kind === "text" ? "" : days.label, max: days.kind === "text" ? days.values.length : days.max });
+  const units: { label: string; max: number | null }[] = [];
+  let node: CalendarLevelSpec | undefined = spec.root;
+  while (node) {
+    units.push({
+      label: node.label,
+      max: node.values.kind === "text" ? node.values.values.length : node.values.max,
+    });
+    node = node.child;
+  }
   return units;
 }
 
-/** 顶层数字允许的起止值；用于界面与校验。 */
 export function customTopValueHint(spec: CustomCalendarSpec): string {
-  if (spec.years.kind === "text") return "文字顶层不循环，起点/终点由列表首尾固定";
-  if (spec.years.max === null) return "顶层数字为绝对年份，可无限增长";
-  return `循环相位 ${spec.years.min}..${spec.years.max}，实际年份按绝对年份显示；特殊年份填写相位`;
+  const values = spec.root.values;
+  if (values.kind === "text") return "文字顶层不循环，起点/终点由列表首尾固定";
+  if (values.max === null) return "顶层数字为绝对年份，可无限增长";
+  return `循环相位 ${values.min}..${values.max}，实际年份按绝对年份显示；特殊年份填写相位`;
 }
 
-export { patternLeafCount, monthDaysSpec, validYear };
+/**
+ * 解析自定义历法的输入。支持单位名/文字值/分隔符，以及“只填上层、下层补第一个值”。
+ * 由 time.ts 的 parseStampInput 在 custom 模式下调用。
+ */
+export function parseCustomStampInput(
+  input: string,
+  spec: CustomCalendarSpec,
+  time: ArchiveTimeConfig | undefined,
+): Stamp | null {
+  let text = input.normalize("NFKC").trim();
+  if (!text) return null;
+  const bce = Boolean(time?.bce);
+  let bcePrefix = false;
+  if (text.startsWith("公元前")) {
+    if (!bce) return null;
+    bcePrefix = true;
+    text = text.slice("公元前".length).trim();
+  }
+
+  const root = spec.root;
+  const topNumeric = root.values.kind === "number";
+  if (bcePrefix && !topNumeric) return null;
+
+  let pos = 0;
+  const skipSeparators = (): void => {
+    while (pos < text.length && /[\s\-/.,，、:：]/.test(text[pos] ?? "")) pos += 1;
+  };
+  const stamp: Stamp = [];
+  let node = root;
+  let depth = 0;
+
+  while (node) {
+    if (depth > 0) skipSeparators();
+    let value: number;
+
+    if (pos >= text.length) {
+      if (depth === 0) return null;
+      value = firstValue(node.values);
+    } else if (node.values.kind === "number") {
+      const rest = text.slice(pos);
+      const match = rest.match(depth === 0 ? /^-?\d+/ : /^\d+/);
+      if (!match) return null;
+      value = Number.parseInt(match[0], 10);
+      if (depth === 0 && bcePrefix) value = -Math.abs(value);
+      pos += match[0].length;
+      if (node.label && text.startsWith(node.label, pos)) pos += node.label.length;
+      if (depth === 0) {
+        if (value === 0) return null;
+        if (!bce && value < 1) return null;
+        if (bce && value === 0) return null;
+      }
+    } else {
+      const matches = node.values.values
+        .map((label, index) => ({ label, index }))
+        .filter((item) => item.label.length > 0 && text.startsWith(item.label, pos))
+        .sort((a, b) => b.label.length - a.label.length);
+      if (matches.length > 0) {
+        const chosen = matches[0]!;
+        value = chosen.index + 1;
+        pos += chosen.label.length;
+      } else {
+        const numeric = text.slice(pos).match(/^\d+/);
+        if (!numeric) return null;
+        const parsed = Number.parseInt(numeric[0], 10);
+        if (parsed < 1 || parsed > node.values.values.length) return null;
+        value = parsed;
+        pos += numeric[0].length;
+      }
+    }
+
+    stamp.push(value);
+    if (!node.child) {
+      skipSeparators();
+      if (pos < text.length) return null;
+      break;
+    }
+    node = childNodeFor(spec, node, value, depth, bce) ?? node.child;
+    depth += 1;
+  }
+
+  if (!node) return null;
+  return normalizeCustomStamp(stamp, spec, time);
+}

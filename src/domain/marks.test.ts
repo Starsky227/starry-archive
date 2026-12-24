@@ -69,23 +69,6 @@ test("链接和格式重叠时按边界拆开，链接属性跟着走", () => {
   );
 });
 
-test("spansEqual 比较链接目标", () => {
-  assert.equal(
-    spansEqual(
-      [{ start: 0, end: 2, sectionId: "sec-a" }],
-      [{ start: 0, end: 2, sectionId: "sec-b" }],
-    ),
-    false,
-  );
-  assert.equal(
-    spansEqual(
-      [{ start: 0, end: 2, sectionId: "sec-a" }],
-      [{ start: 0, end: 2, sectionId: "sec-a" }],
-    ),
-    true,
-  );
-});
-
 test("临时标签是零长度标记，会拆开它所在的格式片段", () => {
   assert.deepEqual(
     normalizeSpans(4, [
@@ -144,7 +127,21 @@ test("行内图片位置保留，并切开同一段格式", () => {
   );
 });
 
-test("spansEqual 比较标签与标签时间点", () => {
+test("spansEqual 比较链接、标签时间点、区间格式与空值", () => {
+  assert.equal(
+    spansEqual(
+      [{ start: 0, end: 2, sectionId: "sec-a" }],
+      [{ start: 0, end: 2, sectionId: "sec-b" }],
+    ),
+    false,
+  );
+  assert.equal(
+    spansEqual(
+      [{ start: 0, end: 2, sectionId: "sec-a" }],
+      [{ start: 0, end: 2, sectionId: "sec-a" }],
+    ),
+    true,
+  );
   assert.equal(
     spansEqual(
       [{ start: 1, end: 1, tag: "temporary", tagAt: [2020, 1, 1] }],
@@ -159,9 +156,6 @@ test("spansEqual 比较标签与标签时间点", () => {
     ),
     true,
   );
-});
-
-test("spansEqual 比较区间与全部格式", () => {
   assert.equal(
     spansEqual(
       [{ start: 0, end: 2, bold: true }],

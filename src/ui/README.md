@@ -38,7 +38,8 @@ new Timeline(
 | `new Timeline(els, doc, onCursor)` | 绑定事件并请求首帧 |
 | `setDocument(doc)` | 文档变化时更新；坐标轴（进制/开始结束/省略区间/历法）变了就按时间点重新换算显示坐标，避免视野跳动 |
 | `reset(doc, cursor, maxPx?)` | 打开档案时调用：缩放适配关键帧、视野对准游标；`maxPx` 可限制适配后的最大刻度宽度（冻结时间小窗用 90px） |
-| `goTo(stamp)` | 把某个时间点移到正中（关键帧点击、回到最新） |
+| `goTo(stamp)` | 把某个时间点移到正中（关键帧点击、时间轴关键帧导航）；受关键帧附近的可平移范围限制 |
+| `goToExact(stamp)` | 跳转用：只按轴线的 min/max 限制视野，不受关键帧/拖动范围限制；时间轮盘跳转使用它 |
 | `step(delta)` | 在最小单位上前进/后退 N 格（键盘 ←/→） |
 | `zoom(direction)` | 1.4 倍放大 / 缩小（按钮、Ctrl +/-） |
 | `fit()` | 缩放到刚好看到全部关键帧，并把视野中心放到关键帧跨度中点 |
@@ -76,7 +77,7 @@ new Timeline(
 ## 平移、缩放与吸附
 
 - **滚轮**：只缩放时间轴，以播放头/中心为锚点，当前时间不变；`px *= exp(-deltaY * 0.0015)` 并夹到 `0.002 ~ 200`，`passive: false` 阻止页面滚动；不触发吸附。横向滚轮退化为 `deltaX`。
-- **拖动**：`pointerdown` 时 `setPointerCapture` 记录起点，`pointermove` 反向平移，`pointerup` / `pointercancel` 立即吸附。
+- **拖动**：`pointerdown` 时 `setPointerCapture` 记录起点，`pointermove` 反向平移，`pointerup` / `pointercancel` 立即吸附。没有 keyframes 且没有显式结束时间时，视野上界不设 `dataMax + pad` 限制，避免新建 YMD 档案的当天初始游标被拖回起点附近。
 - **吸附**：把 `centerIndex` 取整（即对齐到最小时间单位），再夹取一次；位置没变就不重绘。
 - **活动范围**：左边界 = `axis.displayMinIndex`（拖不进「档案之外」）；有结束时间时右边界 = `axis.displayMaxIndex`，否则为最后一个关键帧 + max(3 屏, 10) 个显示坐标；没有关键帧时右边界从 `displayMinIndex` 起算。
 - **适配**：`fitPx = 视窗宽 / 关键帧跨度 / 1.15`，关键帧少于两个时不做缩放；打开/适配默认最多 200px，`reset` 的 `maxPx` 可再封顶（冻结时间小窗传 90px），手动缩放可达 400px。

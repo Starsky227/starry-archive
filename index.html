@@ -86,13 +86,6 @@
       <header class="topbar">
         <button id="btn-back" class="btn btn--ghost" type="button">← 档案库</button>
         <h1 id="archive-title" class="topbar__title"></h1>
-        <span
-          id="archive-units"
-          class="badge badge--clickable"
-          role="button"
-          tabindex="0"
-          title="点击调整历法、开始/结束时间和省略时间段"
-        ></span>
         <div class="topbar__spacer"></div>
         <button id="btn-add-section" class="btn btn--primary" type="button" title="新建板块：空白或从 Word 导入">＋ 板块</button>
         <button id="btn-save-archive" class="btn" type="button" title="保存整个档案库">保存</button>
@@ -137,14 +130,23 @@
       <!-- 时间轴固定在窗口底部 -->
       <section class="timeline" id="timeline">
         <div class="timeline__bar">
-          <button id="btn-latest" class="btn btn--ghost" type="button" title="跳到最新的时间点">
-            回到最新
-          </button>
+          <button
+            id="archive-units"
+            class="timeline__cursor-label timeline__cursor-button timeline__calendar"
+            type="button"
+            title="打开历法设置"
+          ></button>
+          <div class="timeline__nav" role="group" aria-label="关键帧导航">
+            <button id="btn-nav-first" class="btn btn--icon timeline__nav-btn" type="button" title="回到最前（第一个关键帧）">&lt;&lt;</button>
+            <button id="btn-nav-prev" class="btn btn--icon timeline__nav-btn" type="button" title="上一个节点">&lt;</button>
+            <button id="btn-nav-next" class="btn btn--icon timeline__nav-btn" type="button" title="下一个节点">&gt;</button>
+            <button id="btn-nav-last" class="btn btn--icon timeline__nav-btn" type="button" title="到最后（最后一个关键帧）">&gt;&gt;</button>
+          </div>
           <button
             id="timeline-cursor"
             class="timeline__cursor-label timeline__cursor-button"
             type="button"
-            title="点击输入时间跳转"
+            title="点击用时间轮盘跳转"
           >—</button>
           <span id="timeline-mode" class="badge badge--warn" hidden>历史快照</span>
           <div class="timeline__spacer"></div>
@@ -164,7 +166,7 @@
     </section>
 
     <!-- ========== 新建档案 ========== -->
-    <dialog id="archive-dialog" class="dialog dialog--wide">
+    <dialog id="archive-dialog" class="dialog dialog--wide archive-dialog">
       <form id="archive-form" class="form">
         <h2 class="dialog__title">新建档案</h2>
 
@@ -173,20 +175,13 @@
           <input id="archive-name" class="input" type="text" maxlength="60" placeholder="比如：群星纪年" required />
         </label>
 
-        <div class="field">
-          <span class="field__label">时间格式（从粗到细，可自定义）</span>
-          <div id="unit-rows" class="unit-rows"></div>
-          <div class="unit-actions">
-            <button id="btn-add-unit" class="btn btn--ghost" type="button">＋ 更细一级</button>
-            <span id="unit-preview" class="muted"></span>
-          </div>
-          <div id="unit-presets" class="presets"></div>
-          <p class="muted">
-            创建后可以点击档案顶栏的时间徽标，打开历法设置：切换真实公历/自定义历法、设置开始/结束时间、省略时间段和公元前。
-          </p>
-        </div>
+        <p class="muted archive-dialog__hint">
+          新建档案默认预置一级时间单位；可以继续增删单位，或改用进阶 / 模板。
+        </p>
 
-        <div class="dialog__actions">
+        <div id="archive-calendar-slot" class="archive-calendar-slot"></div>
+
+        <div class="dialog__actions calendar-actions">
           <button id="archive-cancel" class="btn" type="button">取消</button>
           <button class="btn btn--primary" type="submit">创建档案</button>
         </div>
@@ -196,28 +191,105 @@
     <!-- ========== 历法设置 ========== -->
     <dialog id="calendar-dialog" class="dialog dialog--wide calendar-dialog">
       <form id="calendar-form" class="form">
-        <h2 class="dialog__title">历法与时间轴设置</h2>
+        <div id="calendar-editor-body">
+        <div class="calendar-sticky">
+          <h2 class="dialog__title">历法设置</h2>
 
-        <div class="calendar-section">
-          <label class="field">
-            <span class="field__label">历法类型</span>
-            <select id="calendar-mode" class="input"></select>
-          </label>
-          <label class="check-field">
-            <input id="calendar-bce" type="checkbox" />
-            <span>公元前（开启后使用跳 0，没有 0 年）</span>
-          </label>
-          <p id="calendar-mode-hint" class="muted"></p>
+          <div class="calendar-tabs" role="tablist" aria-label="历法设置分类">
+          <button
+            id="calendar-tab-basic"
+            class="calendar-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="calendar-panel-basic"
+          >
+            基础
+          </button>
+          <button
+            id="calendar-tab-advanced"
+            class="calendar-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="calendar-panel-advanced"
+          >
+            进阶
+          </button>
+          <button
+            id="calendar-tab-template"
+            class="calendar-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="calendar-panel-template"
+          >
+            模板
+          </button>
+          </div>
+
+          <div class="calendar-start-row">
+            <span class="field__label">开始时间</span>
+            <label class="calendar-number">
+              <span id="calendar-start-label">开始</span>
+              <input id="calendar-start" class="input" type="number" step="1" />
+            </label>
+            <span id="calendar-start-hint" class="muted calendar-start-hint">不填则默认从 1 开始</span>
+          </div>
         </div>
 
-        <div class="calendar-range">
-          <label class="check-field">
-            <input id="calendar-start-enabled" type="checkbox" />
-            <span>设置开始时间</span>
-          </label>
-          <label class="calendar-number">
-            <span id="calendar-start-label">开始</span>
-            <input id="calendar-start" class="input" type="number" step="1" />
+        <div
+          id="calendar-panel-basic"
+          class="calendar-panel"
+          role="tabpanel"
+          aria-labelledby="calendar-tab-basic"
+        >
+          <p class="calendar-panel__lead">
+            最基础的时间线：按固定单位上限进级，不套用现实公历或进阶自定义规则。
+          </p>
+          <div class="field">
+            <span class="field__label">时间格式（从粗到细，可自定义）</span>
+            <div id="calendar-basic-unit-rows" class="unit-rows"></div>
+            <div class="unit-actions">
+              <button id="calendar-basic-add-unit" class="btn btn--ghost" type="button">＋ 更细一级</button>
+              <span id="calendar-basic-unit-preview" class="muted"></span>
+            </div>
+          </div>
+          <p id="calendar-basic-hint" class="calendar-panel__hint muted"></p>
+        </div>
+
+        <div
+          id="calendar-panel-advanced"
+          class="calendar-panel"
+          role="tabpanel"
+          aria-labelledby="calendar-tab-advanced"
+          hidden
+        >
+          <p id="calendar-advanced-hint" class="calendar-panel__hint muted"></p>
+          <div id="calendar-custom">
+            <div class="calendar-custom-head">
+              <span class="field__label">自定义历法规则</span>
+            </div>
+            <div id="calendar-rules" class="calendar-rules"></div>
+          </div>
+        </div>
+
+        <div
+          id="calendar-panel-template"
+          class="calendar-panel"
+          role="tabpanel"
+          aria-labelledby="calendar-tab-template"
+          hidden
+        >
+          <div id="calendar-template-list" class="calendar-template-list"></div>
+          <p id="calendar-template-hint" class="calendar-panel__hint muted"></p>
+        </div>
+
+        <div id="calendar-range-section" class="calendar-range">
+          <span id="calendar-range-title" class="field__label calendar-range__title">结束时间与公元前</span>
+          <label class="check-field calendar-range__wide">
+            <input id="calendar-bce" type="checkbox" />
+            <span>公元前（开启后使用跳 0，没有 0 年）</span>
           </label>
           <label class="check-field">
             <input id="calendar-end-enabled" type="checkbox" />
@@ -227,45 +299,61 @@
             <span id="calendar-end-label">结束</span>
             <input id="calendar-end" class="input" type="number" step="1" />
           </label>
-          <span id="calendar-range-hint" class="muted"></span>
+          <span id="calendar-range-hint" class="muted calendar-range__hint"></span>
         </div>
 
-        <div id="calendar-custom">
-          <div class="calendar-custom-head">
-            <span class="field__label">自定义历法规则</span>
-            <div id="calendar-presets" class="presets"></div>
-          </div>
-          <div id="calendar-rules" class="calendar-rules"></div>
-        </div>
-
-        <div id="calendar-gregorian" class="calendar-note muted">
-          真实公历固定使用 400 年闰年规则（含世纪闰年）。需要自定义月长、大小月或文字历法，请切换到「自定义历法」。
-        </div>
-
-        <div class="calendar-section">
-          <span class="field__label">省略时间段（顶层值区间，两端都包含）</span>
-          <div id="calendar-hidden-list" class="calendar-hidden"></div>
-          <button id="calendar-add-hidden" class="btn btn--ghost" type="button">＋ 添加省略区间</button>
-          <p class="muted">省略区间里如果存在任何关键帧，将不能保存。省略只压缩时间轴显示，不删除日期。</p>
-        </div>
+        <p class="calendar-moved-hint muted">省略时间段请在时间轴上右键打开「省略时间段…」。</p>
 
         <div id="calendar-errors" class="calendar-errors"></div>
+        </div>
 
-        <div class="dialog__actions">
+        <div class="dialog__actions calendar-actions">
           <button id="calendar-cancel" class="btn" type="button">取消</button>
           <button class="btn btn--primary" type="submit">应用</button>
         </div>
       </form>
     </dialog>
 
+    <!-- ========== 历法调整删除确认 ========== -->
+    <dialog id="calendar-delete-dialog" class="dialog dialog--wide calendar-delete-dialog">
+      <form id="calendar-delete-form" class="form">
+        <h2 class="dialog__title">历法调整需要删除时间点</h2>
+        <p id="calendar-delete-text" class="dialog__text"></p>
+        <div id="calendar-delete-list" class="calendar-delete-list"></div>
+        <p id="calendar-delete-summary" class="muted"></p>
+        <div class="dialog__actions calendar-actions">
+          <button id="calendar-delete-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--danger" type="submit">确认调整并删除</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- ========== 省略时间段 ========== -->
+    <dialog id="hidden-dialog" class="dialog dialog--wide hidden-dialog">
+      <form id="hidden-form" class="form">
+        <h2 class="dialog__title">省略时间段</h2>
+        <p class="muted">
+          在时间轴上右键也可以打开这个窗口。省略只压缩时间轴显示，不删除日期。
+        </p>
+        <div class="calendar-section">
+          <span class="field__label">省略时间段（完整时间点，两端都包含）</span>
+          <div id="calendar-hidden-list" class="calendar-hidden"></div>
+          <button id="calendar-add-hidden" class="btn btn--ghost" type="button">＋ 添加省略区间</button>
+          <p class="muted">省略区间里如果存在任何关键帧，将不能保存。省略只压缩时间轴显示，不删除日期。</p>
+        </div>
+        <div id="hidden-errors" class="calendar-errors"></div>
+        <div class="dialog__actions calendar-actions">
+          <button id="hidden-cancel" class="btn" type="button">取消</button>
+          <button class="btn btn--primary" type="submit">应用</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- ========== 跳转时间 ========== -->
-    <dialog id="jump-dialog" class="dialog jump-dialog">
+    <dialog id="jump-dialog" class="dialog jump-dialog jump-dialog--wheels">
       <form id="jump-form" class="form">
         <h2 class="dialog__title">跳转到时间</h2>
-        <label class="field">
-          <span class="field__label">输入时间</span>
-          <input id="jump-input" class="input" type="text" autocomplete="off" spellcheck="false" />
-        </label>
+        <div id="jump-wheels" class="jump-wheels" role="group" aria-label="上下拖动时间轮盘"></div>
         <p id="jump-hint" class="muted"></p>
         <p id="jump-error" class="calendar-errors" hidden></p>
         <div class="dialog__actions">
@@ -377,6 +465,15 @@
 
     <!-- ========== 待更新快速跳转 ========== -->
     <button id="pending-jump" class="pending-jump" type="button" hidden>待更新 ↓</button>
+    <div id="calendar-resume" class="calendar-resume" role="status" aria-live="polite" hidden>
+      <span id="calendar-resume-text" class="calendar-resume__text"></span>
+      <span class="calendar-resume__actions">
+        <button id="calendar-resume-prev" class="btn btn--icon" type="button" title="上一个待删除时间">‹</button>
+        <button id="calendar-resume-next" class="btn btn--icon" type="button" title="下一个待删除时间">›</button>
+        <button id="calendar-resume-return" class="btn btn--primary" type="button">返回历法设置</button>
+        <button id="calendar-resume-discard" class="btn" type="button">放弃调整</button>
+      </span>
+    </div>
 
     <!-- ========== 分屏拖动预览 ========== -->
     <div id="pane-split-preview" class="pane-split-preview" hidden></div>
@@ -384,6 +481,9 @@
     <!-- ========== 右键菜单 ========== -->
     <div id="context-menu" class="context-menu" role="menu" aria-label="文本操作" hidden></div>
     <div id="section-context-menu" class="context-menu" role="menu" aria-label="板块操作" hidden></div>
+    <div id="timeline-context-menu" class="context-menu" role="menu" aria-label="时间轴操作" hidden>
+      <button id="timeline-context-hidden" type="button">省略时间段…</button>
+    </div>
     <div id="map-context-menu" class="context-menu" role="menu" aria-label="地图操作" hidden>
       <button id="map-context-place" type="button">放置板块物件…</button>
     </div>

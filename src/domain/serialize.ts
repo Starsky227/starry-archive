@@ -8,6 +8,8 @@
 import type {
   ArchiveDoc,
   ArchiveTimeConfig,
+  CalendarLevelSpec,
+  CalendarSpecialSpec,
   CustomCalendarSpec,
   Entry,
   ImageAsset,
@@ -16,15 +18,18 @@ import type {
   Section,
   SectionAvatar,
   SectionMap,
-  SpecialYearSpec,
+  Stamp,
   TextSpan,
   TimeUnit,
   TimeValueSpec,
-  YearPatternSpec,
 } from "./types.ts";
-import { defaultUnits } from "./time.ts";
+import { defaultUnits, isCalendarUnits } from "./time.ts";
 import { normalizeSpans } from "./marks.ts";
-import { validateCustomCalendar } from "./custom.ts";
+import {
+  customTopFirstStamp,
+  customTopLastStamp,
+  validateCustomCalendar,
+} from "./custom.ts";
 
 function toUnits(raw: unknown): TimeUnit[] {
   if (!Array.isArray(raw) || raw.length === 0) return defaultUnits();
@@ -67,74 +72,211 @@ function toTimeValueSpec(raw: unknown): TimeValueSpec | null {
   if (record.kind !== "number") return null;
   const min = toFiniteInt(record.min);
   const max = record.max === null || record.max === undefined ? null : toFiniteInt(record.max);
-  const label = typeof record.label === "string" ? record.label.trim() : "";
-  if (min === null || min < 1 || !label) return null;
+  if (min === null || min < 1) return null;
   if (max !== null && max < min) return null;
-  return { kind: "number", min, max, label };
+  return { kind: "number", min, max };
 }
 
-function toSpecialDayList(raw: unknown): { values: number[]; days: TimeValueSpec }[] {
+interface LegacyValue {
+  values: TimeValueSpec;
+  label: string;
+  kind: "number" | "text";
+}
+
+function toLegacyValue(raw: unknown): LegacyValue | null {
+  const values = toTimeValueSpec(raw);
+  if (!values || typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const label = typeof record.label === "string" ? record.label.trim() : "";
+  return { values, label, kind: values.kind };
+}
+
+function toIntegerArray(raw: unknown): number[] {
   if (!Array.isArray(raw)) return [];
-  const result: { values: number[]; days: TimeValueSpec }[] = [];
-  for (const item of raw) {
-    if (typeof item !== "object" || item === null) continue;
-    const record = item as Record<string, unknown>;
-    const days = toTimeValueSpec(record.days);
-    if (!days) continue;
-    const values = Array.isArray(record.values)
-      ? record.values
-          .map((value) => toFiniteInt(value))
-          .filter((value): value is number => value !== null)
-      : [];
-    if (values.length === 0) continue;
-    result.push({ values, days });
-  }
-  return result;
+  return raw
+    .map((value) => toFiniteInt(value))
+    .filter((value): value is number => value !== null);
 }
 
-function toYearPattern(raw: unknown): YearPatternSpec | null {
+function toStampArray(raw: unknown): Stamp | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const stamp: Stamp = [];
+  for (const item of raw) {
+    const value = toFiniteInt(item);
+    if (value === null) return null;
+    stamp.push(value);
+  }
+  return stamp;
+}
+
+function toCalendarLevel(raw: unknown): CalendarLevelSpec | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
-  const months = toTimeValueSpec(record.months);
-  if (!months) return null;
-  let days: TimeValueSpec | undefined;
-  if (record.days !== undefined && record.days !== null) {
-    const parsedDays = toTimeValueSpec(record.days);
-    if (!parsedDays) return null;
-    days = parsedDays;
+  const label = typeof record.label === "string" ? record.label.trim() : "";
+  const values = toTimeValueSpec(record.values);
+  if (!label || !values) return null;
+
+  let child: CalendarLevelSpec | undefined;
+  if (record.child !== undefined && record.child !== null) {
+    const parsedChild = toCalendarLevel(record.child);
+    if (!parsedChild) return null;
+    child = parsedChild;
   }
-  return {
-    months,
-    days,
-    specialDays: toSpecialDayList(record.specialDays),
+
+  const specials: CalendarSpecialSpec[] = [];
+  if (Array.isArray(record.specials)) {
+    for (const item of record.specials) {
+      if (typeof item !== "object" || item === null) continue;
+      const entry = item as Record<string, unknown>;
+      const values = toIntegerArray(entry.values);
+      const specialChild = toCalendarLevel(entry.child);
+      if (values.length === 0 || !specialChild) continue;
+      specials.push({ values, child: specialChild });
+    }
+  }
+
+  const node: CalendarLevelSpec = { label, values };
+  if (child) node.child = child;
+  if (specials.length > 0) node.specials = specials;
+  return node;
+}
+
+/** v5 及以前：年 → 月 → 日 的固定结构。 */
+function toLegacyMonthNode(raw: unknown): CalendarLevelSpec | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const months = toLegacyValue(record.months);
+  if (!months) return null;
+  const monthLabel = months.label || (months.kind === "text" ? "月" : "");
+  if (!monthLabel) return null;
+  const node: CalendarLevelSpec = { label: monthLabel, values: months.values };
+
+  if (record.days !== undefined && record.days !== null) {
+    const days = toLegacyValue(record.days);
+    if (!days) return null;
+    const dayLabel = days.label || (days.kind === "text" ? "日" : "");
+    if (!dayLabel) return null;
+    node.child = { label: dayLabel, values: days.values };
+    const specials: CalendarSpecialSpec[] = [];
+    if (Array.isArray(record.specialDays)) {
+      for (const item of record.specialDays) {
+        if (typeof item !== "object" || item === null) continue;
+        const entry = item as Record<string, unknown>;
+        const specialDays = toLegacyValue(entry.days);
+        const values = toIntegerArray(entry.values);
+        if (!specialDays || values.length === 0) continue;
+        specials.push({
+          values,
+          child: {
+            label: specialDays.label || dayLabel,
+            values: specialDays.values,
+          },
+        });
+      }
+    }
+    if (specials.length > 0) node.specials = specials;
+  }
+  return node;
+}
+
+function toLegacyCustomCalendar(raw: Record<string, unknown>): CustomCalendarSpec | null {
+  const years = toLegacyValue(raw.years);
+  if (!years) return null;
+  const defaultMonth = toLegacyMonthNode(raw.defaultPattern);
+  if (!defaultMonth) return null;
+
+  const root: CalendarLevelSpec = {
+    label: years.label || (years.kind === "text" ? "年" : ""),
+    values: years.values,
+    child: defaultMonth,
   };
+  if (!root.label) return null;
+  if (Array.isArray(raw.specialYears)) {
+    const specials: CalendarSpecialSpec[] = [];
+    for (const item of raw.specialYears) {
+      if (typeof item !== "object" || item === null) continue;
+      const entry = item as Record<string, unknown>;
+      const child = toLegacyMonthNode(entry.pattern);
+      const values = toIntegerArray(entry.values);
+      if (!child || values.length === 0) continue;
+      specials.push({ values, child });
+    }
+    if (specials.length > 0) root.specials = specials;
+  }
+  return { root };
 }
 
 function toCustomCalendar(raw: unknown): CustomCalendarSpec | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
-  const years = toTimeValueSpec(record.years);
-  const defaultPattern = toYearPattern(record.defaultPattern);
-  if (!years || !defaultPattern) return null;
-  const specialYears: SpecialYearSpec[] = [];
-  if (Array.isArray(record.specialYears)) {
-    for (const item of record.specialYears) {
-      if (typeof item !== "object" || item === null) continue;
-      const entry = item as Record<string, unknown>;
-      const values = Array.isArray(entry.values)
-        ? entry.values
-            .map((value) => toFiniteInt(value))
-            .filter((value): value is number => value !== null)
-        : [];
-      const pattern = toYearPattern(entry.pattern);
-      if (values.length === 0 || !pattern) continue;
-      specialYears.push({ values, pattern });
-    }
+  if (record.root !== undefined) {
+    const root = toCalendarLevel(record.root);
+    return root ? { root } : null;
   }
-  return { years, defaultPattern, specialYears };
+  return toLegacyCustomCalendar(record);
 }
 
-function toTimeConfig(raw: unknown): ArchiveTimeConfig | null | undefined {
+function effectiveRadixBases(
+  units: readonly TimeUnit[],
+  stamps: readonly Stamp[],
+): number[] {
+  return units.map((unit, index) => {
+    if (unit.max !== null) return Math.max(1, unit.max);
+    let observed = 1;
+    for (const stamp of stamps) {
+      const value = toFiniteInt(stamp[index]);
+      if (value !== null && value > observed) observed = value;
+    }
+    return observed + 1;
+  });
+}
+
+function legacyCalendarRange(
+  units: readonly TimeUnit[],
+  from: number,
+  to: number,
+): { from: Stamp; to: Stamp } | null {
+  if (!isCalendarUnits(units)) return null;
+  const lowerFirst: number[] = [];
+  const lowerLast: number[] = [];
+  for (let index = 1; index < units.length; index += 1) {
+    lowerFirst.push(1);
+    lowerLast.push(units[index]?.max ?? [12, 31, 24, 60, 60][index - 1] ?? 1);
+  }
+  return {
+    from: [from, ...lowerFirst],
+    to: [to, ...lowerLast],
+  };
+}
+
+function legacyRadixRange(
+  units: readonly TimeUnit[],
+  stamps: readonly Stamp[],
+  from: number,
+  to: number,
+): { from: Stamp; to: Stamp } {
+  const bases = effectiveRadixBases(units, stamps);
+  return {
+    from: [from, ...units.slice(1).map(() => 1)],
+    to: [to, ...bases.slice(1)],
+  };
+}
+
+interface HiddenSource {
+  from: Stamp;
+  to: Stamp;
+}
+
+interface LegacyHiddenSource {
+  from: number;
+  to: number;
+}
+
+function toTimeConfig(
+  raw: unknown,
+  units: readonly TimeUnit[],
+  stamps: readonly Stamp[],
+): ArchiveTimeConfig | null | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
@@ -148,31 +290,55 @@ function toTimeConfig(raw: unknown): ArchiveTimeConfig | null | undefined {
     end: record.end === null || record.end === undefined ? null : toFiniteInt(record.end),
     hidden: [],
   };
-  if (
-    record.start !== null &&
-    record.start !== undefined &&
-    time.start === null
-  ) {
-    return null;
-  }
+  if (record.start !== null && record.start !== undefined && time.start === null) return null;
   if (record.end !== null && record.end !== undefined && time.end === null) return null;
-
-  if (Array.isArray(record.hidden)) {
-    for (const item of record.hidden) {
-      if (typeof item !== "object" || item === null) continue;
-      const range = item as Record<string, unknown>;
-      const from = toFiniteInt(range.from);
-      const to = toFiniteInt(range.to);
-      if (from === null || to === null) continue;
-      time.hidden?.push({ from, to });
-    }
-  }
 
   if (mode === "custom") {
     const custom = toCustomCalendar(record.custom);
     if (!custom) return null;
     time.custom = custom;
-    if (validateCustomCalendar(custom, time).length > 0) return null;
+  }
+
+  const hiddenStamps: HiddenSource[] = [];
+  const hiddenTop: LegacyHiddenSource[] = [];
+  if (Array.isArray(record.hidden)) {
+    for (const item of record.hidden) {
+      if (typeof item !== "object" || item === null) continue;
+      const range = item as Record<string, unknown>;
+      const fromStamp = toStampArray(range.from);
+      const toStamp = toStampArray(range.to);
+      if (fromStamp && toStamp) {
+        hiddenStamps.push({ from: fromStamp, to: toStamp });
+        continue;
+      }
+      const fromTop = toFiniteInt(range.from);
+      const toTop = toFiniteInt(range.to);
+      if (fromTop !== null && toTop !== null) {
+        hiddenTop.push({ from: fromTop, to: toTop });
+      }
+    }
+  }
+
+  for (const range of hiddenStamps) time.hidden?.push(range);
+
+  for (const range of hiddenTop) {
+    const fromTop = Math.min(range.from, range.to);
+    const toTop = Math.max(range.from, range.to);
+    let converted: { from: Stamp; to: Stamp } | null = null;
+    if (mode === "custom" && time.custom) {
+      const from = customTopFirstStamp(time.custom, fromTop, time);
+      const to = customTopLastStamp(time.custom, toTop, time);
+      if (to) converted = { from, to };
+    } else if (mode === "calendar") {
+      converted = legacyCalendarRange(units, fromTop, toTop);
+    } else {
+      converted = legacyRadixRange(units, stamps, fromTop, toTop);
+    }
+    if (converted) time.hidden?.push(converted);
+  }
+
+  if (mode === "custom" && time.custom) {
+    if (validateCustomCalendar(time.custom, time).length > 0) return null;
   }
   return time;
 }
@@ -336,10 +502,12 @@ function toSections(raw: unknown): Section[] {
     const note = typeof record.note === "string" ? record.note : "";
     const noteSpans = toSpans(record.noteSpans, note);
 
+    const tags = toStringArray(record.tags);
+    if (record.kind === "map" && !tags.includes("地图")) tags.push("地图");
     const section: Section = {
       id: record.id,
       name: record.name,
-      tags: toStringArray(record.tags),
+      tags,
       note,
     };
     if (record.kind === "map") {
@@ -428,14 +596,25 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   if (typeof parsed !== "object" || parsed === null) return null;
 
   const record = parsed as Record<string, unknown>;
-  if (record.version !== 2 && record.version !== 3 && record.version !== 4 && record.version !== 5) {
+  if (
+    record.version !== 2 &&
+    record.version !== 3 &&
+    record.version !== 4 &&
+    record.version !== 5 &&
+    record.version !== 6
+  ) {
     return null;
   }
   if (typeof record.meta !== "object" || record.meta === null) return null;
 
   const meta = record.meta as Record<string, unknown>;
   if (typeof meta.id !== "string") return null;
-  const time = toTimeConfig(meta.time);
+  const units = toUnits(meta.units);
+  const entries = toEntries(record.entries);
+  const storedStamps = entries.flatMap((entry) =>
+    entry.revisions.map((revision) => revision.stamp),
+  );
+  const time = toTimeConfig(meta.time, units, storedStamps);
   if (time === null) return null;
 
   const sections = toSections(record.sections);
@@ -448,11 +627,11 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   ]);
 
   return {
-    version: 5,
+    version: 6,
     meta: {
       id: meta.id,
       name: typeof meta.name === "string" ? meta.name : "未命名档案",
-      units: toUnits(meta.units),
+      units,
       time,
       pinnedTags,
       tagPool,
@@ -460,7 +639,7 @@ export function parseArchive(raw: string): ArchiveDoc | null {
       updatedAt: typeof meta.updatedAt === "number" ? meta.updatedAt : Date.now(),
     },
     sections,
-    entries: toEntries(record.entries),
+    entries,
   };
 }
 

@@ -12,38 +12,40 @@ export interface TimeUnit {
   max: number | null;
 }
 
-/** 自定义历法里某一级的取值方式。文字值按列表索引写入 Stamp，显示时再映射回文字。 */
+/**
+ * 某一层的取值方式。文字值按列表索引写入 Stamp，显示时再映射回文字。
+ * 顶层数字有限范围是循环相位；低层数字有限范围是该上级值下的有限枚举。
+ */
 export type TimeValueSpec =
   | {
       kind: "number";
       min: number;
-      /** null = 无限；顶层数字有限时表示循环相位，低层表示正常的有界枚举。 */
+      /** null = 无限；顶层数字上限留空表示不循环、按绝对年份增长。 */
       max: number | null;
-      label: string;
     }
   | { kind: "text"; values: string[] };
 
-/** 一年（或一个纪元）下的月/日规则。 */
-export interface YearPatternSpec {
-  months: TimeValueSpec;
-  /** 有日层时，每个月的默认日范围；没有日层时月份本身就是叶子。 */
-  days?: TimeValueSpec;
-  /** 额外针对某些月份指定日范围；values 是月值（文字月份存索引）。 */
-  specialDays?: { values: number[]; days: TimeValueSpec }[];
-}
-
-/** 某些顶层值的年月规则与默认规则不同。 */
-export interface SpecialYearSpec {
-  /** 顶层数字循环时是相位值；顶层数字无限时是绝对年份；顶层文字时是索引。 */
+/** 某一层的特殊值规则：命中这些值时，下一层改用 child。 */
+export interface CalendarSpecialSpec {
+  /** 顶层数字循环时是相位值；顶层数字无限/文字时是实际值/索引；低层是实际值/索引。 */
   values: number[];
-  pattern: YearPatternSpec;
+  child: CalendarLevelSpec;
 }
 
-/** 用户可以完全自定义的历法：年/纪元 → 月 → 日，通常只有两级或三级。 */
+/**
+ * 通用历法层。层数不固定；每个节点都可以有自己的下一层，并可为指定值覆盖下一层规则。
+ * `label` 是单位名（年/月/日/季/…），用于界面、特殊规则标题、显示和省略区间。
+ */
+export interface CalendarLevelSpec {
+  label: string;
+  values: TimeValueSpec;
+  child?: CalendarLevelSpec;
+  specials?: CalendarSpecialSpec[];
+}
+
+/** 用户可以完全自定义历法。顶层是“年/纪元”，往下可以添加任意多层。 */
 export interface CustomCalendarSpec {
-  years: TimeValueSpec;
-  defaultPattern: YearPatternSpec;
-  specialYears?: SpecialYearSpec[];
+  root: CalendarLevelSpec;
 }
 
 /**
@@ -56,8 +58,8 @@ export interface ArchiveTimeConfig {
   bce?: boolean;
   start?: number | null;
   end?: number | null;
-  /** 顶层值区间的省略（两端都包含）。 */
-  hidden?: { from: number; to: number }[];
+  /** 省略区间（两端都包含，完整时间点）。显示时压缩，不删除语义日期。 */
+  hidden?: { from: Stamp; to: Stamp }[];
   custom?: CustomCalendarSpec;
 }
 
@@ -204,8 +206,8 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  /** v5 起支持档案级历法设置；v2/v3/v4 读档时自动升级。 */
-  version: 5;
+  /** v6 起支持任意层数的自定义历法；v2/v3/v4/v5 读档时自动升级。 */
+  version: 6;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];

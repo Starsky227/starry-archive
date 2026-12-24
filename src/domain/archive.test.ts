@@ -9,6 +9,7 @@ import {
   addSection,
   applyMatchedImport,
   deleteRevisionAt,
+  deleteRevisionsAtStamps,
   duplicateSection,
   findEntry,
   newArchive,
@@ -143,6 +144,18 @@ test("新建板块不传名称与备注时用默认值", () => {
   assert.equal(doc.sections[0].name, "新板块");
   assert.deepEqual(doc.sections[0].tags, []);
   assert.equal(doc.sections[0].note, "板块下不随时间线变化的内容");
+});
+
+test("地图板块默认带有 地图 标签", () => {
+  let doc = newArchive("地图档案", units);
+  doc = addSection(doc, {
+    name: "新地图",
+    tags: ["地理"],
+    kind: "map",
+    map: { background: null },
+  });
+  assert.deepEqual(doc.sections[0].tags, ["地理", "地图"]);
+  assert.ok(doc.meta.tagPool.includes("地图"));
 });
 
 test("板块默认按最后编辑时间倒序；编辑会更新这个时间", () => {
@@ -396,6 +409,21 @@ test("隐藏后可以只删除某时间点的关键帧", () => {
   assert.equal(doc.entries.length, 0);
 });
 
+test("批量删除时间点会移除对应版本与没有剩余版本的条目", () => {
+  const { doc, entry1 } = sampleDoc();
+  const withLater = saveRevision(doc, entry1, NOV3, { title: "条目1-新版", body: "" });
+
+  const next = deleteRevisionsAtStamps(withLater, [NOV1]);
+  assert.equal(next.entries.length, 1, "只有 NOV1 版本的条目应被一并移除");
+  assert.equal(next.entries[0].id, entry1);
+  assert.equal(next.entries[0].revisions.length, 1);
+  assert.deepEqual(next.entries[0].revisions[0].stamp, NOV3);
+  assert.deepEqual(keyframeStamps(next), [NOV3]);
+
+  const emptied = deleteRevisionsAtStamps(next, [NOV3]);
+  assert.equal(emptied.entries.length, 0);
+});
+
 test("Word 匹配导入：已有条目写新关键帧，不删除也不换 id", () => {
   let doc = newArchive("匹配导入", units);
   doc = addSection(doc, { name: "主线", tags: [] });
@@ -537,7 +565,7 @@ test("参考存档（环境变量 STARRY_REFERENCE_ARCHIVE）仍能读出并往�
 
   const doc = parseArchive(readFileSync(path, "utf8"));
   assert.ok(doc, `参考存档应能解析：${path}`);
-  assert.equal(doc.version, 5);
+  assert.equal(doc.version, 6);
   assert.ok(doc.sections.length > 0);
   assert.ok(doc.entries.length > 0);
 

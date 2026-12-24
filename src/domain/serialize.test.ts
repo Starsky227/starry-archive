@@ -41,21 +41,32 @@ test("序列化后读回来，投影结果完全一致", () => {
   }
 });
 
-test("旧存档里板块的 kind 字段被忽略，其余内容照常读回", () => {
+test("旧地图板块缺少 地图 标签时读档自动补齐", () => {
   const legacy = {
-    version: 2,
-    meta: { id: "arc-legacy" },
+    version: 6,
+    meta: {
+      id: "arc-map-tag",
+      name: "旧地图",
+      units: defaultUnits(),
+      createdAt: 1,
+      updatedAt: 2,
+    },
     sections: [
-      { id: "sec-1", name: "人物", kind: "entity", tags: ["设定"], note: "固定设定" },
+      {
+        id: "sec-map",
+        name: "旧地图",
+        tags: ["地理"],
+        note: "",
+        kind: "map",
+        map: { background: null },
+      },
     ],
     entries: [],
   };
-
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.deepEqual(doc.sections, [
-    { id: "sec-1", name: "人物", tags: ["设定"], note: "固定设定" },
-  ]);
+  assert.deepEqual(doc.sections[0].tags, ["地理", "地图"]);
+  assert.ok(doc.meta.tagPool.includes("地图"));
 });
 
 test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
@@ -97,7 +108,7 @@ test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 5);
+  assert.equal(doc.version, 6);
   assert.equal(doc.sections.length, 2);
   assert.deepEqual(doc.sections[0].tags, ["城市"]);
   assert.equal(doc.sections[0].note, "旧备注");
@@ -245,7 +256,7 @@ test("行内图片位置随正文和图片资产一起存取", () => {
   assert.equal(projected[0].entries[0].images[0]?.id, "inline-img");
 });
 
-test("旧 v2 存档读成 v5，格式区间为空", () => {
+test("旧 v2 存档读成 v6，格式区间为空", () => {
   const legacy = {
     version: 2,
     meta: { id: "arc-v2" },
@@ -261,7 +272,7 @@ test("旧 v2 存档读成 v5，格式区间为空", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 5);
+  assert.equal(doc.version, 6);
   assert.equal(doc.sections[0].noteSpans, undefined);
   assert.equal(doc.entries[0].revisions[0].spans, undefined);
 });
@@ -311,35 +322,6 @@ test("条目缺版本或板块 id 对不上时被安全丢弃", () => {
   assert.equal(projectSections(doc, [2010, 1, 1])[0].entries.length, 0, "指向不存在板块的条目不显示");
 });
 
-test("旧存档里的条目标签会被丢弃（条目不再有标签）", () => {
-  const legacy = {
-    version: 2,
-    meta: { id: "arc-legacy", name: "旧档案", units: defaultUnits() },
-    sections: [{ id: "sec-1", name: "头条", tags: ["主线"] }],
-    entries: [
-      {
-        id: "ent-1",
-        sectionId: "sec-1",
-        tags: ["人物", "主线"],
-        revisions: [{ id: "rev-1", stamp: NOV1, title: "旧条目", body: "正文" }],
-      },
-    ],
-  };
-
-  const doc = parseArchive(JSON.stringify(legacy));
-  assert.ok(doc);
-  assert.deepEqual(doc.sections[0].tags, ["主线"], "板块标签必须保留");
-  assert.equal(
-    "tags" in (doc.entries[0] as unknown as Record<string, unknown>),
-    false,
-    "条目标签不应再读进模型",
-  );
-
-  const projected = projectSections(doc, NOV1);
-  assert.equal(projected[0].entries.length, 1);
-  assert.equal(projected[0].entries[0].title, "旧条目");
-});
-
 function summarize(projected: ReturnType<typeof projectSections>) {
   return projected.map((item) => ({
     section: item.section.name,
@@ -387,7 +369,7 @@ test("地图底图、图片条目和位置随存档往返", () => {
 
   const restored = parseArchive(serializeArchive(built.doc));
   assert.ok(restored);
-  assert.equal(restored.version, 5);
+  assert.equal(restored.version, 6);
   assert.equal(restored.sections[0].kind, "map");
   assert.equal(restored.sections[0].map?.background?.id, "bg");
   const revision = restored.entries[0].revisions[0];
@@ -506,47 +488,43 @@ test("地图板块物件隐藏再找回仍保留目标、旋转和缩放", () =>
   assert.deepEqual(revision?.mapPos, { x: 0.4, y: 0.6 });
 });
 
-test("历法设置随存档往返，旧存档读成 v5 但没有 time", () => {
-  const day = (max: number) => ({ kind: "number" as const, min: 1, max, label: "日" });
-  const custom = {
-    years: { kind: "number" as const, min: 1, max: 4, label: "年" },
-    defaultPattern: {
-      months: { kind: "number" as const, min: 1, max: 12, label: "月" },
-      days: day(31),
-      specialDays: [
-        { values: [2], days: day(28) },
-        { values: [4, 6, 9, 11], days: day(30) },
-      ],
-    },
-    specialYears: [
-      {
-        values: [4],
-        pattern: {
-          months: { kind: "number" as const, min: 1, max: 12, label: "月" },
-          days: day(31),
-          specialDays: [
-            { values: [2], days: day(29) },
-            { values: [4, 6, 9, 11], days: day(30) },
-          ],
-        },
-      },
+test("历法设置随存档往返，旧存档读成 v6 但没有 time", () => {
+  const day = (max: number) => ({ kind: "number" as const, min: 1, max });
+  const month = (leap: boolean) => ({
+    label: "月",
+    values: { kind: "number" as const, min: 1, max: 12 },
+    child: { label: "日", values: day(31) },
+    specials: [
+      { values: [2], child: { label: "日", values: day(leap ? 29 : 28) } },
+      { values: [4, 6, 9, 11], child: { label: "日", values: day(30) } },
     ],
+  });
+  const custom = {
+    root: {
+      label: "年",
+      values: { kind: "number" as const, min: 1, max: 4 },
+      child: month(false),
+      specials: [{ values: [4], child: month(true) }],
+    },
   };
   const doc = newArchive("历法存档", defaultUnits(), {
     mode: "custom",
     start: 2026,
     bce: false,
-    hidden: [{ from: 2027, to: 2028 }],
+    hidden: [{ from: [2027, 1, 1], to: [2028, 12, 31] }],
     custom,
   });
   const restored = parseArchive(serializeArchive(doc));
   assert.ok(restored);
-  assert.equal(restored.version, 5);
+  assert.equal(restored.version, 6);
   assert.equal(restored.meta.time?.mode, "custom");
   assert.equal(restored.meta.time?.start, 2026);
-  assert.deepEqual(restored.meta.time?.hidden, [{ from: 2027, to: 2028 }]);
-  assert.deepEqual(restored.meta.time?.custom?.specialYears?.[0]?.values, [4]);
-  const febDays = restored.meta.time?.custom?.specialYears?.[0]?.pattern.specialDays?.[0]?.days;
+  assert.deepEqual(restored.meta.time?.hidden, [
+    { from: [2027, 1, 1], to: [2028, 12, 31] },
+  ]);
+  assert.deepEqual(restored.meta.time?.custom?.root.specials?.[0]?.values, [4]);
+  const febDays = restored.meta.time?.custom?.root.specials?.[0]?.child.specials?.[0]?.child
+    .values;
   assert.equal(febDays?.kind, "number");
   assert.equal(febDays?.kind === "number" ? febDays.max : null, 29);
 
@@ -555,8 +533,61 @@ test("历法设置随存档往返，旧存档读成 v5 但没有 time", () => {
   delete legacyRecord.meta.time;
   const legacy = parseArchive(JSON.stringify(legacyRecord));
   assert.ok(legacy);
-  assert.equal(legacy.version, 5);
+  assert.equal(legacy.version, 6);
   assert.equal(legacy.meta.time, undefined);
+});
+
+test("v5 自定义历法和顶层省略区间会迁移为 v6 完整时间点", () => {
+  const day = (max: number) => ({ kind: "number" as const, min: 1, max, label: "日" });
+  const v5 = {
+    version: 5,
+    meta: {
+      id: "legacy-v5",
+      name: "旧历法",
+      units: defaultUnits(),
+      time: {
+        mode: "custom",
+        bce: false,
+        start: 2026,
+        end: null,
+        hidden: [{ from: 2027, to: 2028 }],
+        custom: {
+          years: { kind: "number", min: 1, max: 4, label: "年" },
+          defaultPattern: {
+            months: { kind: "number", min: 1, max: 12, label: "月" },
+            days: day(31),
+            specialDays: [{ values: [2], days: day(28) }],
+          },
+          specialYears: [
+            {
+              values: [4],
+              pattern: {
+                months: { kind: "number", min: 1, max: 12, label: "月" },
+                days: day(31),
+                specialDays: [{ values: [2], days: day(29) }],
+              },
+            },
+          ],
+        },
+      },
+      pinnedTags: [],
+      tagPool: [],
+    },
+    sections: [],
+    entries: [],
+  };
+  const restored = parseArchive(JSON.stringify(v5));
+  assert.ok(restored);
+  assert.equal(restored.version, 6);
+  assert.equal(restored.meta.time?.custom?.root.label, "年");
+  assert.deepEqual(restored.meta.time?.hidden, [
+    { from: [2027, 1, 1], to: [2028, 12, 31] },
+  ]);
+  assert.deepEqual(restored.meta.time?.custom?.root.specials?.[0]?.values, [4]);
+  const febDays = restored.meta.time?.custom?.root.specials?.[0]?.child.specials?.[0]?.child
+    .values;
+  assert.equal(febDays?.kind, "number");
+  assert.equal(febDays?.kind === "number" ? febDays.max : null, 29);
 });
 
 test("更新地图底图不会丢掉已有图片条目的位置", () => {

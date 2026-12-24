@@ -7,11 +7,15 @@ import {
   createAxis,
   daysInMonth,
   defaultUnits,
+  formatAxisStamp,
   formatStamp,
   linearIndex,
   nextPeriod,
+  nextPeriodForAxis,
   normalizeIndex,
+  parseStampInput,
   periodStart,
+  periodStartForAxis,
   stampFromIndex,
   stepStamp,
 } from "./time.ts";
@@ -140,6 +144,16 @@ test("现实时间格式是日历模式，其他格式仍走混合进制", () =>
   );
   assert.equal(createAxis([{ label: "年", max: null }, { label: "季", max: 4 }]).kind, "radix");
   assert.equal(createAxis([{ label: "章", max: null }, { label: "节", max: 20 }]).kind, "radix");
+});
+
+test("显式基础模式把年月日当固定单位，不套用公历月长", () => {
+  const base = createAxis(defaultUnits(), [], { time: { mode: "radix" } });
+  assert.equal(base.kind, "radix");
+  assert.deepEqual(parseStampInput("2024-2-30", base), [2024, 2, 30]);
+  assert.deepEqual(periodStartForAxis([2024, 2, 30], 1, base), [2024, 2, 1]);
+  assert.deepEqual(nextPeriodForAxis([2024, 2, 30], 1, base), [2024, 3, 1]);
+  assert.deepEqual(nextPeriodForAxis([2024, 12, 31], 0, base), [2025, 1, 1]);
+  assert.equal(formatAxisStamp([2024, 2, 30], base), "2024年2月30日");
 });
 
 test("公历：2 月长度与闰年规则", () => {

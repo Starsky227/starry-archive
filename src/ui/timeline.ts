@@ -151,6 +151,19 @@ export class Timeline {
     this.scheduleRender();
   }
 
+  /** 跳转：只按档案的起点/终点限制视野，不受“关键帧附近才可平移”的拖动限制。 */
+  goToExact(stamp: Stamp): void {
+    const axis = this.doc.axis;
+    const min = axis.displayMinIndex ?? axis.minIndex;
+    const max = axis.displayMaxIndex;
+    let index = displayIndex(stamp, axis);
+    index = Math.max(min, index);
+    if (max !== undefined && max !== null) index = Math.min(max, index);
+    this.centerStamp = [...stamp];
+    this.centerIndex = index;
+    this.scheduleRender();
+  }
+
   step(delta: number): void {
     this.centerIndex = this.clampCenter(Math.round(this.centerIndex) + delta);
     this.scheduleRender();
@@ -246,7 +259,9 @@ export class Timeline {
     const max =
       axis.displayMaxIndex !== undefined && axis.displayMaxIndex !== null
         ? axis.displayMaxIndex
-        : dataMax + pad;
+        : indexes.length > 0
+          ? dataMax + pad
+          : Number.POSITIVE_INFINITY;
     return Math.min(Math.max(min, max), Math.max(min, index));
   }
 
