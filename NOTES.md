@@ -120,17 +120,18 @@
 
 ## 项目
 
-- 需求见 `星空档案馆软件规划.txt`；当前开发版本是 **0.4.7**（三页签历法设置、任意层自定义历法模板、完整时间点省略区间、时间轴关键帧导航、拖拽式时间轮盘；存档 v6），0.4.7 已更新本地 release exe、安装版和便携版，尚未上传 GitHub Release。0.4.0 未单独发布；0.4.6 是上一个发布包。
+- 需求见 `星空档案馆软件规划.txt`；当前开发版本是 **0.4.7**（三页签历法设置、任意层自定义历法模板、完整时间点省略区间、时间轴关键帧导航、拖拽式时间轮盘；存档 v6），0.4.7 已于 2026-12-24 发布 GitHub Release，是 **0.4.x 系列的最后一个版本**。0.4.0 未单独发布；0.4.6 是上一个发布包。
 - **0.3.0 已于 2026-12-12 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.3.0>；资产 `StarryArchive_0.3.0_x64-setup.exe` + `StarryArchive-0.3.0-portable.exe`，tag `v0.3.0` 指向提交 `9644d90`。发布用 GitHub REST API 创建 release 后，用 `uploads.github.com/.../assets?name=...` 上传资产。
 - **0.4.1 已于 2026-12-15 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.1>；资产 `StarryArchive_0.4.1_x64-setup.exe` + `StarryArchive-0.4.1-portable.exe`，tag `v0.4.1` 指向提交 `9189522`（0.4.0 未单独发布）。
 - **0.4.2 已于 2026-12-16 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.2>；资产 `StarryArchive_0.4.2_x64-setup.exe` + `StarryArchive-0.4.2-portable.exe`，tag `v0.4.2` 指向提交 `9fd10ed`。
 - **0.4.3 已于 2026-12-20 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.3>；资产 `StarryArchive_0.4.3_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.3-portable.exe` + `latest.json`，tag `v0.4.3` 指向提交 `52e0012`。本机已安装 0.4.3 实测检查更新会读取 `latest.json` 并提示「已是最新版本（0.4.3）」。
 - **0.4.4 已于 2026-12-21 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.4>；资产 `StarryArchive_0.4.4_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.4-portable.exe` + `latest.json`，tag `v0.4.4` 指向提交 `8f66f54`。**已完整验证自动更新**：在已安装的 0.4.3 里点「检查更新 → 立刻更新软件」，下载/验签后自动重启并变为 0.4.4；再次检查提示「已是最新版本（0.4.4）」。
 - **0.4.6 已于 2026-12-22 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.6>；资产 `StarryArchive_0.4.6_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.6-portable.exe` + `latest.json`，tag `v0.4.6` 指向提交 `c7714ea`。本版包含历法设置、自定义历法、开始/结束时间、公元前、省略时间段、时间跳转和地图时间动画。0.4.5 只有代码提交，未单独发布 GitHub Release，其内容含在本版。本机安装版/便携版已更新到 0.4.6。
+- **0.4.7 已于 2026-12-24 发布**：<https://github.com/Starsky227/starry-archive/releases/tag/v0.4.7>；资产 `StarryArchive_0.4.7_x64-setup.exe` + `.exe.sig` + `StarryArchive-0.4.7-portable.exe` + `latest.json`，tag `v0.4.7` 指向提交 `a267d68`。本版完整记录见 `CHANGELOG.md` 的 0.4.7 节；发布页正文含「近期已完成」摘要。本机已静默覆盖安装该安装包，安装版/便携版均为 0.4.7；上传后的 `latest.json` 用 GitHub asset API 下载验证过版本、签名和下载地址。以后不再在发布说明里数「第几个发布包」。
 - 版本号写在四处，必须一起改：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src/update.ts` 的 `APP_VERSION`；关于框和检查更新都读 `APP_VERSION`。
 - 待办与已知限制见 `TODO.md`，发布记录见 `CHANGELOG.md`（都跟代码一起进 Git）。
 - 远程：`https://github.com/Starsky227/starry-archive`（**公开仓库**，`main` 跟踪 `origin/main`）；账号 `Starsky227`，发布写操作仍走 Git Credential Manager 的 token（已存 Windows 凭据管理器）。公开只读的 GitHub API / Release 不需要 token。
-- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，已覆盖为 0.4.7，`.stararchive` 双击关联指向它；**0.4.6 及更早读不了 v6**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.6_x64-setup.exe /S` 可静默覆盖安装（0.4.7 安装包尚未构建）。
+- 本机安装版在 `%LOCALAPPDATA%\StarryArchive\starry-archive.exe`，已覆盖为 0.4.7，`.stararchive` 双击关联指向它；**0.4.6 及更早读不了 v6**，双击报「无效存档」先看安装版版本。安装包 `StarryArchive_0.4.7_x64-setup.exe /S` 已构建并验证静默覆盖安装（退出码 0）。
 - 下一步候选：地图进阶（区域/图层/时间点探索状态）、全文搜索、撤销/重做、Word 列表编号文本化、Word 导入还原行内格式、表格。
 
 ## 文档
@@ -155,4 +156,5 @@
 - 发布 `latest.json`：`version`=新版本、`notes`、`pub_date`（RFC3339）、`platforms["windows-x86_64"] = { signature: <安装包 .exe.sig 文件内容>, url: <GitHub release 里 NSIS 安装包的下载地址> }`。上传到 GitHub release，和 installer/portable/sig 一起；应用端点是 `https://github.com/Starsky227/starry-archive/releases/latest/download/latest.json`，所以新版本必须带 `latest.json` 才能被更新器发现。
 - **Git HTTPS 不可用时的备选发布路径**（2026-12-21）：`github.com:443` 若连不上（Git push 报 `Recv failure`/连接超时）而 `api.github.com` 可用，可用 GitHub Git Data API：上传 changed blobs → 用 `base_tree` 创建 tree（校验 tree SHA 与本地一致）→ 创建 commit → `PATCH /git/refs/heads/main` 并创建 tag；GitHub 会把 author/committer 时区规范化为 `+0000`，得到的 commit SHA 可能不同，本地需用重建的 commit 对象和 `git update-ref` 对齐。`ssh.github.com:443` 通常仍通，临时 deploy key 也可作为备选。release/上传资产仍走 REST API。
 - 更新器默认用 Windows NSIS 的 passive 安装模式并自动重启；`downloadAndInstall({restartAfterInstall:true})` 后应用退出，不需要再调 process 插件 relaunch。0.4.2 及更早版本没有更新器，必须手动安装一次 0.4.3。
+- **GitHub API 写 JSON 的编码坑（2026-12-24 实测）**：本机 PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，`POST /releases` 返回 400「Problems parsing JSON」；`Get-Content -Raw` 返回的字符串带 `PSPath`/PSObject 扩展属性，交给 `ConvertTo-Json` 会把 `body` 序列化成 `{value,PSPath,...}`。改用 `[IO.File]::ReadAllText()` 取纯文本，并用 `[IO.File]::WriteAllText(path, json, [Text.UTF8Encoding]::new($false))` 写无 BOM 请求体；用 `curl.exe --data-binary "@file"` 提交，实测 `POST /releases` 201、`POST uploads` 201。上传的 `latest.json` 也必须无 BOM，可用 `GET /releases/assets/<id>` + `Accept: application/octet-stream` 验证（下载地址走 github.com 重定向，本机有时 `Connection reset`，API 下载更稳）。
 
