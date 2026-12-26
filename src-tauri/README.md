@@ -11,7 +11,7 @@
 | 文件 | 内容 |
 | --- | --- |
 | `src/main.rs` | 程序入口，release 下隐藏控制台窗口，调用 `starry_archive_lib::run()` |
-| `src/lib.rs` | 应用装配 + 11 个命令 + 原子写 + 最近列表 |
+| `src/lib.rs` | 应用装配 + 12 个命令 + 原子写 + 最近列表 |
 | `src/docx.rs` | `.docx` 解析与生成（`docx-rs`） |
 | `Cargo.toml` | 依赖与 release 优化配置 |
 | `tauri.conf.json` | 窗口、打包、文件关联配置 |
@@ -32,7 +32,8 @@
 | 命令 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
 | `startup_path` | — | `string \| null` | 双击关联文件时传入的路径 |
-| `list_recent` | — | `{path, name, updatedAt, openedAt, exists}[]` | 读 `recent.json`，按打开时间倒序；`exists` 用 `is_file()` 实时判断，缺失项也返回 |
+| `list_recent` | — | `{path, name, updatedAt, openedAt, exists}[]` | 读 `recent.json`，按打开时间倒序；`exists` 用 `is_file()` 实时判断；缺失项首次被发现时记 `missingSince`，超过 7 天自动丢弃并回写；存在后清零计时 |
+| `clear_missing_recent` | — | `usize` | 一键移除所有 `is_file() == false` 的最近记录，返回移除条数；只删近期列表，**不删文件** |
 | `touch_recent` | `path`, `name`, `updatedAt` | — | 打开/保存后 upsert（路径不分大小写去重），移到最前，最多 40 条 |
 | `remove_recent` | `path` | — | 只删最近记录，**不删文件** |
 | `reveal_file` | `path` | — | 用资源管理器选中文件；文件不在了就打开所在目录（仅 Windows） |
@@ -48,7 +49,7 @@
 ## 存储与安全
 
 - 应用数据目录：`app_data_dir()`，Windows 上是 `%APPDATA%\com.starsky227.archive`（由 `tauri.conf.json` 的 `identifier` 决定）。
-- 这里**只存 `recent.json`**（最近打开的路径 + 名称 + 修改时间），不存档案本体；档案由用户在保存对话框里选位置，程序只读写那个 `.stararchive`。
+- 这里**只存 `recent.json`**（最近打开的路径 + 名称 + 修改时间 + `missingSince`），不存档案本体；档案由用户在保存对话框里选位置，程序只读写那个 `.stararchive`。缺失记录保留 7 天后由 `list_recent` 自动清理；`clear_missing_recent` 负责手动一键清理。
 - **原子写** `write_atomic()`：写 `<目标>.tmp-write` → `sync_all()` → `rename` 覆盖。中途崩溃最多留下临时文件，不会得到半份 JSON。
 - `recent.json` 的读改写用 `RECENT_LOCK` 串行化，避免两次保存同时更新时互相覆盖；文件缺失或损坏时当作空列表，不影响启动。
 - 路径去重用 `path_key()`：斜杠统一成 `\`、去掉末尾 `\`、转小写（Windows 路径不分大小写）。
@@ -95,7 +96,8 @@ cargo test
 ```
 
 - `path_key_ignores_slash_direction_case_and_trailing_separator`：验证 Windows 路径去重键（斜杠、大小写、末尾分隔符）。
-- `recent_index_roundtrips_and_reads_missing_timestamps`：最近列表 JSON 往返，并容忍缺 `openedAt` 的手写/旧文件。
+- `recent_index_roundtrips_and_reads_missing_timestamps`：最近列表 JSON 往返，并容忍缺 `openedAt` / `missingSince` 的手写/旧文件。
+- `missing_recent_items_expire_after_seven_days`：验证首次缺失写时间、存在后清计时、超过 7 天丢弃、未满 7 天保留。
 - `reads_reference_document_when_present`：读工作区根目录的 `红日堡（小红）.docx`（本地参考文档，不随仓库分发），断言 8 个条目、首条标题、正文含 `\t`；参考文档不存在时自动跳过。
 - `export_then_read_roundtrip`：导出到临时文件再读回，校验前言、条目、缩进 tab、空标题。
 - `deserializes_camel_case_runs_payload`：校验前端传来的 `prefaceRuns` / `runs` 字段能按 camelCase 解析。

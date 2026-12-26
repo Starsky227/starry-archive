@@ -1,7 +1,7 @@
 {
   "name": "starry-archive",
   "private": true,
-  "version": "0.4.7",
+  "version": "0.5.0",
   "description": "星空档案馆 — 以时间轴为核心的本地档案工具",
   "type": "module",
   "scripts": {

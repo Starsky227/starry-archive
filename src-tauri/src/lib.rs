@@ -17,6 +17,9 @@ mod docx;
 /// 最近打开列表最多保留多少条（超出丢掉最久没打开的）。
 const RECENT_LIMIT: usize = 40;
 
+/// 文件第一次被发现失效后，最近记录最多保留多久（7 天）。
+const MISSING_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// 启动参数里带的存档路径（双击关联文件时由系统传入）。
 static STARTUP_PATH: OnceLock<Option<String>> = OnceLock::new();
 
@@ -50,6 +53,9 @@ struct RecentFile {
     updated_at: u64,
     #[serde(default)]
     opened_at: u64,
+    /// 第一次发现文件不存在的时间；0 表示当前存在或尚未缺失。
+    #[serde(default)]
+    missing_since: u64,
 }
 
 #[derive(Serialize)]
@@ -151,11 +157,52 @@ fn startup_path() -> Option<String> {
     STARTUP_PATH.get().cloned().flatten()
 }
 
+/// 清理已缺失超过 7 天的最近记录；返回清洗后的列表以及是否有变化。
+fn retain_recent_items<F>(
+    items: Vec<RecentFile>,
+    now: u64,
+    exists: F,
+) -> (Vec<RecentFile>, bool)
+where
+    F: Fn(&str) -> bool,
+{
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for mut item in items {
+        if exists(&item.path) {
+            if item.missing_since != 0 {
+                item.missing_since = 0;
+                changed = true;
+            }
+            kept.push(item);
+        } else {
+            if item.missing_since == 0 {
+                item.missing_since = now;
+                changed = true;
+            }
+            if now.saturating_sub(item.missing_since) >= MISSING_RETENTION_MS {
+                changed = true;
+            } else {
+                kept.push(item);
+            }
+        }
+    }
+    (kept, changed)
+}
+
 /// 最近打开的文件，按打开时间倒序；`exists` 由当前磁盘状态实时判断。
 #[tauri::command]
 fn list_recent(app: tauri::AppHandle) -> Result<Vec<RecentInfo>, String> {
+    let _guard = recent_lock().lock().map_err(|err| format!("锁失败：{err}"))?;
     let mut index = read_recent(&app);
+    let (items, changed) =
+        retain_recent_items(index.items, now_ms(), |path| Path::new(path).is_file());
+    index.items = items;
     index.items.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+    if changed {
+        index.version = recent_version();
+        write_recent(&app, &index)?;
+    }
     Ok(index
         .items
         .into_iter()
@@ -167,6 +214,21 @@ fn list_recent(app: tauri::AppHandle) -> Result<Vec<RecentInfo>, String> {
             opened_at: item.opened_at,
         })
         .collect())
+}
+
+/// 一键移除所有文件已经不存在的最近记录；只清记录，不删文件。
+#[tauri::command]
+fn clear_missing_recent(app: tauri::AppHandle) -> Result<usize, String> {
+    let _guard = recent_lock().lock().map_err(|err| format!("锁失败：{err}"))?;
+    let mut index = read_recent(&app);
+    let before = index.items.len();
+    index.items.retain(|item| Path::new(&item.path).is_file());
+    let removed = before - index.items.len();
+    if removed > 0 {
+        index.version = recent_version();
+        write_recent(&app, &index)?;
+    }
+    Ok(removed)
 }
 
 /// 记录/刷新一个最近打开的文件（打开或保存后调用）。
@@ -195,6 +257,7 @@ fn touch_recent(
             name: name.to_string(),
             updated_at,
             opened_at: now_ms(),
+            missing_since: 0,
         },
     );
     index.items.truncate(RECENT_LIMIT);
@@ -323,6 +386,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             startup_path,
             list_recent,
+            clear_missing_recent,
             touch_recent,
             remove_recent,
             reveal_file,
@@ -360,6 +424,7 @@ mod recent_tests {
                 name: "档案".into(),
                 updated_at: 11,
                 opened_at: 22,
+                missing_since: 0,
             }],
         };
         let text = serde_json::to_string(&index).unwrap();
@@ -375,5 +440,41 @@ mod recent_tests {
         .unwrap();
         assert_eq!(lenient.items[0].updated_at, 3);
         assert_eq!(lenient.items[0].opened_at, 0);
+        assert_eq!(lenient.items[0].missing_since, 0);
+    }
+
+    #[test]
+    fn missing_recent_items_expire_after_seven_days() {
+        let now = 10_000_000_000;
+        let item = |path: &str, missing_since: u64| RecentFile {
+            path: path.into(),
+            name: path.into(),
+            updated_at: 1,
+            opened_at: 1,
+            missing_since,
+        };
+        let (kept, changed) = retain_recent_items(
+            vec![
+                item("exists.stararchive", 123),
+                item("new-missing.stararchive", 0),
+                item("old-missing.stararchive", now - MISSING_RETENTION_MS),
+                item("young-missing.stararchive", now - 1000),
+            ],
+            now,
+            |path| path == "exists.stararchive",
+        );
+        assert!(changed);
+        let by_path: Vec<(&str, u64)> = kept
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.missing_since))
+            .collect();
+        assert_eq!(
+            by_path,
+            vec![
+                ("exists.stararchive", 0),
+                ("new-missing.stararchive", now),
+                ("young-missing.stararchive", now - 1000),
+            ]
+        );
     }
 }

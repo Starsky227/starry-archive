@@ -13,7 +13,7 @@
 | `main.ts` | 唯一入口，只有一行 `import "./app.ts"` |
 | `app.ts` | 主控：状态、渲染、事件、草稿、保存、对话框、浮层、Word 流程 |
 | `editor/rich-text.ts` | 富文本编辑端：`contenteditable`、行内格式（粗体/斜体/下划线/删除线）↔ `TextSpan`、板块行内链接/行内标签渲染、浮动格式工具栏 |
-| `storage.ts` | 存取桥：`.stararchive` 文件 / 最近打开列表（`recent.json`）/ 打开外部链接 / 浏览器预览降级 |
+| `storage.ts` | 存取桥：`.stararchive` 文件 / 最近打开列表（`recent.json`，含 `clearMissingRecentArchives`）/ 打开外部链接 / 浏览器预览降级 |
 | `update.ts` | 检查更新：`APP_VERSION`、`releaseTagUrl`、GitHub 最新 release 的 `fetch`、版本比较 |
 | `docx.ts` | Word 桥：`import_docx` / `export_docx` 两个 `invoke` 的类型化包装 |
 | `styles.css` | 全部样式（菜单、版面、卡片、浮层、富文本、时间轴） |
@@ -32,7 +32,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 1. **启动与屏幕切换**：`boot()` → 绑事件、装菜单、加载最近打开列表、打开启动参数里的存档；`setScreen("picker" | "archive")` 只切两个 `<section>` 的 `hidden`，并刷新菜单可用性。
 2. **菜单栏**：自实现下拉（`hidden` 属性 + 点外部/`Esc` 关闭），`data-action` → `runAction()`；档案库屏幕禁用「编辑/视图/存档相关」动作。
-3. **档案库（最近打开）**：卡片列表（点击/回车打开、📂 在文件夹中显示、✕ 只移除记录、缺失文件「定位」）、打开存档、检查更新与新建档案对话框。
+3. **档案库（最近打开）**：卡片列表（点击/回车打开、📂 在文件夹中显示、✕ 只移除记录、缺失文件「定位」）、打开存档、检查更新、新建档案对话框，以及顶栏「清理已删除 (N)」按钮（调用 `clear_missing_recent`，一键移除所有失效记录）；窗口获得焦点时如果仍在档案库会调用 `refreshPicker()` 刷新失效状态。
 4. **文档生命周期**：`openDocument(doc, docPath)` 统一重置状态并挂时间轴（`docPath = null` 表示未命名、还没选保存位置）；`backToPicker()` 统一收尾；打开对话框、启动参数、单实例 `open-file` 三个入口。
 5. **版面渲染**：`renderArchive()` / `renderView()` 及其子过程（见下）。
 6. **时间轴联动**：构造 `Timeline`，`onCursor` 回调里只做 `state.cursor = stamp; renderView()`；反向操作（跳转/缩放/适配/步进）调 `Timeline` 的方法。
@@ -50,7 +50,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 
 | 字段 | 含义 |
 | --- | --- |
-| `recent` | 最近打开列表摘要（只由 `refreshPicker()` 写；含 `exists` 实时判断） |
+| `recent` | 最近打开列表摘要（只由 `refreshPicker()` 写；含 `exists` 实时判断，缺失记录由后端按 `missingSince` 保留 7 天） |
 | `doc` | 当前 `ArchiveDoc`，`null` 表示没打开档案 |
 | `docPath` | 当前 `.stararchive` 的完整路径；`null` 表示新建后还没选保存位置 |
 | `savedSnapshot` | 上次打开/保存时的 `serializeArchive(doc)`，用来判断未命名档案有没有改动 |
@@ -127,7 +127,7 @@ index.html ──► main.ts ──► app.ts ──► domain/ · editor/ · ui
 | 组件 | 说明 |
 | --- | --- |
 | 菜单栏 `#menubar` | 文件（新建档案 / 打开存档 / 另存为 / 立即保存 / 在文件夹中显示 / 返回档案库 / 退出）、编辑（新建板块 / 新建条目）、视图（放大 / 缩小 / 适配 / 回到最新）、帮助（关于）；右侧 `#menubar-path` 显示当前档案完整路径或「未命名（尚未保存）」 |
-| 档案库 `#screen-picker` | 最近打开卡片（名称 + 路径 + 最后修改 + 📂/定位/✕）、打开存档 / 检查更新 / 新建档案、空态提示、底部说明 |
+| 档案库 `#screen-picker` | 最近打开卡片（名称 + 路径 + 最后修改 + 📂/定位/✕；失效项显示 7 天后自动移除）、打开存档 / 清理已删除 (N) / 检查更新 / 新建档案、空态提示、底部说明 |
 | 档案主页 `#screen-archive` | 顶栏（← 档案库 / 标题 / ＋板块 / 保存）、侧栏、版面、时间轴；历法设置按钮在时间轴最左侧 |
 
 ### 侧栏

@@ -60,6 +60,17 @@ export async function removeRecentArchive(path: string): Promise<void> {
   }
 }
 
+/** 一键移除所有文件已不存在的最近记录；返回移除条数，失败返回 null。 */
+export async function clearMissingRecentArchives(): Promise<number | null> {
+  if (!inTauri) return 0;
+  try {
+    return await invoke<number>("clear_missing_recent");
+  } catch (err) {
+    console.error("清理失效最近记录失败", err);
+    return null;
+  }
+}
+
 /** 在资源管理器里选中文件；文件不在了就打开所在目录。 */
 export async function revealFile(path: string): Promise<void> {
   if (!inTauri) return;

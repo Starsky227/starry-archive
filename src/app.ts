@@ -127,6 +127,7 @@ import {
   pickImageAsset,
 } from "./media/image.ts";
 import {
+  clearMissingRecentArchives,
   isTauri,
   listRecentArchives,
   openExternalUrl,
@@ -155,6 +156,7 @@ const screenArchive = must<HTMLElement>("#screen-archive");
 const archiveGrid = must<HTMLElement>("#archive-grid");
 const pickerEmpty = must<HTMLElement>("#picker-empty");
 const btnCheckUpdate = must<HTMLButtonElement>("#btn-check-update");
+const btnClearMissing = must<HTMLButtonElement>("#btn-clear-missing");
 const btnOpenArchive = must<HTMLButtonElement>("#btn-open-archive");
 const btnNewArchive = must<HTMLButtonElement>("#btn-new-archive");
 
@@ -962,6 +964,10 @@ function makeCardAction(label: string, title: string): HTMLButtonElement {
 
 function renderPicker(): void {
   archiveGrid.replaceChildren();
+  const missingCount = state.recent.filter((item) => !item.exists).length;
+  btnClearMissing.disabled = missingCount === 0;
+  btnClearMissing.textContent =
+    missingCount > 0 ? `清理已删除 (${missingCount})` : "清理已删除";
   pickerEmpty.hidden = state.recent.length > 0;
 
   for (const item of state.recent) {
@@ -982,7 +988,7 @@ function renderPicker(): void {
     meta.className = "archive-card__meta";
     meta.textContent = item.exists
       ? `最后修改 ${formatWallTime(item.updatedAt)}`
-      : "文件已移动或删除";
+      : "文件已移动或删除 · 7 天后自动移除";
 
     const actions = document.createElement("div");
     actions.className = "archive-card__actions";
@@ -1025,6 +1031,19 @@ function renderPicker(): void {
 
     archiveGrid.append(card);
   }
+}
+
+async function cleanMissingRecent(): Promise<void> {
+  if (state.recent.every((item) => item.exists)) return;
+  const removed = await clearMissingRecentArchives();
+  await refreshPicker();
+  if (removed === null) {
+    showToast("清理失效记录失败，请稍后重试");
+    return;
+  }
+  showToast(
+    removed > 0 ? `已清理 ${removed} 个失效记录` : "没有可清理的失效记录",
+  );
 }
 
 async function forgetRecent(item: RecentArchive): Promise<void> {
@@ -11020,6 +11039,7 @@ function isFileDrag(event: DragEvent): boolean {
 
 function bindEvents(): void {
   btnNewArchive.addEventListener("click", openArchiveDialog);
+  btnClearMissing.addEventListener("click", () => void cleanMissingRecent());
   mapEntryReplaceBtn.addEventListener("click", () => void replaceMapEntryImage());
   mapEntryCancelBtn.addEventListener("click", closeMapEntryDialog);
   mapEntrySaveBtn.addEventListener("click", saveMapEntryDialog);
@@ -11281,6 +11301,9 @@ function bindEvents(): void {
   });
   btnCheckUpdate.addEventListener("click", () => void checkForUpdates());
   btnOpenArchive.addEventListener("click", () => void openArchiveFromFile());
+  window.addEventListener("focus", () => {
+    if (!screenPicker.hidden) void refreshPicker();
+  });
   archiveCancel.addEventListener("click", () => archiveDialog.close());
   archiveDialog.addEventListener("close", () => {
     restoreCalendarEditorBody();
