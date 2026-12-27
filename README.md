@@ -2,13 +2,14 @@
 
 以**时间轴**为核心的本地档案工具：所有内容围绕一条可自定义的时间轴展开，拖动时间轴就能看到「那一刻」的版面快照。全程离线，不联网。
 
-> **当前测试版本：0.5.0-beta.1（2026-12-27 预发布；历法设置三页签 + 新建档案统一配置 + 任意层自定义历法 + 时间轮盘跳转 + 完整时间点省略区间 + 失效最近记录自动清理 + 行内数据/计算标记 + 条目标题标记与标记复制）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
+> **当前测试版本：[0.5.0-beta.1](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.0-beta.1)（2026-12-27 预发布；历法设置三页签 + 新建档案统一配置 + 任意层自定义历法 + 时间轮盘跳转 + 完整时间点省略区间 + 失效最近记录自动清理 + 行内数据/计算标记 + 条目标题标记与标记复制）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
 >
 > 设计目标见仓库里的 `星空档案馆软件规划.txt`。
 
 ## 下载与安装
 
 - **只想用软件**：去 [GitHub Releases](https://github.com/Starsky227/starry-archive/releases/latest) 下载安装包，一步步的图文式说明见 [docs/install.md](docs/install.md)（安装版 / 便携版怎么选、怎么装、打不开怎么办）。
+- **0.5.0-beta.1 测试版**：[下载安装包或便携版](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.0-beta.1)。这是预发布，不会替换稳定版 0.4.7；试用前请先备份档案（存档格式为 v8，0.4.7 及更早版本无法打开）。
 - **想改代码**：全新 Windows 电脑从零配置的完整流程见 [docs/setup.md](docs/setup.md)（版本要求、VS Build Tools、Rust、常见故障）。
 
 ## 一分钟了解
