@@ -188,6 +188,17 @@ test("自定义历法校验：无限层只能是末层", () => {
   assert.ok(errors.some((error) => error.includes("无限")));
 });
 
+test("自定义历法校验：顶层无限数字可以有有限的月下级", () => {
+  const spec = {
+    root: {
+      label: "年",
+      values: numberValue(1, null),
+      child: { label: "月", values: numberValue(1, 12) },
+    },
+  } satisfies CustomCalendarSpec;
+  assert.deepEqual(validateCustomCalendar(spec, { mode: "custom" }), []);
+});
+
 test("跳转时间解析：公历、公元前、自定义文字纪元和混合进制", () => {
   const normal = createAxis(
     [

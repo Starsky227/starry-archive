@@ -21,6 +21,8 @@ export interface ProjectedEntry {
   entryId: string;
   sectionId: string;
   title: string;
+  /** 当前版本标题里的行内标记/引用。 */
+  titleSpans: TextSpan[];
   body: string;
   /** 当前版本正文的行内格式。 */
   spans: TextSpan[];
@@ -58,7 +60,7 @@ export function tagIsPending(tagAt: Stamp | undefined, at: Stamp): boolean {
 
 /** 当前时间点这条内容里是否有「待更新」标签。 */
 export function entryHasPendingTag(entry: ProjectedEntry, at: Stamp): boolean {
-  return entry.spans.some(
+  return [...entry.titleSpans, ...entry.spans].some(
     (span) =>
       span.tag === "pending" ||
       (span.tag === "temporary" && tagIsPending(span.tagAt, at)),
@@ -97,6 +99,7 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
       entryId: entry.id,
       sectionId: entry.sectionId,
       title: revision.title,
+      titleSpans: revision.titleSpans ?? [],
       body: revision.body,
       spans: revision.spans ?? [],
       images: revision.images ?? [],

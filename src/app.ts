@@ -52,7 +52,16 @@ import {
   type ProjectedEntry,
   type ProjectedSection,
 } from "./domain/project.ts";
-import { spansEqual } from "./domain/marks.ts";
+import { newMarkerId, normalizeSpans, spansEqual } from "./domain/marks.ts";
+import {
+  evaluateMarkers,
+  fallbackMarkerDisplay,
+  markerEntriesAt,
+  markerReference,
+  validateMarkerFormat,
+  type MarkerDisplay,
+  type MarkerSnapshotEntry,
+} from "./domain/formula.ts";
 import { autoMatchTitles } from "./domain/match.ts";
 import { serializeArchive } from "./domain/serialize.ts";
 import { compareVersions } from "./domain/version.ts";
@@ -87,12 +96,16 @@ import {
 import type {
   ArchiveDoc,
   ArchiveTimeConfig,
+  CalcMarker,
   CalendarLevelSpec,
   CalendarSpecialSpec,
   CustomCalendarSpec,
+  DataMarker,
   Entry,
   ImageAsset,
+  InlineMarker,
   MapPosition,
+  MarkerScope,
   Section,
   SectionAvatar,
   Stamp,
@@ -105,7 +118,9 @@ import {
   editorFromNode,
   hideFormatToolbar,
   refreshRichEditors,
+  RICH_TEXT_CLIPBOARD_TYPE,
   type RichTextEditor,
+  type RichTextValue,
 } from "./editor/rich-text.ts";
 import {
   exportDocxFile,
@@ -320,6 +335,22 @@ const entryPickerList = must<HTMLUListElement>("#entry-picker-list");
 const contextMenu = must<HTMLElement>("#context-menu");
 const sectionContextMenu = must<HTMLElement>("#section-context-menu");
 const inlineTagPickerEl = must<HTMLElement>("#tag-picker");
+const markerEditorEl = must<HTMLElement>("#marker-editor");
+const markerEditorTitle = must<HTMLElement>("#marker-editor-title");
+const markerEditorId = must<HTMLElement>("#marker-editor-id");
+const markerEditorClose = must<HTMLButtonElement>("#marker-editor-close");
+const markerEditorData = must<HTMLElement>("#marker-editor-data");
+const markerEditorCalc = must<HTMLElement>("#marker-editor-calc");
+const markerDataNameInput = must<HTMLInputElement>("#marker-data-name");
+const markerDataValueInput = must<HTMLInputElement>("#marker-data-value");
+const markerDataSuggestions = must<HTMLElement>("#marker-data-suggestions");
+const markerFormulaInput = must<HTMLInputElement>("#marker-formula");
+const markerFormulaHelpBtn = must<HTMLButtonElement>("#marker-formula-help-btn");
+const markerFormulaHelp = must<HTMLElement>("#formula-help");
+const markerScopeBtn = must<HTMLButtonElement>("#marker-scope-btn");
+const markerScopePanel = must<HTMLElement>("#marker-scope-panel");
+const markerEditorStatus = must<HTMLElement>("#marker-editor-status");
+const markerEditorDone = must<HTMLButtonElement>("#marker-editor-done");
 const pendingJumpBtn = must<HTMLButtonElement>("#pending-jump");
 const paneSplitPreviewEl = must<HTMLElement>("#pane-split-preview");
 const linkDialog = must<HTMLDialogElement>("#link-dialog");
@@ -370,6 +401,8 @@ interface EntryDraft {
   /** 这份改动要写进的时间点。 */
   stamp: Stamp;
   title: string;
+  /** 标题里的行内标记/引用。 */
+  titleSpans: TextSpan[];
   body: string;
   /** 正文的行内格式（粗体/斜体等），与 body 一起保存。 */
   spans: TextSpan[];
@@ -411,6 +444,8 @@ interface LinkSelection {
   link: HTMLElement | null;
   /** 右键落在行内标签上时，指向那个 .inline-tag。 */
   tag: HTMLElement | null;
+  /** 右键落在数据/计算标记上时，指向那个 .inline-marker。 */
+  marker?: HTMLElement | null;
   /** 右键时的 DOM 选区（插图时精确恢复到光标/选区）。 */
   range?: Range | null;
 }
@@ -441,6 +476,26 @@ interface TagPickerState {
   editor: RichTextEditor;
   start: number;
   end: number;
+  /** 右键时的 DOM 选区；相邻引用/标记在同一文字偏移时用它保留前后顺序。 */
+  range: Range | null;
+}
+
+/** 正在编辑（或准备插入）的行内数据/计算标记。 */
+interface MarkerEditorState {
+  editor: RichTextEditor;
+  markerId: string;
+  kind: "data" | "calc";
+  isNew: boolean;
+  /** 编辑器所在分屏的显示时间点。 */
+  at: Stamp;
+  sectionId: string;
+  /** 新标记插入时的选区；已有标记为原位置。 */
+  start: number;
+  end: number;
+  /** 新标记的原始 DOM 选区；相邻标记在同一文字偏移时用它保留前后顺序。 */
+  range: Range | null;
+  /** 浮窗定位的锚点（视口坐标）。 */
+  anchor: { left: number; top: number; width: number; height: number };
 }
 
 /** 匹配窗口左侧：当前时间点已有条目，或用户新加的空白槽位（导入时新建条目）。 */
@@ -580,6 +635,8 @@ interface State {
   textMenu: LinkSelection | null;
   /** 当前打开的「插入标签」浮窗。 */
   inlineTagPicker: TagPickerState | null;
+  /** 当前打开的行内标记编辑浮窗。 */
+  markerEditor: MarkerEditorState | null;
   /** Word 匹配导入对话框；null 表示没打开。 */
   match: MatchState | null;
 }
@@ -621,6 +678,7 @@ const state: State = {
   linkPreview: null,
   textMenu: null,
   inlineTagPicker: null,
+  markerEditor: null,
   match: null,
 };
 
@@ -798,6 +856,29 @@ function pendingDot(): HTMLElement {
   dot.title = "有待更新标签";
   dot.setAttribute("aria-label", "有待更新标签");
   return dot;
+}
+
+async function copyTextToClipboard(text: string, successMessage?: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      throw new Error("clipboard unavailable");
+    }
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.left = "-9999px";
+    document.body.append(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+    } finally {
+      area.remove();
+    }
+  }
+  if (successMessage) showToast(successMessage);
 }
 
 function showToast(text: string): void {  const toast = document.createElement("div");
@@ -1338,6 +1419,7 @@ async function openDocument(doc: ArchiveDoc, docPath: string | null): Promise<vo
   closeLinkDialog(false);
   closeTextContextMenu();
   closeTagPicker();
+  closeMarkerEditor();
   closeLinkPreview();
   closeMatchDialog();
   hidePendingJump();
@@ -1413,6 +1495,7 @@ function renderView(): void {
   hideFormatToolbar();
   closeTextContextMenu();
   closeTagPicker();
+  closeMarkerEditor();
   closeLinkPreview();
   closeLinkDialog(false);
   closeSectionTagPicker();
@@ -2658,10 +2741,12 @@ function renderLinkPreview(): void {
     linkPreviewTags.append(chip);
   }
 
-  const projected = projectSections(doc, paneDisplayCursor(activePane())).find(
+  const previewAt = paneDisplayCursor(activePane());
+  const projected = projectSections(doc, previewAt).find(
     (item) => item.section.id === section.id,
   );
   const entries = projected?.entries ?? [];
+  const markers = markerDisplayMapAt(doc, previewAt);
 
   const note = section.note.trim();
   const hasNote = Boolean(note) && note !== NEW_SECTION_NOTE;
@@ -2678,13 +2763,14 @@ function renderLinkPreview(): void {
 
     const title = document.createElement("h4");
     title.className = "link-preview__entry-title";
-    title.textContent = entry.title.trim() || "（空标题）";
+    title.textContent = markerTitleText(entry.title, entry.titleSpans, markers);
     block.append(title);
 
-    if (entry.body.trim()) {
+    const displayBody = textWithMarkerValues(entry.body, entry.spans, markers);
+    if (displayBody.trim()) {
       const body = document.createElement("p");
       body.className = "link-preview__entry-body";
-      body.textContent = entry.body.replace(/\s+$/, "");
+      body.textContent = displayBody.replace(/\s+$/, "");
       block.append(body);
     }
 
@@ -2778,6 +2864,7 @@ function openTagPicker(selection: LinkSelection, x: number, y: number): void {
     editor: selection.editor,
     start: selection.start,
     end: selection.end,
+    range: selection.range ?? null,
   };
   inlineTagPickerEl.hidden = false;
   positionTagPicker(x, y);
@@ -2790,10 +2877,642 @@ function chooseTag(kind: string): void {
 
   closeTagPicker();
   picker.editor.focus();
-  picker.editor.setSelection(picker.start, picker.end);
-  if (!picker.editor.insertTag(kind)) {
-    showToast("无法在这里插入标签：请避开引用和已有标签。");
+  if (
+    picker.range &&
+    picker.range.startContainer.isConnected &&
+    picker.editor.element.contains(picker.range.startContainer) &&
+    picker.editor.element.contains(picker.range.endContainer)
+  ) {
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(picker.range.cloneRange());
+    }
+  } else {
+    picker.editor.setSelection(picker.start, picker.end);
   }
+  if (!picker.editor.insertTag(kind)) {
+    showToast("无法在这里插入状态标记：请换一个正文位置。");
+  }
+}
+
+/* ---------- 行内数据 / 计算标记 ---------- */
+
+/** 当前分屏快照里真正可见的条目：存档投影 + 绑定在该时间点的草稿。 */
+function markerSnapshotEntries(doc: ArchiveDoc, at: Stamp): MarkerSnapshotEntry[] {
+  const drafts = new Map<string, EntryDraft>();
+  for (const draft of state.drafts) {
+    if (draft.entryId && sameStamp(draft.stamp, at)) drafts.set(draft.entryId, draft);
+  }
+
+  const result: MarkerSnapshotEntry[] = [];
+  for (const projected of projectSections(doc, at)) {
+    for (const entry of projected.entries) {
+      const draft = drafts.get(entry.entryId);
+      result.push({
+        entryId: entry.entryId,
+        sectionId: projected.section.id,
+        spans: draft?.spans ?? entry.spans,
+        titleSpans: draft?.titleSpans ?? entry.titleSpans,
+      });
+    }
+    for (const draft of state.drafts) {
+      if (
+        draft.entryId === null &&
+        draft.sectionId === projected.section.id &&
+        sameStamp(draft.stamp, at)
+      ) {
+        result.push({
+          entryId: null,
+          sectionId: projected.section.id,
+          spans: draft.spans,
+          titleSpans: draft.titleSpans,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+/** 当前分屏时间点上全部行内标记的显示值。 */
+function markerDisplayMapAt(doc: ArchiveDoc, at: Stamp): Map<string, MarkerDisplay> {
+  return evaluateMarkers(doc, {
+    at,
+    entries: markerSnapshotEntries(doc, at),
+  });
+}
+
+/** 编辑区里标记内容发生变化后，就地重算并刷新所有分屏里的标记 chip，不重建卡片。 */
+function refreshMarkerChipDisplays(): void {
+  const doc = state.doc;
+  if (!doc) return;
+  for (const paneEl of boardEl.querySelectorAll<HTMLElement>(".pane")) {
+    const pane = paneById(paneEl.dataset.paneId ?? "");
+    if (!pane) continue;
+    const displays = markerDisplayMapAt(doc, paneDisplayCursor(pane));
+    for (const root of paneEl.querySelectorAll<HTMLElement>(".rich-editor")) {
+      editorFromNode(root)?.refreshMarkers(displays);
+    }
+  }
+}
+
+/** 只比较标记对象本身；普通文字/格式变化不触发全分屏重算。 */
+function markerSignatureOf(spans: readonly TextSpan[]): string {
+  return spans
+    .filter((span) => span.marker !== undefined)
+    .map((span) => JSON.stringify(span.marker))
+    .join("|");
+}
+
+/** 把正文里的标记换成当前显示文字；状态标签/图片本身不占正文，维持原样跳过。 */
+function markerTitleText(
+  title: string,
+  spans: readonly TextSpan[] | undefined,
+  markers: ReadonlyMap<string, MarkerDisplay>,
+): string {
+  return textWithMarkerValues(title, spans ?? [], markers).trim() || "（空标题）";
+}
+
+function textWithMarkerValues(
+  body: string,
+  spans: readonly TextSpan[],
+  markers: ReadonlyMap<string, MarkerDisplay>,
+): string {
+  const markerSpans = spans
+    .filter((span) => span.marker !== undefined)
+    .sort((a, b) => a.start - b.start);
+  if (markerSpans.length === 0) return body;
+
+  let result = "";
+  let cursor = 0;
+  for (const span of markerSpans) {
+    const at = Math.max(0, Math.min(body.length, span.start));
+    result += body.slice(cursor, at);
+    result += markers.get(span.marker!.id)?.text ?? fallbackMarkerDisplay(span.marker!).text;
+    cursor = at;
+  }
+  result += body.slice(cursor);
+  return result;
+}
+
+/** previous() 的时间跨度范围取决于当前历法的层级数量。 */
+function markerLevelCount(doc: ArchiveDoc): number {
+  return createAxis(doc.meta.units, keyframeStamps(doc), { time: doc.meta.time }).units.length;
+}
+
+/** 当前板块里已经出现过的数据名（含草稿），按出现次数排序。 */
+function dataNamesInSection(doc: ArchiveDoc, at: Stamp, sectionId: string): string[] {
+  const counts = new Map<string, number>();
+  for (const entry of markerSnapshotEntries(doc, at)) {
+    if (entry.sectionId !== sectionId) continue;
+    for (const span of [...entry.spans, ...(entry.titleSpans ?? [])]) {
+      if (span.marker?.kind !== "data") continue;
+      const name = span.marker.name.trim();
+      if (!name) continue;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || tagCollator.compare(a[0], b[0]))
+    .map(([name]) => name);
+}
+
+/* ---------- 标记编辑浮窗 ---------- */
+
+let markerEditorFinalizing = false;
+
+function markerEditorContextFor(editor: RichTextEditor): { at: Stamp; sectionId: string } | null {
+  const paneEl = editor.element.closest<HTMLElement>(".pane");
+  const pane = paneEl?.dataset.paneId ? paneById(paneEl.dataset.paneId) : undefined;
+  const sectionId = editor.element.closest<HTMLElement>(".section-card")?.dataset.sectionId;
+  if (!pane || !sectionId) return null;
+  return { at: paneDisplayCursor(pane), sectionId };
+}
+
+function focusMarkerEditorField(kind: "data" | "calc"): void {
+  if (kind === "data") {
+    markerDataNameInput.focus();
+    markerDataNameInput.select();
+  } else {
+    markerFormulaInput.focus();
+    markerFormulaInput.select();
+  }
+}
+
+function positionMarkerEditor(anchor: MarkerEditorState["anchor"]): void {
+  const margin = 8;
+  const gap = 6;
+  const width = markerEditorEl.offsetWidth;
+  const height = markerEditorEl.offsetHeight;
+  let left = anchor.left;
+  let top = anchor.top + anchor.height + gap;
+  if (top + height > window.innerHeight - margin) {
+    top = anchor.top - height - gap;
+  }
+  left = Math.max(margin, Math.min(window.innerWidth - width - margin, left));
+  top = Math.max(margin, Math.min(window.innerHeight - height - margin, top));
+  markerEditorEl.style.left = `${Math.round(left)}px`;
+  markerEditorEl.style.top = `${Math.round(top)}px`;
+}
+
+function positionFormulaHelp(): void {
+  if (markerFormulaHelp.hidden) return;
+  const margin = 8;
+  const rect = markerEditorEl.getBoundingClientRect();
+  const width = markerFormulaHelp.offsetWidth;
+  const height = markerFormulaHelp.offsetHeight;
+  let left = rect.left - width - margin;
+  if (left < margin) left = rect.right + margin;
+  if (left + width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - width - margin);
+  }
+  const top = Math.max(margin, Math.min(window.innerHeight - height - margin, rect.top));
+  markerFormulaHelp.style.left = `${Math.round(left)}px`;
+  markerFormulaHelp.style.top = `${Math.round(top)}px`;
+}
+
+function showMarkerFormulaHelp(show: boolean): void {
+  const active = state.markerEditor;
+  if (!active || active.kind !== "calc") {
+    markerFormulaHelp.hidden = true;
+    return;
+  }
+  markerFormulaHelp.hidden = !show;
+  markerFormulaHelpBtn.textContent = show ? "收起公式用法" : "公式用法";
+  if (show) positionFormulaHelp();
+}
+
+function markerScopeFromPanel(): MarkerScope {
+  const entries: string[] = [];
+  const sections: string[] = [];
+  for (const input of markerScopePanel.querySelectorAll<HTMLInputElement>("[data-scope-entry]")) {
+    if (input.checked) entries.push(input.value);
+  }
+  for (const input of markerScopePanel.querySelectorAll<HTMLInputElement>("[data-scope-section]")) {
+    if (input.checked) sections.push(input.value);
+  }
+  return { entries, sections };
+}
+
+function updateMarkerScopeSummary(): void {
+  const scope = markerScopeFromPanel();
+  const parts: string[] = [];
+  if (scope.entries.length > 0) parts.push(`${scope.entries.length} 个条目`);
+  if (scope.sections.length > 0) parts.push(`${scope.sections.length} 个板块`);
+  markerScopeBtn.textContent = parts.length > 0 ? `范围：${parts.join(" + ")}` : "范围：本板块";
+}
+
+function appendScopeCheckbox(
+  parent: HTMLElement,
+  labelText: string,
+  value: string,
+  kind: "entry" | "section",
+  checked: boolean,
+): void {
+  const label = document.createElement("label");
+  label.className = "marker-scope__option";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.value = value;
+  input.checked = checked;
+  input.dataset[kind === "entry" ? "scopeEntry" : "scopeSection"] = "1";
+  const text = document.createElement("span");
+  text.textContent = labelText;
+  label.append(input, text);
+  parent.append(label);
+}
+
+function renderMarkerScopePanel(scope: MarkerScope | undefined, sectionId: string, at: Stamp): void {
+  const doc = state.doc;
+  markerScopePanel.replaceChildren();
+  markerScopePanel.hidden = true;
+  if (!doc) return;
+
+  const hint = document.createElement("p");
+  hint.className = "marker-scope__hint";
+  hint.textContent = "不勾选 = 当前板块的全部可见数据；勾选后只使用所选项。";
+  markerScopePanel.append(hint);
+
+  const projected = projectSections(doc, at).find((item) => item.section.id === sectionId);
+  const markers = markerDisplayMapAt(doc, at);
+  const entryItems: { id: string; title: string }[] = [];
+  const seenEntries = new Set<string>();
+  for (const entry of projected?.entries ?? []) {
+    const hasData = [...entry.titleSpans, ...entry.spans].some(
+      (span) => span.marker?.kind === "data",
+    );
+    if (!hasData && !(scope?.entries.includes(entry.entryId) ?? false)) continue;
+    entryItems.push({
+      id: entry.entryId,
+      title: markerTitleText(entry.title, entry.titleSpans, markers),
+    });
+    seenEntries.add(entry.entryId);
+  }
+  // 已选但当前时间点不可见的条目也保留，避免打开一次编辑器就把范围删掉。
+  for (const entryId of scope?.entries ?? []) {
+    if (seenEntries.has(entryId)) continue;
+    const entry = findEntry(doc, entryId);
+    const revision = entry ? revisionAt(entry, at) ?? entry.revisions[entry.revisions.length - 1] : undefined;
+    entryItems.push({
+      id: entryId,
+      title: revision?.title.trim() || (entry ? "（当前不可见的条目）" : "（已不存在的条目）"),
+    });
+    seenEntries.add(entryId);
+  }
+
+  if (entryItems.length > 0) {
+    const title = document.createElement("div");
+    title.className = "marker-scope__group-title";
+    title.textContent = "条目";
+    markerScopePanel.append(title);
+    for (const entry of entryItems) {
+      appendScopeCheckbox(
+        markerScopePanel,
+        entry.title,
+        entry.id,
+        "entry",
+        scope?.entries.includes(entry.id) ?? false,
+      );
+    }
+  }
+
+  const sectionItems: { id: string; name: string }[] = [];
+  const seenSections = new Set<string>();
+  for (const section of doc.sections) {
+    sectionItems.push({ id: section.id, name: section.name });
+    seenSections.add(section.id);
+  }
+  for (const sectionIdItem of scope?.sections ?? []) {
+    if (seenSections.has(sectionIdItem)) continue;
+    sectionItems.push({ id: sectionIdItem, name: "（已不存在的板块）" });
+    seenSections.add(sectionIdItem);
+  }
+
+  if (sectionItems.length > 0) {
+    const title = document.createElement("div");
+    title.className = "marker-scope__group-title";
+    title.textContent = "整个板块";
+    markerScopePanel.append(title);
+    for (const section of sectionItems) {
+      appendScopeCheckbox(
+        markerScopePanel,
+        section.id === sectionId ? `本板块：${section.name}` : section.name,
+        section.id,
+        "section",
+        scope?.sections.includes(section.id) ?? false,
+      );
+    }
+  }
+
+  if (entryItems.length === 0 && sectionItems.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "marker-scope__hint";
+    empty.textContent = "当前没有可选的条目或板块。";
+    markerScopePanel.append(empty);
+  }
+
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "marker-scope__clear";
+  clear.textContent = "清空，使用整个当前板块";
+  clear.addEventListener("click", () => {
+    for (const input of markerScopePanel.querySelectorAll<HTMLInputElement>("input")) {
+      input.checked = false;
+    }
+    updateMarkerScopeSummary();
+  });
+  markerScopePanel.append(clear);
+
+  for (const input of markerScopePanel.querySelectorAll<HTMLInputElement>("input")) {
+    input.addEventListener("change", updateMarkerScopeSummary);
+  }
+  updateMarkerScopeSummary();
+}
+
+function showMarkerDataSuggestions(): void {
+  const active = state.markerEditor;
+  if (!active || active.kind !== "data" || !state.doc) {
+    markerDataSuggestions.hidden = true;
+    return;
+  }
+  if (document.activeElement !== markerDataNameInput) {
+    markerDataSuggestions.hidden = true;
+    return;
+  }
+
+  const query = markerDataNameInput.value;
+  const names = dataNamesInSection(state.doc, active.at, active.sectionId);
+  const matched = filterTagsByQuery(
+    names.map((tag) => ({ tag })),
+    query,
+  ).slice(0, 8);
+
+  markerDataSuggestions.replaceChildren();
+  if (matched.length === 0) {
+    if (names.length === 0) {
+      markerDataSuggestions.hidden = true;
+      return;
+    }
+    const empty = document.createElement("div");
+    empty.className = "marker-suggestions__empty";
+    empty.textContent = "没有匹配的数据名，可以直接输入新名称";
+    markerDataSuggestions.append(empty);
+    markerDataSuggestions.hidden = false;
+    return;
+  }
+
+  for (const item of matched) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "marker-suggestions__item";
+    button.textContent = item.tag;
+    button.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      markerDataNameInput.value = item.tag;
+      markerDataSuggestions.hidden = true;
+      markerDataValueInput.focus();
+      markerEditorStatus.hidden = true;
+    });
+    markerDataSuggestions.append(button);
+  }
+
+  const newHint = document.createElement("button");
+  newHint.type = "button";
+  newHint.className = "marker-suggestions__button";
+  newHint.textContent = "当前输入可直接作为新名称";
+  newHint.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    markerDataSuggestions.hidden = true;
+    markerDataNameInput.focus();
+  });
+  markerDataSuggestions.append(newHint);
+  markerDataSuggestions.hidden = false;
+}
+
+function openMarkerEditorPane(options: {
+  editor: RichTextEditor;
+  kind: "data" | "calc";
+  marker: InlineMarker;
+  isNew: boolean;
+  at: Stamp;
+  sectionId: string;
+  start: number;
+  end: number;
+  range?: Range | null;
+  anchor: MarkerEditorState["anchor"];
+}): void {
+  closeTextContextMenu();
+  closeTagPicker();
+  closeLinkPreview();
+  markerEditorFinalizing = false;
+
+  state.markerEditor = {
+    editor: options.editor,
+    markerId: options.marker.id,
+    kind: options.kind,
+    isNew: options.isNew,
+    at: [...options.at],
+    sectionId: options.sectionId,
+    start: options.start,
+    end: options.end,
+    range: options.range ?? null,
+    anchor: { ...options.anchor },
+  };
+
+  markerEditorTitle.textContent = options.kind === "data" ? "数据标记" : "计算标记";
+  markerEditorId.hidden = false;
+  markerEditorId.textContent = markerReference(options.marker.id);
+  markerEditorId.title = `引用 ID：${options.marker.id}`;
+  markerEditorData.hidden = options.kind !== "data";
+  markerEditorCalc.hidden = options.kind !== "calc";
+  markerEditorStatus.hidden = true;
+  markerEditorStatus.textContent = "";
+  markerDataSuggestions.hidden = true;
+  markerScopePanel.hidden = true;
+  markerScopePanel.replaceChildren();
+
+  if (options.marker.kind === "data") {
+    markerDataNameInput.value = options.marker.name;
+    markerDataValueInput.value = options.marker.value;
+  } else {
+    markerFormulaInput.value = options.marker.formula;
+    renderMarkerScopePanel(options.marker.scope, options.sectionId, options.at);
+  }
+
+  markerEditorEl.hidden = false;
+  positionMarkerEditor(state.markerEditor.anchor);
+  if (options.kind === "calc") {
+    showMarkerFormulaHelp(true);
+    markerFormulaInput.focus();
+    markerFormulaInput.select();
+  } else {
+    markerFormulaHelp.hidden = true;
+    markerDataNameInput.focus();
+    markerDataNameInput.select();
+    showMarkerDataSuggestions();
+  }
+}
+
+function openMarkerEditorForChip(chip: HTMLElement): void {
+  const editor = editorFromNode(chip);
+  if (!editor) return;
+  const markerId = chip.dataset.markerId;
+  if (!markerId) return;
+  const marker = editor.getMarker(markerId);
+  if (!marker) return;
+  if (state.markerEditor) return;
+
+  const context = markerEditorContextFor(editor);
+  if (!context) return;
+  const rect = chip.getBoundingClientRect();
+  openMarkerEditorPane({
+    editor,
+    kind: marker.kind,
+    marker,
+    isNew: false,
+    at: context.at,
+    sectionId: context.sectionId,
+    start: 0,
+    end: 0,
+    anchor: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+  });
+}
+
+function openNewMarkerEditor(kind: "data" | "calc", selection: LinkSelection, x: number, y: number): void {
+  const context = markerEditorContextFor(selection.editor);
+  if (!context) return;
+  if (state.markerEditor) return;
+  const marker: InlineMarker =
+    kind === "data"
+      ? { id: newMarkerId(), kind: "data", name: "", value: "" }
+      : { id: newMarkerId(), kind: "calc", formula: "" };
+  openMarkerEditorPane({
+    editor: selection.editor,
+    kind,
+    marker,
+    isNew: true,
+    at: context.at,
+    sectionId: context.sectionId,
+    start: selection.start,
+    end: selection.end,
+    range: selection.range ?? null,
+    anchor: { left: x, top: y, width: 0, height: 0 },
+  });
+}
+
+function buildMarkerFromEditor(active: MarkerEditorState): InlineMarker {
+  if (active.kind === "data") {
+    const marker: DataMarker = {
+      id: active.markerId,
+      kind: "data",
+      name: markerDataNameInput.value.trim(),
+      value: markerDataValueInput.value.trim(),
+    };
+    return marker;
+  }
+
+  let formula = markerFormulaInput.value.trim();
+  if (formula.startsWith("=")) formula = formula.slice(1).trim();
+  const scope = markerScopeFromPanel();
+  const marker: CalcMarker = {
+    id: active.markerId,
+    kind: "calc",
+    formula,
+  };
+  if (scope.entries.length > 0 || scope.sections.length > 0) marker.scope = scope;
+  return marker;
+}
+
+function closeMarkerEditor(): void {
+  markerEditorEl.hidden = true;
+  state.markerEditor = null;
+  markerEditorFinalizing = false;
+  markerEditorStatus.hidden = true;
+  markerEditorStatus.textContent = "";
+  markerFormulaHelp.hidden = true;
+  markerFormulaHelpBtn.textContent = "公式用法";
+  markerDataSuggestions.hidden = true;
+  markerScopePanel.hidden = true;
+}
+
+/** 把已经校验过的候选标记写回编辑器/草稿，然后重画。成功/成功关闭返回 true。 */
+function commitMarkerEditor(active: MarkerEditorState, marker: InlineMarker): boolean {
+  const current = state.markerEditor;
+  if (!current || current !== active) return false;
+
+  if (current.isNew) {
+    current.editor.focus();
+    const range = current.range;
+    const rangeStillInside =
+      range !== null &&
+      range.startContainer.isConnected &&
+      current.editor.element.contains(range.startContainer) &&
+      current.editor.element.contains(range.endContainer);
+    if (rangeStillInside && range) {
+      const selection = window.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range.cloneRange());
+      }
+    } else {
+      current.editor.setSelection(current.start, current.end);
+    }
+    if (!current.editor.insertMarker(marker, fallbackMarkerDisplay(marker))) {
+      showToast("无法在这里插入标记，本次输入已取消；请把光标放到正文里再试。");
+      closeMarkerEditor();
+      return true;
+    }
+  } else if (!current.editor.updateMarker(marker)) {
+    showToast("这个标记已经不存在了");
+    closeMarkerEditor();
+    return true;
+  }
+
+  closeMarkerEditor();
+  if (state.doc) renderView();
+  return true;
+}
+
+async function finalizeMarkerEditor(): Promise<boolean> {
+  const active = state.markerEditor;
+  if (!active || markerEditorFinalizing) return false;
+  const doc = state.doc;
+  if (!doc) {
+    closeMarkerEditor();
+    return true;
+  }
+
+  const marker = buildMarkerFromEditor(active);
+  const error = validateMarkerFormat(marker, markerLevelCount(doc));
+  if (error) {
+    markerEditorStatus.hidden = false;
+    markerEditorStatus.textContent = error;
+    markerEditorFinalizing = true;
+    const choice = await askChoice(`格式不合规：${error}\n暂不修改会保留感叹号，并让用到它的计算显示错误。`, {
+      ok: "返回修改",
+      cancel: "暂不修改",
+      okTone: "primary",
+    });
+    markerEditorFinalizing = false;
+    if (choice === "ok") {
+      focusMarkerEditorField(active.kind);
+      return false;
+    }
+  }
+
+  return commitMarkerEditor(active, marker);
+}
+
+function insertMarkerReference(id: string): void {
+  const token = markerReference(id);
+  markerFormulaInput.focus();
+  const start = markerFormulaInput.selectionStart ?? markerFormulaInput.value.length;
+  const end = markerFormulaInput.selectionEnd ?? start;
+  const value = markerFormulaInput.value;
+  markerFormulaInput.value = `${value.slice(0, start)}${token}${value.slice(end)}`;
+  const caret = start + token.length;
+  markerFormulaInput.setSelectionRange(caret, caret);
+  markerEditorStatus.hidden = true;
 }
 
 function selectedTextOf(selection: LinkSelection): string {
@@ -2826,24 +3545,81 @@ function addContextMenuSeparator(): void {
   contextMenu.append(sep);
 }
 
+/** 右键菜单的二级浮层；用 hover 或点击父项展开。 */
+function addContextSubmenuItem(
+  label: string,
+  items: { label: string; action: string; disabled?: boolean; title?: string }[],
+): void {
+  const wrap = document.createElement("div");
+  wrap.className = "context-menu__submenu-item";
+
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "context-menu__submenu-toggle";
+  toggle.setAttribute("aria-haspopup", "menu");
+  const text = document.createElement("span");
+  text.textContent = label;
+  const caret = document.createElement("span");
+  caret.className = "context-menu__caret";
+  caret.textContent = "▸";
+  caret.setAttribute("aria-hidden", "true");
+  toggle.append(text, caret);
+  toggle.disabled = items.every((item) => item.disabled);
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    wrap.classList.toggle("is-open");
+  });
+
+  const submenu = document.createElement("div");
+  submenu.className = "context-submenu";
+  submenu.setAttribute("role", "menu");
+  submenu.setAttribute("aria-label", label);
+  for (const item of items) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("role", "menuitem");
+    button.dataset.contextAction = item.action;
+    button.textContent = item.label;
+    if (item.disabled) button.disabled = true;
+    if (item.title) button.title = item.title;
+    submenu.append(button);
+  }
+
+  wrap.append(toggle, submenu);
+  contextMenu.append(wrap);
+}
+
 function openTextContextMenu(x: number, y: number, selection: LinkSelection): void {
   closeTextContextMenu();
   closeTagPicker();
   textMenuPoint = { x, y };
   state.textMenu = selection;
   contextMenu.replaceChildren();
+  contextMenu.classList.remove("context-menu--submenu-left");
 
   const doc = state.doc;
   const link = selection.link;
   const tag = selection.tag;
+  const marker = selection.marker ?? null;
+  const markerId = marker?.dataset.markerId ?? "";
   const linkTarget = link?.dataset.sectionId ?? "";
   const linkExists = doc?.sections.some((section) => section.id === linkTarget) ?? false;
 
-  if (tag) {
-    const stateLabel = tag.dataset.tagState === "pending" ? "待更新" : "临时";
-    addContextMenuItem(`标签：${stateLabel}`, "noop", { disabled: true });
+  if (marker && markerId) {
+    const kindLabel = marker.dataset.markerKind === "calc" ? "计算标记" : "数据标记";
+    addContextMenuItem(`${kindLabel}：${marker.textContent ?? ""}`, "noop", { disabled: true });
     addContextMenuSeparator();
-    addContextMenuItem("删除标签", "delete-tag", { danger: true });
+    addContextMenuItem("编辑标记", "edit-marker");
+    addContextMenuItem("复制标记", "copy-marker");
+    addContextMenuItem("复制引用 ID", "copy-marker-id");
+    addContextMenuSeparator();
+    addContextMenuItem("删除标记", "delete-marker", { danger: true });
+  } else if (tag) {
+    const stateLabel = tag.dataset.tagState === "pending" ? "待更新" : "临时";
+    addContextMenuItem(`状态标记：${stateLabel}`, "noop", { disabled: true });
+    addContextMenuSeparator();
+    addContextMenuItem("复制状态标记", "copy-tag");
+    addContextMenuItem("删除状态标记", "delete-tag", { danger: true });
   } else if (link) {
     addContextMenuItem("打开板块", "open", { disabled: !linkExists });
     addContextMenuItem("更改引用目标…", "change", { disabled: !doc });
@@ -2857,12 +3633,27 @@ function openTextContextMenu(x: number, y: number, selection: LinkSelection): vo
       disabled: selected.includes("\n"),
       title: selected.includes("\n") ? "跨行文字不能做成一个引用" : "选择一个板块作为引用目标",
     });
-    addContextMenuItem("插入标签", "insert-tag", {
-      disabled: !selection.editor.canInsertTag(),
-      title: selection.editor.canInsertTag()
-        ? "选择要插入的标签"
-        : "标签只能插入条目正文",
-    });
+    const canInsertMarker = selection.editor.canInsertTag();
+    addContextSubmenuItem("插入标记", [
+      {
+        label: "状态标记…",
+        action: "insert-tag",
+        disabled: !canInsertMarker,
+        title: canInsertMarker ? "选择「临时」或「待更新」" : "状态标记只能插入条目正文",
+      },
+      {
+        label: "数据标记…",
+        action: "insert-data-marker",
+        disabled: !canInsertMarker,
+        title: canInsertMarker ? "插入一个可参与统计的数据标记" : "数据标记只能插入条目正文",
+      },
+      {
+        label: "计算标记…",
+        action: "insert-calc-marker",
+        disabled: !canInsertMarker,
+        title: canInsertMarker ? "插入一个公式标记" : "计算标记只能插入条目正文",
+      },
+    ]);
     if (selection.editor.canInsertImage()) {
       addContextMenuItem("插入图片…", "insert-image", {
         title: "选择图片，插入到当前光标或选区位置",
@@ -2890,6 +3681,10 @@ function openTextContextMenu(x: number, y: number, selection: LinkSelection): vo
 
   contextMenu.style.left = `${Math.round(left)}px`;
   contextMenu.style.top = `${Math.round(top)}px`;
+  // 二级浮层默认向右展开；主菜单贴近右边时翻到左侧，避免被窗口裁掉。
+  if (left + rect.width + 200 > window.innerWidth - margin) {
+    contextMenu.classList.add("context-menu--submenu-left");
+  }
 }
 
 function closeLinkDialog(restoreSelection = true): void {
@@ -3151,6 +3946,19 @@ function chooseLinkTarget(sectionId: string): void {
 
 async function pasteIntoEditor(editor: RichTextEditor): Promise<void> {
   try {
+    if (navigator.clipboard?.read) {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        if (!item.types.includes(RICH_TEXT_CLIPBOARD_TYPE)) continue;
+        const blob = await item.getType(RICH_TEXT_CLIPBOARD_TYPE);
+        if (editor.insertClipboardPayload(await blob.text())) return;
+      }
+    }
+  } catch {
+    // 自定义类型读不到时退回纯文本路径。
+  }
+
+  try {
     if (navigator.clipboard?.readText) {
       const text = await navigator.clipboard.readText();
       if (text) {
@@ -3210,6 +4018,42 @@ async function runTextContextAction(action: string): Promise<void> {
     case "insert-image":
       editor.pickImage(selection.range ?? null);
       break;
+    case "insert-data-marker":
+      openNewMarkerEditor("data", selection, textMenuPoint.x, textMenuPoint.y);
+      break;
+    case "insert-calc-marker":
+      openNewMarkerEditor("calc", selection, textMenuPoint.x, textMenuPoint.y);
+      break;
+    case "edit-marker":
+      if (selection.marker) openMarkerEditorForChip(selection.marker);
+      break;
+    case "copy-marker":
+      if (selection.marker) {
+        const copied = editor.copyInlineElement(selection.marker);
+        showToast(copied ? "已复制标记，可在光标处粘贴" : "复制标记失败，请用 Ctrl+C");
+      }
+      break;
+    case "copy-tag":
+      if (selection.tag) {
+        const copied = editor.copyInlineElement(selection.tag);
+        showToast(copied ? "已复制状态标记，可在光标处粘贴" : "复制状态标记失败，请用 Ctrl+C");
+      }
+      break;
+    case "copy-marker-id":
+      if (selection.marker?.dataset.markerId) {
+        void copyTextToClipboard(markerReference(selection.marker.dataset.markerId), "已复制引用 ID");
+      }
+      break;
+    case "delete-marker": {
+      const markerId = selection.marker?.dataset.markerId;
+      if (markerId) {
+        if (state.markerEditor?.markerId === markerId) closeMarkerEditor();
+        editor.removeMarker(markerId);
+        renderView();
+        showToast("已删除标记");
+      }
+      break;
+    }
     case "delete-tag":
       if (selection.tag) editor.removeTag(selection.tag);
       break;
@@ -3418,11 +4262,16 @@ function renderEntryJump(): void {
   }
 
   const initialOrder = projected.entries.map((entry) => entry.entryId);
+  const markers = markerDisplayMapAt(doc, jump.at);
   let suppressClick = false;
 
   for (const entry of projected.entries) {
     const draft = draftForEntryAt(entry.entryId, jump.at);
-    const title = (draft?.title ?? entry.title).trim() || "（空标题）";
+    const title = markerTitleText(
+      draft?.title ?? entry.title,
+      draft?.titleSpans ?? entry.titleSpans,
+      markers,
+    );
 
     const item = document.createElement("li");
     item.className = "entry-jump__item";
@@ -3591,7 +4440,8 @@ function jumpToEntry(entryId: string): void {
 
 function entryTitleAt(entry: Entry, at: Stamp): string {
   const revision = revisionAt(entry, at) ?? entry.revisions[0];
-  return revision?.title.trim() || "（空标题）";
+  const markers = state.doc ? markerDisplayMapAt(state.doc, at) : new Map<string, MarkerDisplay>();
+  return markerTitleText(revision?.title ?? "", revision?.titleSpans, markers);
 }
 
 function dropDraftsForEntry(entryId: string, at: Stamp | null): void {
@@ -4358,7 +5208,8 @@ function renderPane(pane: PaneState, doc: ArchiveDoc): HTMLElement {
     } else {
       // 冻结分屏也使用同一套可编辑卡片，字体/行距不再切换；编辑写入冻结时间点。
       if (projected.section.kind === "map") scroll.classList.add("pane__scroll--map");
-      scroll.append(sectionCard(doc, projected, pane));
+      const markers = markerDisplayMapAt(doc, cursor);
+      scroll.append(sectionCard(doc, projected, pane, markers));
     }
   }
 
@@ -5085,6 +5936,7 @@ function mapObjectRevisionInput(
 ) {
   return {
     title: entry.title,
+    titleSpans: entry.titleSpans,
     body: entry.body,
     spans: entry.spans,
     images: entry.images,
@@ -6041,6 +6893,7 @@ function onMapMarkerEnd(event: PointerEvent): void {
   if (!doc) return;
   state.doc = saveRevision(doc, drag.entry.entryId, drag.at, {
     title: drag.entry.title,
+    titleSpans: drag.entry.titleSpans,
     body: drag.entry.body,
     spans: drag.entry.spans,
     images: drag.entry.images,
@@ -6341,7 +7194,12 @@ async function exportMapPng(section: Section, at: Stamp): Promise<void> {
 }
 
 
-function sectionCard(doc: ArchiveDoc, projected: ProjectedSection, pane: PaneState): HTMLElement {
+function sectionCard(
+  doc: ArchiveDoc,
+  projected: ProjectedSection,
+  pane: PaneState,
+  markers: ReadonlyMap<string, MarkerDisplay>,
+): HTMLElement {
   const section = projected.section;
   const at = paneDisplayCursor(pane);
   if (section.kind === "map") {
@@ -6440,8 +7298,8 @@ function sectionCard(doc: ArchiveDoc, projected: ProjectedSection, pane: PaneSta
     list.append(li);
   }
 
-  for (const entry of projected.entries) list.append(entryCard(entry, pane.id, at));
-  for (const draft of fresh) list.append(draftCard(draft, pane.id));
+  for (const entry of projected.entries) list.append(entryCard(entry, pane.id, at, markers));
+  for (const draft of fresh) list.append(draftCard(draft, pane.id, markers));
   body.append(list);
 
   const foot = document.createElement("footer");
@@ -7100,7 +7958,36 @@ async function pasteImagesToNewDraft(
   }
 }
 
-function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElement {
+/** 条目标题用单行富文本：支持引用和三种标记，但不允许图片/换行/额外格式。 */
+function createEntryTitleEditor(
+  value: { text: string; spans: TextSpan[] },
+  at: Stamp,
+  markers: ReadonlyMap<string, MarkerDisplay>,
+  onChange: (value: RichTextValue) => void,
+  onCommit?: (value: RichTextValue) => void,
+): RichTextEditor {
+  return createRichTextEditor({
+    className: "entry-card__title",
+    value: { text: value.text, spans: value.spans },
+    markers,
+    placeholder: "标题",
+    ariaLabel: "条目标题",
+    rows: 1,
+    singleLine: true,
+    allowFormatting: false,
+    tagCursor: [...at],
+    onChange,
+    onCommit,
+    onMarkersPasted: () => refreshMarkerChipDisplays(),
+  });
+}
+
+function entryCard(
+  entry: ProjectedEntry,
+  paneId: string,
+  at: Stamp,
+  markers: ReadonlyMap<string, MarkerDisplay>,
+): HTMLElement {
   const draft = draftForEntryAt(entry.entryId, at);
   const docEntry = state.doc ? findEntry(state.doc, entry.entryId) : undefined;
 
@@ -7115,16 +8002,26 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
   const head = document.createElement("div");
   head.className = "entry-card__head";
 
-  const title = inlineInput("entry-card__title", draft?.title ?? entry.title, "标题");
-  title.maxLength = 80;
-  title.setAttribute("aria-label", "条目标题");
-  title.addEventListener("input", () => {
-    ensureDraftForEntry(entry, at).title = title.value;
-    li.classList.add("is-dirty");
-    refreshArchiveSaveButton();
-  });
-  title.addEventListener("change", () => pruneDraftIfUnchanged(entry, li, at));
-  head.append(title);
+  const title = createEntryTitleEditor(
+    {
+      text: draft?.title ?? entry.title,
+      spans: draft?.titleSpans ?? entry.titleSpans,
+    },
+    at,
+    markers,
+    (value) => {
+      const target = ensureDraftForEntry(entry, at);
+      const before = markerSignatureOf(target.titleSpans);
+      target.title = value.text;
+      target.titleSpans = value.spans;
+      li.classList.add("is-dirty");
+      refreshArchiveSaveButton();
+      refreshPendingJump();
+      if (before !== markerSignatureOf(value.spans)) refreshMarkerChipDisplays();
+    },
+    () => pruneDraftIfUnchanged(entry, li, at),
+  );
+  head.append(title.element);
 
   const stamp = document.createElement("span");
   stamp.className = "entry-card__stamp";
@@ -7152,6 +8049,7 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
       spans: draft?.spans ?? entry.spans,
     },
     images: draft?.images ?? entry.images,
+    markers,
     onImageClick: (image) => openImagePreview(image, image.name),
     onPickImages: (range, editor) => {
       void addImageToDraft(entry, at, editor, range);
@@ -7165,6 +8063,7 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
     tagCursor: [...at],
     onChange: (value) => {
       const target = ensureDraftForEntry(entry, at);
+      const before = markerSignatureOf(target.spans);
       target.body = value.text;
       target.spans = value.spans;
       const usedImages = new Set(
@@ -7174,8 +8073,10 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
       li.classList.add("is-dirty");
       refreshArchiveSaveButton();
       refreshPendingJump();
+      if (before !== markerSignatureOf(value.spans)) refreshMarkerChipDisplays();
     },
     onCommit: () => pruneDraftIfUnchanged(entry, li, at),
+    onMarkersPasted: () => refreshMarkerChipDisplays(),
   });
   li.append(body.element);
 
@@ -7204,7 +8105,11 @@ function entryCard(entry: ProjectedEntry, paneId: string, at: Stamp): HTMLElemen
 }
 
 /** 新建但还没保存的条目：先摆在板块末尾，保存后才有版本。 */
-function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
+function draftCard(
+  draft: EntryDraft,
+  paneId: string,
+  markers: ReadonlyMap<string, MarkerDisplay>,
+): HTMLElement {
   const li = document.createElement("li");
   li.className = "entry-card entry-card--draft";
   li.id = `entry-${paneId}-${draft.key}`;
@@ -7213,15 +8118,21 @@ function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
   const head = document.createElement("div");
   head.className = "entry-card__head";
 
-  const title = inlineInput("entry-card__title", draft.title, "标题");
-  title.maxLength = 80;
-  title.dataset.draftKey = draft.key;
-  title.setAttribute("aria-label", "条目标题");
-  title.addEventListener("input", () => {
-    draft.title = title.value;
-    refreshArchiveSaveButton();
-  });
-  head.append(title);
+  const title = createEntryTitleEditor(
+    { text: draft.title, spans: draft.titleSpans },
+    draft.stamp,
+    markers,
+    (value) => {
+      const before = markerSignatureOf(draft.titleSpans);
+      draft.title = value.text;
+      draft.titleSpans = value.spans;
+      refreshArchiveSaveButton();
+      refreshPendingJump();
+      if (before !== markerSignatureOf(value.spans)) refreshMarkerChipDisplays();
+    },
+  );
+  title.element.dataset.draftKey = draft.key;
+  head.append(title.element);
 
   const stamp = document.createElement("span");
   stamp.className = "entry-card__stamp entry-card__stamp--draft";
@@ -7245,6 +8156,7 @@ function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
     className: "entry-card__body",
     value: { text: draft.body, spans: draft.spans },
     images: draft.images,
+    markers,
     onImageClick: (image) => openImagePreview(image, image.name),
     onPickImages: (range, editor) => {
       void addImageToNewDraft(draft, editor, range);
@@ -7257,6 +8169,7 @@ function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
     rows: 2,
     tagCursor: [...draft.stamp],
     onChange: (value) => {
+      const before = markerSignatureOf(draft.spans);
       draft.body = value.text;
       draft.spans = value.spans;
       const usedImages = new Set(
@@ -7265,7 +8178,9 @@ function draftCard(draft: EntryDraft, paneId: string): HTMLElement {
       draft.images = draft.images.filter((image) => usedImages.has(image.id));
       refreshArchiveSaveButton();
       refreshPendingJump();
+      if (before !== markerSignatureOf(value.spans)) refreshMarkerChipDisplays();
     },
+    onMarkersPasted: () => refreshMarkerChipDisplays(),
   });
   li.append(body.element);
 
@@ -7304,7 +8219,11 @@ function toggleEntryHistory(card: HTMLElement, entry: ProjectedEntry, at: Stamp)
     title.className = "history__title";
     title.textContent = revision.removed
       ? "（在此时间隐藏）"
-      : revision.title.trim() || "（空标题）";
+      : markerTitleText(
+          revision.title,
+          revision.titleSpans,
+          markerDisplayMapAt(doc, revision.stamp),
+        );
 
     const load = document.createElement("button");
     load.type = "button";
@@ -7316,6 +8235,7 @@ function toggleEntryHistory(card: HTMLElement, entry: ProjectedEntry, at: Stamp)
       if (revision.removed) return;
       const draft = ensureDraftForEntry(entry, at);
       draft.title = revision.title;
+      draft.titleSpans = normalizeSpans(revision.title.length, revision.titleSpans);
       draft.body = revision.body;
       draft.spans = revision.spans ?? [];
       draft.images = [...(revision.images ?? [])];
@@ -8070,7 +8990,11 @@ function canAddChildAtDepth(root: CalendarLevelSpec, target: number): boolean {
   let allowed = true;
   forEachNodeAtDepth(root, 0, target, (node) => {
     if (node.child) allowed = false;
-    if (node.values.kind === "number" && node.values.max === null) allowed = false;
+    // 顶层数字上限留空表示绝对年份可以无限增长，仍然可以有有限的月/日下级；
+    // 只有非顶层无限层不能再挂子层（域校验也是这个规则）。
+    if (target > 0 && node.values.kind === "number" && node.values.max === null) {
+      allowed = false;
+    }
   });
   return allowed;
 }
@@ -8242,7 +9166,9 @@ function renderLeafActions(
   addChild.textContent = "＋ 添加子层";
   const canAdd = canAddChildAtDepth(custom.root, depth);
   addChild.disabled = !canAdd;
-  if (!canAdd) addChild.title = "无限范围只能作为末层，不能再添加子层";
+  if (!canAdd) {
+    addChild.title = "这一层已有子层，或非顶层的无限范围不能再添加子层";
+  }
   addChild.addEventListener("click", () => {
     if (!canAddChildAtDepth(custom.root, depth)) return;
     addChildLevelEverywhere(custom.root, depth);
@@ -9576,8 +10502,9 @@ function ensureDraftForEntry(entry: ProjectedEntry, at: Stamp = state.cursor): E
       sectionId: entry.sectionId,
       stamp: [...at],
       title: entry.title,
+      titleSpans: normalizeSpans(entry.title.length, entry.titleSpans),
       body: entry.body,
-      spans: [...entry.spans],
+      spans: normalizeSpans(entry.body.length, entry.spans),
       images: [...entry.images],
     };
     state.drafts.push(draft);
@@ -9594,6 +10521,7 @@ function entryDraftDiffers(entry: Entry, draft: EntryDraft, at: Stamp = draft.st
   const revision = revisionAt(entry, at);
   return (
     draft.title !== (revision?.title ?? "") ||
+    !spansEqual(draft.titleSpans, revision?.titleSpans ?? []) ||
     draft.body !== (revision?.body ?? "") ||
     !spansEqual(draft.spans, revision?.spans ?? []) ||
     !imageListsEqual(draft.images, revision?.images ?? [])
@@ -9680,6 +10608,7 @@ function commitAllDrafts(): number {
     if (draft.entryId === null) {
       next = addEntry(next, draft.sectionId, draft.stamp, {
         title: draft.title,
+        titleSpans: draft.titleSpans,
         body: draft.body,
         spans: draft.spans,
         images: draft.images,
@@ -9693,6 +10622,7 @@ function commitAllDrafts(): number {
 
     next = saveRevision(next, entry.id, draft.stamp, {
       title: draft.title,
+      titleSpans: draft.titleSpans,
       body: draft.body,
       spans: draft.spans,
       images: draft.images,
@@ -10728,13 +11658,20 @@ async function exportSection(section: Section, at: Stamp): Promise<void> {
 
   try {
     const imageData = await docxImageDataMap(entries);
+    const markerDisplays = evaluateMarkers(doc, {
+      at,
+      entries: markerEntriesAt(doc, at),
+    });
+    const markerTexts = new Map(
+      [...markerDisplays].map(([id, display]) => [id, display.text] as const),
+    );
     const content: DocxExportContent = {
       preface,
       prefaceRuns: textRuns(preface, section.noteSpans),
       entries: entries.map((entry) => ({
-        title: entry.title,
+        title: textWithMarkerValues(entry.title, entry.titleSpans, markerDisplays),
         body: entry.body,
-        runs: textRuns(entry.body, entry.spans, imageData),
+        runs: textRuns(entry.body, entry.spans, imageData, markerTexts),
       })),
     };
     await exportDocxFile(path, content);
@@ -10757,6 +11694,7 @@ function addDraftEntry(sectionId: string, paneId: string, at: Stamp = state.curs
     sectionId,
     stamp: [...at],
     title: "新条目",
+    titleSpans: [],
     body: "条目内容",
     spans: [],
     images: [],
@@ -10766,10 +11704,13 @@ function addDraftEntry(sectionId: string, paneId: string, at: Stamp = state.curs
   refreshArchiveSaveButton();
 
   const paneEl = boardEl.querySelector<HTMLElement>(`.pane[data-pane-id="${paneId}"]`);
-  const field = paneEl?.querySelector<HTMLInputElement>(`[data-draft-key="${draft.key}"]`);
+  const field = paneEl?.querySelector<HTMLElement>(`[data-draft-key="${draft.key}"]`);
   field?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  field?.focus();
-  field?.select();
+  if (field) {
+    const editor = editorFromNode(field);
+    if (editor) editor.selectAll();
+    else field.focus();
+  }
 }
 
 /* ---------- 菜单 ---------- */
@@ -10919,6 +11860,7 @@ async function backToPicker(): Promise<void> {
   closeLinkDialog(false);
   closeTextContextMenu();
   closeTagPicker();
+  closeMarkerEditor();
   closeLinkPreview();
   hidePendingJump();
   hideFormatToolbar();
@@ -11038,6 +11980,113 @@ function isFileDrag(event: DragEvent): boolean {
 }
 
 function bindEvents(): void {
+  markerEditorDone.addEventListener("click", () => void finalizeMarkerEditor());
+  markerEditorClose.addEventListener("click", () => closeMarkerEditor());
+
+  markerDataNameInput.addEventListener("focus", showMarkerDataSuggestions);
+  markerDataNameInput.addEventListener("input", () => {
+    markerEditorStatus.hidden = true;
+    showMarkerDataSuggestions();
+  });
+  markerDataNameInput.addEventListener("blur", () => {
+    window.setTimeout(() => {
+      if (document.activeElement !== markerDataNameInput) markerDataSuggestions.hidden = true;
+    }, 0);
+  });
+  markerDataValueInput.addEventListener("input", () => {
+    markerEditorStatus.hidden = true;
+  });
+  markerFormulaInput.addEventListener("input", () => {
+    markerEditorStatus.hidden = true;
+  });
+
+  for (const input of [markerDataNameInput, markerDataValueInput, markerFormulaInput]) {
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      void finalizeMarkerEditor();
+    });
+  }
+
+  markerFormulaHelpBtn.addEventListener("click", () => {
+    const next = markerFormulaHelp.hidden === true;
+    showMarkerFormulaHelp(next);
+    markerFormulaInput.focus();
+  });
+
+  markerScopeBtn.addEventListener("click", () => {
+    const active = state.markerEditor;
+    if (!active || active.kind !== "calc") return;
+    markerScopePanel.hidden = !markerScopePanel.hidden;
+    if (!markerScopePanel.hidden) {
+      positionMarkerEditor(active.anchor);
+      if (!markerFormulaHelp.hidden) positionFormulaHelp();
+    }
+  });
+
+  // 编辑公式时，单击正文里的其他标记 = 插入引用 ID；点外面 = 退出并校验。
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      const active = state.markerEditor;
+      if (!active || event.button !== 0) return;
+      if (document.querySelector("dialog[open]")) return;
+
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (markerEditorEl.contains(target) || target.closest("#context-menu")) return;
+
+      const markerChip = target.closest<HTMLElement>(".inline-marker");
+      if (active.kind === "calc" && markerChip) {
+        const id = markerChip.dataset.markerId;
+        if (id) {
+          event.preventDefault();
+          event.stopPropagation();
+          insertMarkerReference(id);
+        }
+        return;
+      }
+
+      const doc = state.doc;
+      let marker: InlineMarker | undefined;
+      let error: string | null = "档案不存在";
+      if (doc) {
+        marker = buildMarkerFromEditor(active);
+        error = validateMarkerFormat(marker, markerLevelCount(doc));
+      }
+
+      if (!error && marker) {
+        // 格式没问题就可以先把结果落到草稿里；点在时间轴/保存按钮等版面外控件时，
+        // 这次点击继续生效，不必为了提交标记而多点一次。
+        const committed = commitMarkerEditor(active, marker);
+        if (target.closest("#board")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        if (!committed) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      void finalizeMarkerEditor();
+    },
+    true,
+  );
+
+  boardEl.addEventListener("dblclick", (event) => {
+    const target = event.target as Element | null;
+    const chip = target?.closest<HTMLElement>(".inline-marker");
+    if (!chip) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (state.markerEditor) return;
+    openMarkerEditorForChip(chip);
+  });
+
   btnNewArchive.addEventListener("click", openArchiveDialog);
   btnClearMissing.addEventListener("click", () => void cleanMissingRecent());
   mapEntryReplaceBtn.addEventListener("click", () => void replaceMapEntryImage());
@@ -11953,6 +13002,7 @@ function bindEvents(): void {
     const length = editor.getValue().text.length;
     const link = target?.closest<HTMLElement>(".ref") ?? null;
     const tag = target?.closest<HTMLElement>(".inline-tag") ?? null;
+    const marker = target?.closest<HTMLElement>(".inline-marker") ?? null;
 
     openTextContextMenu(event.clientX, event.clientY, {
       editor,
@@ -11960,6 +13010,7 @@ function bindEvents(): void {
       end: selection?.end ?? length,
       link: link && editor.element.contains(link) ? link : null,
       tag: tag && editor.element.contains(tag) ? tag : null,
+      marker: marker && editor.element.contains(marker) ? marker : null,
       range: editor.captureSelectionRange(),
     });
   });
@@ -12166,6 +13217,23 @@ function bindEvents(): void {
     if (document.querySelector("dialog[open]")) return;
     if (event.isComposing) return;
 
+    if (state.markerEditor) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void finalizeMarkerEditor();
+        return;
+      }
+      if (event.ctrlKey && (event.key === "s" || event.key === "S")) {
+        event.preventDefault();
+        void (async () => {
+          if (await finalizeMarkerEditor()) await saveEverything();
+        })();
+        return;
+      }
+      // 编辑气泡打开时其余全局快捷键（End/方向键/Ctrl+O/Ctrl+N 等）不碰时间轴和版面。
+      return;
+    }
+
     if (event.key === "Escape") {
       closeTextContextMenu();
       closeTagPicker();
@@ -12310,6 +13378,11 @@ async function boot(): Promise<void> {
       // 统一先拦住：退出前把防抖中的改动写完，避免「刚打完字就关」丢掉最后一笔
       event.preventDefault();
 
+      if (state.markerEditor) {
+        const closed = await finalizeMarkerEditor();
+        if (!closed) return;
+      }
+
       if (hasUnsavedChanges()) {
         const choice = await askChoice(
           "当前档案还有未保存的改动，关闭前要保存吗？",
@@ -12354,7 +13427,7 @@ async function boot(): Promise<void> {
     void openStartupFile();
   }
 
-  aboutVersions.textContent = `${APP_VERSION} · 存档格式 v6 · Tauri 2 · Vite 8 · TypeScript`;
+  aboutVersions.textContent = `${APP_VERSION} · 存档格式 v8 · Tauri 2 · Vite 8 · TypeScript`;
 }
 
 void boot();

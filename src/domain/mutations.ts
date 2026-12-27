@@ -14,7 +14,8 @@ import type {
   TimeUnit,
 } from "./types.ts";
 import { compareStamps, sameStamp, stampKey } from "./time.ts";
-import { normalizeSpans } from "./marks.ts";
+import { newMarkerId, normalizeMarker, normalizeSpans } from "./marks.ts";
+import { rewriteMarkerReferences } from "./formula.ts";
 
 /** 新建板块的默认名与默认备注（板块不随时间线变化）。 */
 export const NEW_SECTION_NAME = "新板块";
@@ -95,7 +96,7 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
 export function newArchive(name: string, units: TimeUnit[], time?: ArchiveDoc["meta"]["time"]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 6,
+    version: 8,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
@@ -218,13 +219,60 @@ export function removeSection(doc: ArchiveDoc, sectionId: string): ArchiveDoc {
   });
 }
 
-/** 复制格式区间时连 `tagAt` 时间点一起深拷贝，避免副本和原板块共享数组。 */
-function cloneSpans(spans: readonly TextSpan[] | undefined): TextSpan[] | undefined {
+function copyMarkerId(): string {
+  return newMarkerId();
+}
+
+/** 复制板块里的行内标记：标记 ID、公式引用和 scope 都随副本重新指向。 */
+function remapSpans(
+  spans: readonly TextSpan[] | undefined,
+  markerIds: ReadonlyMap<string, string>,
+  entryIds: ReadonlyMap<string, string>,
+  sectionIds: ReadonlyMap<string, string>,
+): TextSpan[] | undefined {
   if (!spans || spans.length === 0) return undefined;
-  return spans.map((span) => ({
-    ...span,
-    ...(span.tagAt ? { tagAt: [...span.tagAt] } : {}),
-  }));
+  return spans.map((span) => {
+    const marker = span.marker ? normalizeMarker(span.marker) : undefined;
+    if (!marker) {
+      return {
+        ...span,
+        ...(span.tagAt ? { tagAt: [...span.tagAt] } : {}),
+      };
+    }
+
+    if (marker.kind === "data") {
+      return {
+        ...span,
+        ...(span.tagAt ? { tagAt: [...span.tagAt] } : {}),
+        marker: {
+          ...marker,
+          id: markerIds.get(marker.id) ?? marker.id,
+        },
+      };
+    }
+
+    const scope = marker.scope
+      ? {
+          entries: marker.scope.entries.map((id) => entryIds.get(id) ?? id),
+          sections: marker.scope.sections.map((id) => sectionIds.get(id) ?? id),
+        }
+      : undefined;
+    const nextMarker = {
+      ...marker,
+      id: markerIds.get(marker.id) ?? marker.id,
+      formula: rewriteMarkerReferences(marker.formula, markerIds),
+    };
+    if (scope && (scope.entries.length > 0 || scope.sections.length > 0)) {
+      nextMarker.scope = scope;
+    } else {
+      delete (nextMarker as { scope?: unknown }).scope;
+    }
+    return {
+      ...span,
+      ...(span.tagAt ? { tagAt: [...span.tagAt] } : {}),
+      marker: nextMarker,
+    };
+  });
 }
 
 /**
@@ -240,6 +288,25 @@ export function duplicateSection(
   const source = doc.sections[sourceIndex];
 
   const newSectionId = newId("sec");
+  const sourceEntries = doc.entries.filter((entry) => entry.sectionId === sectionId);
+  const entryIds = new Map(sourceEntries.map((entry) => [entry.id, newId("ent")]));
+  const markerIds = new Map<string, string>();
+  const sectionIds = new Map([[sectionId, newSectionId]]);
+
+  const registerMarker = (spans: readonly TextSpan[] | undefined): void => {
+    for (const span of spans ?? []) {
+      const marker = span.marker;
+      if (!marker || markerIds.has(marker.id)) continue;
+      markerIds.set(marker.id, copyMarkerId());
+    }
+  };
+  registerMarker(source.noteSpans);
+  for (const entry of sourceEntries) {
+    for (const revision of entry.revisions) {
+      registerMarker(revision.titleSpans);
+      registerMarker(revision.spans);
+    }
+  }
   const copyTags =
     source.kind === "map" && !source.tags.includes("地图")
       ? [...source.tags, "地图"]
@@ -256,20 +323,21 @@ export function duplicateSection(
     copy.map = cloneMap(source.map);
   }
   if (source.avatar) copy.avatar = { ...source.avatar };
-  const noteSpans = cloneSpans(source.noteSpans);
+  const noteSpans = remapSpans(source.noteSpans, markerIds, entryIds, sectionIds);
   if (noteSpans) copy.noteSpans = noteSpans;
 
   const copiedEntries: Entry[] = [];
-  for (const entry of doc.entries) {
-    if (entry.sectionId !== sectionId) continue;
-
+  for (const entry of sourceEntries) {
     const revisions: Revision[] = entry.revisions.map((revision) => {
       const next: Revision = {
         ...revision,
         id: newId("rev"),
         stamp: [...revision.stamp],
       };
-      const spans = cloneSpans(revision.spans);
+      const titleSpans = remapSpans(revision.titleSpans, markerIds, entryIds, sectionIds);
+      if (titleSpans) next.titleSpans = titleSpans;
+      else delete next.titleSpans;
+      const spans = remapSpans(revision.spans, markerIds, entryIds, sectionIds);
       if (spans) next.spans = spans;
       else delete next.spans;
       const images = cloneImages(revision.images);
@@ -280,7 +348,7 @@ export function duplicateSection(
     });
 
     copiedEntries.push({
-      id: newId("ent"),
+      id: entryIds.get(entry.id) ?? newId("ent"),
       sectionId: newSectionId,
       revisions,
     });
@@ -377,6 +445,8 @@ export function reorderSectionEntries(
 
 export interface RevisionInput {
   title: string;
+  /** 标题行内标记/引用；缺省时，只有标题文字不变才沿用上一版本。 */
+  titleSpans?: TextSpan[];
   body: string;
   /** 正文行内格式；缺省视为纯文本。 */
   spans?: TextSpan[];
@@ -411,6 +481,8 @@ export function addEntry(
     body: input.body,
     removed: false,
   };
+  const titleSpans = normalizeSpans(input.title.length, input.titleSpans);
+  if (titleSpans.length > 0) revision.titleSpans = titleSpans;
   const spans = normalizeSpans(input.body.length, input.spans);
   if (spans.length > 0) revision.spans = spans;
   const images = cloneImages(input.images);
@@ -482,6 +554,15 @@ export function saveRevision(
         body: input.body,
         removed: false,
       };
+      const titleSpans = normalizeSpans(
+        input.title.length,
+        input.titleSpans !== undefined
+          ? input.titleSpans
+          : inherited?.title === input.title
+            ? inherited.titleSpans
+            : undefined,
+      );
+      if (titleSpans.length > 0) next.titleSpans = titleSpans;
       const spans = normalizeSpans(input.body.length, input.spans);
       if (spans.length > 0) next.spans = spans;
       // undefined = 不改图片/位置（Word 匹配导入走这条）；[] = 明确清空。
@@ -701,6 +782,7 @@ export function restoreEntryAt(
 
   return saveRevision(doc, entryId, stamp, {
     title: source.title,
+    titleSpans: source.titleSpans,
     body: source.body,
     spans: source.spans,
     images: source.images,

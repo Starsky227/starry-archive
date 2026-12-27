@@ -66,11 +66,13 @@ export interface DocxExportContent {
  * 把「纯文本 + TextSpan」转成 Word 导出用的带格式片段。
  * 片段里的文本拼接起来必须等于传入的 text；空文本返回空数组。
  * `images` 提供 imageId → 图片数据时，图片位置会生成 image run（按正文顺序插入）。
+ * `markerTexts` 提供 markerId → 当前显示文字时，行内数据/计算标记会按结果写入正文。
  */
 export function textRuns(
   text: string,
   spans: readonly TextSpan[] | undefined,
   images?: ReadonlyMap<string, DocxImageData>,
+  markerTexts?: ReadonlyMap<string, string>,
 ): DocxRun[] {
   const normalized = normalizeSpans(text.length, spans);
   if (!text && normalized.length === 0) return [];
@@ -115,6 +117,15 @@ export function textRuns(
     if (span.imageId) {
       const image = images?.get(span.imageId);
       if (image) runs.push({ text: "", image });
+      cursor = span.end;
+      continue;
+    }
+    if (span.marker) {
+      const fallback =
+        span.marker.kind === "data"
+          ? span.marker.value.trim() || span.marker.name.trim() || "数据标记"
+          : "#ERROR!";
+      push(markerTexts?.get(span.marker.id) ?? fallback, {});
       cursor = span.end;
       continue;
     }

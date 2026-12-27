@@ -10,7 +10,14 @@
  * 输入允许重叠（例如手改存档、旧数据），重叠部分会按区间边界拆开并合并属性。
  */
 
-import type { InlineTagKind, Stamp, TextSpan } from "./types.ts";
+import type {
+  CalcMarker,
+  InlineMarker,
+  InlineTagKind,
+  MarkerScope,
+  Stamp,
+  TextSpan,
+} from "./types.ts";
 
 interface Flags {
   bold: boolean;
@@ -85,6 +92,105 @@ function sameStampArray(a: Stamp | undefined, b: Stamp | undefined): boolean {
   return a.every((value, index) => value === b[index]);
 }
 
+/** 引用 ID 会直接写进行内公式，只允许不会和运算符冲突的字符。 */
+export function isMarkerId(value: string): boolean {
+  return /^[A-Za-z0-9_]+$/.test(value);
+}
+
+/** 新建行内标记的 ID。复制/粘贴和新建标记共用同一格式。 */
+export function newMarkerId(): string {
+  const raw =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replace(/-/g, "")
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`.replace(/[^A-Za-z0-9]/g, "");
+  return `m${raw.slice(0, 12)}`;
+}
+
+function cleanScope(raw: unknown): MarkerScope | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const record = raw as Record<string, unknown>;
+  const clean = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    return [
+      ...new Set(
+        value.filter(
+          (item): item is string => typeof item === "string" && item.trim().length > 0,
+        ),
+      ),
+    ];
+  };
+  const entries = clean(record.entries);
+  const sections = clean(record.sections);
+  if (entries.length === 0 && sections.length === 0) return undefined;
+  return { entries, sections };
+}
+
+/** 读档/归一化时校验一个行内标记；结构坏掉的标记直接丢弃。 */
+export function normalizeMarker(raw: unknown): InlineMarker | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.id !== "string" || !isMarkerId(record.id)) return undefined;
+
+  if (record.kind === "data") {
+    return {
+      id: record.id,
+      kind: "data",
+      name: typeof record.name === "string" ? record.name : "",
+      value: typeof record.value === "string" ? record.value : "",
+    };
+  }
+
+  if (record.kind === "calc") {
+    const marker: CalcMarker = {
+      id: record.id,
+      kind: "calc",
+      formula: typeof record.formula === "string" ? record.formula : "",
+    };
+    const scope = cleanScope(record.scope);
+    if (scope) marker.scope = scope;
+    return marker;
+  }
+
+  return undefined;
+}
+
+/** 标记要复制进别的版本/草稿时深拷贝，避免共享 scope 数组。 */
+export function cloneMarker(marker: InlineMarker): InlineMarker {
+  if (marker.kind === "data") {
+    return { id: marker.id, kind: "data", name: marker.name, value: marker.value };
+  }
+  const copy: InlineMarker = { id: marker.id, kind: "calc", formula: marker.formula };
+  if (marker.scope && (marker.scope.entries.length > 0 || marker.scope.sections.length > 0)) {
+    copy.scope = {
+      entries: [...marker.scope.entries],
+      sections: [...marker.scope.sections],
+    };
+  }
+  return copy;
+}
+
+function sameMarker(a: InlineMarker | undefined, b: InlineMarker | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  if (a.id !== b.id || a.kind !== b.kind) return false;
+  if (a.kind === "data" && b.kind === "data") {
+    return a.name === b.name && a.value === b.value;
+  }
+  if (a.kind === "calc" && b.kind === "calc") {
+    if (a.formula !== b.formula) return false;
+    const left = a.scope ?? { entries: [], sections: [] };
+    const right = b.scope ?? { entries: [], sections: [] };
+    return (
+      sameStringArray(left.entries, right.entries) &&
+      sameStringArray(left.sections, right.sections)
+    );
+  }
+  return false;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
 /**
  * 归一化格式片段。`textLength` 是正文的 UTF-16 长度。
  * 传入空数组 / undefined 时返回空数组。
@@ -106,6 +212,13 @@ export function normalizeSpans(
     if (imageId) {
       const at = clampOffset(item.start, length);
       atoms.push({ start: at, end: at, imageId });
+      continue;
+    }
+
+    const marker = normalizeMarker(item.marker);
+    if (marker) {
+      const at = clampOffset(item.start, length);
+      atoms.push({ start: at, end: at, marker });
       continue;
     }
 
@@ -209,6 +322,7 @@ export function spansEqual(
     if (one.sectionId !== two.sectionId) return false;
     if ((one.tag ?? null) !== (two.tag ?? null)) return false;
     if ((one.imageId ?? null) !== (two.imageId ?? null)) return false;
+    if (!sameMarker(one.marker, two.marker)) return false;
     if (!sameStampArray(one.tagAt, two.tagAt)) return false;
   }
   return true;

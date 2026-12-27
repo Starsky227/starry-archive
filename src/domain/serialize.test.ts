@@ -108,7 +108,7 @@ test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 6);
+  assert.equal(doc.version, 8);
   assert.equal(doc.sections.length, 2);
   assert.deepEqual(doc.sections[0].tags, ["城市"]);
   assert.equal(doc.sections[0].note, "旧备注");
@@ -197,6 +197,38 @@ test("行内引用目标随正文一起存取", () => {
   ]);
 });
 
+test("行内数据/计算标记随存档往返，scope 不丢", () => {
+  let doc = newArchive("标记档案", defaultUnits());
+  doc = addSection(doc, { name: "甲", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const dataMarker = { id: "m1", kind: "data" as const, name: "粮食", value: "300" };
+  const calcMarker = {
+    id: "m2",
+    kind: "calc" as const,
+    formula: 'SUM("粮食")',
+    scope: { entries: ["ent-a"], sections: [sectionId] },
+  };
+  const titleMarker = { id: "m3", kind: "data" as const, name: "木材", value: "5" };
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标记",
+    titleSpans: [{ start: 0, end: 0, marker: titleMarker }],
+    body: "ab",
+    spans: [
+      { start: 0, end: 0, marker: dataMarker },
+      { start: 1, end: 1, marker: calcMarker },
+    ],
+  });
+  doc = built.doc;
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  const revision = restored.entries[0].revisions[0];
+  const spans = revision.spans ?? [];
+  assert.deepEqual(spans.map((span) => span.marker), [dataMarker, calcMarker]);
+  assert.deepEqual(revision.titleSpans?.map((span) => span.marker), [titleMarker]);
+  assert.equal(restored.version, 8);
+});
+
 test("零长度标签和 tagAt 随正文一起存取", () => {
   let doc = newArchive("标签档案", defaultUnits());
   doc = addSection(doc, { name: "头条", tags: [] });
@@ -256,7 +288,19 @@ test("行内图片位置随正文和图片资产一起存取", () => {
   assert.equal(projected[0].entries[0].images[0]?.id, "inline-img");
 });
 
-test("旧 v2 存档读成 v6，格式区间为空", () => {
+test("v7 存档仍能读并升级成 v8", () => {
+  const legacy = {
+    version: 7,
+    meta: { id: "arc-v7", units: defaultUnits() },
+    sections: [],
+    entries: [],
+  };
+  const doc = parseArchive(JSON.stringify(legacy));
+  assert.ok(doc);
+  assert.equal(doc.version, 8);
+});
+
+test("旧 v2 存档读成 v8，格式区间为空", () => {
   const legacy = {
     version: 2,
     meta: { id: "arc-v2" },
@@ -272,7 +316,7 @@ test("旧 v2 存档读成 v6，格式区间为空", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 6);
+  assert.equal(doc.version, 8);
   assert.equal(doc.sections[0].noteSpans, undefined);
   assert.equal(doc.entries[0].revisions[0].spans, undefined);
 });
@@ -369,7 +413,7 @@ test("地图底图、图片条目和位置随存档往返", () => {
 
   const restored = parseArchive(serializeArchive(built.doc));
   assert.ok(restored);
-  assert.equal(restored.version, 6);
+  assert.equal(restored.version, 8);
   assert.equal(restored.sections[0].kind, "map");
   assert.equal(restored.sections[0].map?.background?.id, "bg");
   const revision = restored.entries[0].revisions[0];
@@ -488,7 +532,7 @@ test("地图板块物件隐藏再找回仍保留目标、旋转和缩放", () =>
   assert.deepEqual(revision?.mapPos, { x: 0.4, y: 0.6 });
 });
 
-test("历法设置随存档往返，旧存档读成 v6 但没有 time", () => {
+test("历法设置随存档往返，旧存档读成 v8 但没有 time", () => {
   const day = (max: number) => ({ kind: "number" as const, min: 1, max });
   const month = (leap: boolean) => ({
     label: "月",
@@ -516,7 +560,7 @@ test("历法设置随存档往返，旧存档读成 v6 但没有 time", () => {
   });
   const restored = parseArchive(serializeArchive(doc));
   assert.ok(restored);
-  assert.equal(restored.version, 6);
+  assert.equal(restored.version, 8);
   assert.equal(restored.meta.time?.mode, "custom");
   assert.equal(restored.meta.time?.start, 2026);
   assert.deepEqual(restored.meta.time?.hidden, [
@@ -533,11 +577,11 @@ test("历法设置随存档往返，旧存档读成 v6 但没有 time", () => {
   delete legacyRecord.meta.time;
   const legacy = parseArchive(JSON.stringify(legacyRecord));
   assert.ok(legacy);
-  assert.equal(legacy.version, 6);
+  assert.equal(legacy.version, 8);
   assert.equal(legacy.meta.time, undefined);
 });
 
-test("v5 自定义历法和顶层省略区间会迁移为 v6 完整时间点", () => {
+test("v5 自定义历法和顶层省略区间会迁移为 v8 完整时间点", () => {
   const day = (max: number) => ({ kind: "number" as const, min: 1, max, label: "日" });
   const v5 = {
     version: 5,
@@ -578,7 +622,7 @@ test("v5 自定义历法和顶层省略区间会迁移为 v6 完整时间点", (
   };
   const restored = parseArchive(JSON.stringify(v5));
   assert.ok(restored);
-  assert.equal(restored.version, 6);
+  assert.equal(restored.version, 8);
   assert.equal(restored.meta.time?.custom?.root.label, "年");
   assert.deepEqual(restored.meta.time?.hidden, [
     { from: [2027, 1, 1], to: [2028, 12, 31] },

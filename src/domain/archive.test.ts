@@ -391,6 +391,23 @@ test("直接待更新标签在写入时间点也视为待更新", () => {
   assert.equal(entryHasPendingTag(entry, NOV1), true);
 });
 
+test("标题里的临时标签也参与待更新判断", () => {
+  let doc = newArchive("标题标签", units);
+  doc = addSection(doc, { name: "头条", tags: [] });
+  const sectionId = doc.sections[0].id;
+  const built = addEntry(doc, sectionId, NOV1, {
+    title: "标题",
+    titleSpans: [{ start: 1, end: 1, tag: "temporary", tagAt: NOV1 }],
+    body: "",
+  });
+  doc = built.doc;
+
+  const atWrite = projectSections(doc, NOV1)[0].entries[0];
+  const atLater = projectSections(doc, NOV3)[0].entries[0];
+  assert.equal(entryHasPendingTag(atWrite, NOV1), false);
+  assert.equal(entryHasPendingTag(atLater, NOV3), true);
+});
+
 test("隐藏后可以只删除某时间点的关键帧", () => {
   let doc = newArchive("关键帧", units);
   doc = addSection(doc, { name: "A", tags: [] });
@@ -565,7 +582,7 @@ test("参考存档（环境变量 STARRY_REFERENCE_ARCHIVE）仍能读出并往�
 
   const doc = parseArchive(readFileSync(path, "utf8"));
   assert.ok(doc, `参考存档应能解析：${path}`);
-  assert.equal(doc.version, 6);
+  assert.equal(doc.version, 8);
   assert.ok(doc.sections.length > 0);
   assert.ok(doc.entries.length > 0);
 

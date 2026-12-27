@@ -69,6 +69,36 @@ test("链接和格式重叠时按边界拆开，链接属性跟着走", () => {
   );
 });
 
+test("数据/计算标记是零长度标记，深拷贝并拆开格式片段", () => {
+  const scope = { entries: ["ent-a"], sections: ["sec-b"] };
+  const spans = normalizeSpans(4, [
+    { start: 0, end: 4, bold: true },
+    {
+      start: 2,
+      end: 2,
+      marker: { id: "m1", kind: "data", name: "粮食", value: "300" },
+    },
+    {
+      start: 3,
+      end: 3,
+      marker: { id: "m2", kind: "calc", formula: 'SUM("粮食")', scope },
+    },
+  ]);
+
+  assert.deepEqual(spans, [
+    { start: 0, end: 2, bold: true },
+    { start: 2, end: 2, marker: { id: "m1", kind: "data", name: "粮食", value: "300" } },
+    { start: 2, end: 3, bold: true },
+    { start: 3, end: 3, marker: { id: "m2", kind: "calc", formula: 'SUM("粮食")', scope } },
+    { start: 3, end: 4, bold: true },
+  ]);
+  if (spans[1].marker?.kind !== "data" || spans[3].marker?.kind !== "calc") {
+    throw new Error("marker kind");
+  }
+  assert.notEqual(spans[3].marker.scope, scope);
+  assert.notEqual(spans[3].marker.scope?.entries, scope.entries);
+});
+
 test("临时标签是零长度标记，会拆开它所在的格式片段", () => {
   assert.deepEqual(
     normalizeSpans(4, [

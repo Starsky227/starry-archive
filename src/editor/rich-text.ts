@@ -10,14 +10,30 @@
  * 序列化时再把 DOM 归一成不重叠的 TextSpan。
  */
 
-import { normalizeSpans } from "../domain/marks.ts";
+import { newMarkerId, normalizeMarker, normalizeSpans } from "../domain/marks.ts";
 import { compareStamps, stampKey } from "../domain/time.ts";
-import type { ImageAsset, InlineTagKind, Stamp, TextSpan } from "../domain/types.ts";
+import {
+  fallbackMarkerDisplay,
+  markerErrorMessage,
+  rewriteMarkerReferences,
+  type MarkerDisplay,
+} from "../domain/formula.ts";
+import type {
+  CalcMarker,
+  ImageAsset,
+  InlineMarker,
+  InlineTagKind,
+  Stamp,
+  TextSpan,
+} from "../domain/types.ts";
 
 export interface RichTextValue {
   text: string;
   spans: TextSpan[];
 }
+
+/** 应用内复制标记/标签时附带的富文本载荷；其他程序仍只看到 text/plain。 */
+export const RICH_TEXT_CLIPBOARD_TYPE = "application/x-starry-richtext+json";
 
 export interface RichTextEditorOptions {
   className?: string;
@@ -25,8 +41,14 @@ export interface RichTextEditorOptions {
   ariaLabel: string;
   rows: number;
   value: RichTextValue;
+  /** 单行模式：Enter 提交，粘贴里的换行变成空格（标题用）。 */
+  singleLine?: boolean;
+  /** 是否允许粗体/斜体/下划线/删除线；标题默认关闭，只保留标记和引用。 */
+  allowFormatting?: boolean;
   /** 当前时间点；有它才允许插入标签，也决定标签显示「临时」还是「待更新」。 */
   tagCursor?: Stamp;
+  /** 行内数据/计算标记在当前时间点的显示值（由应用层的公式引擎算好）。 */
+  markers?: ReadonlyMap<string, MarkerDisplay>;
   /** 可插入正文的行内图片资产；正文里缺 imageId 位置时会补在末尾（兼容旧存档）。 */
   images?: readonly ImageAsset[];
   /** 双击行内图片时回调（通常是打开预览）。 */
@@ -41,6 +63,8 @@ export interface RichTextEditorOptions {
   ) => void;
   onChange: (value: RichTextValue) => void;
   onCommit?: (value: RichTextValue) => void;
+  /** 粘贴了带行内标记的片段后调用；应用层借此重新计算公式显示。 */
+  onMarkersPasted?: (editor: RichTextEditor) => void;
 }
 
 type FormatCommand = "bold" | "italic" | "underline" | "strike";
@@ -148,6 +172,98 @@ function normalizeText(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/\u200b/g, "");
 }
 
+/** 粘贴前把复制来的片段的标记 ID 换成新 ID，公式里的内部引用同步重写。 */
+function parseClipboardPayload(raw: string): RichTextValue | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.text !== "string" || !Array.isArray(record.spans)) return null;
+    return {
+      text: record.text,
+      spans: normalizeSpans(record.text.length, record.spans as TextSpan[]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function preparePastedSpans(
+  spans: readonly TextSpan[],
+  allowFormatting: boolean,
+  allowMarkers: boolean,
+): TextSpan[] {
+  const mapping = new Map<string, string>();
+  if (allowMarkers) {
+    for (const span of spans) {
+      const marker = normalizeMarker(span.marker);
+      if (!marker || mapping.has(marker.id)) continue;
+      mapping.set(marker.id, newMarkerId());
+    }
+  }
+
+  const result: TextSpan[] = [];
+  for (const span of spans) {
+    if (span.imageId) continue;
+
+    if (span.marker && allowMarkers) {
+      const marker = normalizeMarker(span.marker);
+      if (!marker) continue;
+      const id = mapping.get(marker.id) ?? newMarkerId();
+      if (marker.kind === "data") {
+        result.push({
+          start: span.start,
+          end: span.end,
+          marker: { id, kind: "data", name: marker.name, value: marker.value },
+        });
+      } else {
+        const next: CalcMarker = {
+          id,
+          kind: "calc",
+          formula: rewriteMarkerReferences(marker.formula, mapping),
+        };
+        if (marker.scope && (marker.scope.entries.length > 0 || marker.scope.sections.length > 0)) {
+          next.scope = {
+            entries: [...marker.scope.entries],
+            sections: [...marker.scope.sections],
+          };
+        }
+        result.push({ start: span.start, end: span.end, marker: next });
+      }
+      continue;
+    }
+
+    if (span.tag && allowMarkers) {
+      const tag: TextSpan = { start: span.start, end: span.end, tag: span.tag };
+      if (span.tagAt) tag.tagAt = [...span.tagAt];
+      result.push(tag);
+      continue;
+    }
+
+    const style: TextSpan = { start: span.start, end: span.end };
+    if (allowFormatting) {
+      if (span.bold) style.bold = true;
+      if (span.italic) style.italic = true;
+      if (span.underline) style.underline = true;
+      if (span.strike) style.strike = true;
+    }
+    if (span.sectionId) style.sectionId = span.sectionId;
+    if (style.start === style.end) continue;
+    if (
+      !style.bold &&
+      !style.italic &&
+      !style.underline &&
+      !style.strike &&
+      !style.sectionId
+    ) {
+      continue;
+    }
+    result.push(style);
+  }
+
+  return result;
+}
+
 /** 从剪贴板里收集图片文件；截图/QQ/微信通常同时给出 items 和 files。 */
 function pastedImageFiles(data: DataTransfer | null): File[] {
   if (!data) return [];
@@ -180,7 +296,7 @@ function countTextOutsideTags(node: Node): number {
 
   for (let current = walker.nextNode(); current !== null; current = walker.nextNode()) {
     const text = current as Text;
-    if (text.parentElement?.closest(".inline-tag")) continue;
+    if (text.parentElement?.closest(".inline-tag, .inline-marker")) continue;
     total += text.data.length;
   }
 
@@ -194,7 +310,7 @@ function textOutsideTags(node: Node): string {
 
   for (let current = walker.nextNode(); current !== null; current = walker.nextNode()) {
     const text = current as Text;
-    if (text.parentElement?.closest(".inline-tag")) continue;
+    if (text.parentElement?.closest(".inline-tag, .inline-marker")) continue;
     total += text.data;
   }
 
@@ -221,7 +337,7 @@ function pointAtOffset(root: HTMLElement, offset: number): TextPoint | null {
 
   for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
     const text = node as Text;
-    if (text.parentElement?.closest(".inline-tag")) continue;
+    if (text.parentElement?.closest(".inline-tag, .inline-marker")) continue;
 
     last = { node: text, offset: text.data.length };
     if (offset <= used + text.data.length) {
@@ -234,6 +350,55 @@ function pointAtOffset(root: HTMLElement, offset: number): TextPoint | null {
     return { node: root, offset: 0 };
   }
   return last;
+}
+
+/**
+ * 把行内标记的插入点归一到引用/其他标记的外侧。
+ *
+ * 零长度标记和引用可以相邻；光标落在它们的边缘时，不能因为“起点在 .ref
+ * 或 chip 里面”就拒绝插入。真正落在引用文字中间时插到引用后面，避免把标记
+ * 拆进链接文字；落在已有标记内部时按偏移放到它前面/后面。
+ */
+function normalizeInlineInsertionRange(root: HTMLElement, source: Range): Range | null {
+  if (!root.contains(source.startContainer)) return null;
+  const range = source.cloneRange();
+  range.collapse(true);
+
+  const startElement =
+    range.startContainer.nodeType === Node.TEXT_NODE
+      ? range.startContainer.parentElement
+      : range.startContainer instanceof Element
+        ? range.startContainer
+        : null;
+
+  const atom = startElement?.closest<HTMLElement>(".inline-tag, .inline-marker");
+  if (atom && root.contains(atom)) {
+    const before = range.startOffset === 0;
+    const next = document.createRange();
+    if (before) next.setStartBefore(atom);
+    else next.setStartAfter(atom);
+    next.collapse(true);
+    return next;
+  }
+
+  const link = startElement?.closest<HTMLElement>(".ref");
+  if (link && root.contains(link)) {
+    const caret = offsetOfPoint(root, range.startContainer, range.startOffset);
+    if (caret === null) return range;
+
+    const beforeRange = document.createRange();
+    beforeRange.selectNodeContents(root);
+    beforeRange.setEndBefore(link);
+    const linkStart = countTextOutsideTags(beforeRange.cloneContents());
+
+    const next = document.createRange();
+    if (caret <= linkStart) next.setStartBefore(link);
+    else next.setStartAfter(link);
+    next.collapse(true);
+    return next;
+  }
+
+  return range;
 }
 
 function rangeFromOffsets(
@@ -264,6 +429,7 @@ function stripFormattingNode(node: Node): Node | null {
   if (
     element.classList.contains("ref") ||
     element.classList.contains("inline-tag") ||
+    element.classList.contains("inline-marker") ||
     element.dataset.sectionId
   ) {
     for (const child of [...element.childNodes]) {
@@ -334,7 +500,7 @@ function imageDropTargetAt(
   const targetImage = hit.closest<HTMLImageElement>("img.rich-editor__inline-image");
   if (targetImage) {
     if (targetImage === dragged || !root.contains(targetImage)) return null;
-    if (targetImage.closest(".inline-tag, .ref")) return null;
+    if (targetImage.closest(".inline-tag, .inline-marker, .ref")) return null;
     const rect = targetImage.getBoundingClientRect();
     const after = x > rect.left + rect.width / 2;
     const range = document.createRange();
@@ -362,7 +528,7 @@ function imageDropTargetAt(
     range.startContainer.nodeType === Node.ELEMENT_NODE
       ? (range.startContainer as Element)
       : range.startContainer.parentElement;
-  if (container?.closest(".inline-tag, .ref")) return null;
+  if (container?.closest(".inline-tag, .inline-marker, .ref")) return null;
 
   const box = range.getBoundingClientRect();
   const lineHeight = Number.parseFloat(getComputedStyle(root).lineHeight) || 20;
@@ -395,6 +561,7 @@ export class RichTextEditor {
 
   private readonly options: RichTextEditorOptions;
   private readonly images = new Map<string, ImageAsset>();
+  private markerDisplays: ReadonlyMap<string, MarkerDisplay>;
   private lastKey = "";
   private composing = false;
   private destroyed = false;
@@ -402,6 +569,7 @@ export class RichTextEditor {
 
   constructor(options: RichTextEditorOptions) {
     this.options = options;
+    this.markerDisplays = options.markers ?? new Map();
     for (const image of options.images ?? []) this.images.set(image.id, image);
 
     const element = document.createElement("div");
@@ -411,7 +579,7 @@ export class RichTextEditor {
     element.contentEditable = "true";
     element.spellcheck = false;
     element.setAttribute("role", "textbox");
-    element.setAttribute("aria-multiline", "true");
+    element.setAttribute("aria-multiline", options.singleLine ? "false" : "true");
     element.setAttribute("aria-label", options.ariaLabel);
     element.dataset.placeholder = options.placeholder;
     element.style.minHeight = `${Math.max(1, options.rows) * 1.7}em`;
@@ -462,6 +630,12 @@ export class RichTextEditor {
   }
 
   setValue(value: RichTextValue): void {
+    if (this.options.singleLine) {
+      value = {
+        text: value.text.replace(/[\r\n\t]/g, " "),
+        spans: value.spans,
+      };
+    }
     const spans = this.withInlineImages(value);
     renderValue(
       this.element,
@@ -470,6 +644,7 @@ export class RichTextEditor {
       this.options.tagCursor,
       this.images,
       this.options.onImageClick,
+      this.markerDisplays,
     );
     this.lastKey = valueKey(value.text, spans);
     this.updateEmpty(value.text, spans);
@@ -495,6 +670,59 @@ export class RichTextEditor {
 
   focus(): void {
     this.element.focus();
+  }
+
+  canFormat(): boolean {
+    return this.options.allowFormatting !== false;
+  }
+
+  /** 应用层重新计算公式后，就地更新本编辑器里的标记结果，不重建 DOM/选区。 */
+  refreshMarkers(displays: ReadonlyMap<string, MarkerDisplay>): void {
+    if (this.destroyed) return;
+    this.markerDisplays = displays;
+    for (const chip of this.element.querySelectorAll<HTMLElement>(".inline-marker")) {
+      const marker = markerFromElement(chip);
+      if (!marker) continue;
+      updateMarkerChip(chip, marker, displays.get(marker.id) ?? fallbackMarkerDisplay(marker));
+    }
+  }
+
+  /**
+   * 复制单个原子（标记/状态标签）。临时把选区缩到该 chip 上触发 copy，
+   * 再恢复原选区；复制内容走 handleCopy 的自定义剪贴板格式。
+   */
+  copyInlineElement(element: HTMLElement): boolean {
+    if (this.destroyed || !this.element.contains(element)) return false;
+    const selection = window.getSelection();
+    if (!selection) return false;
+    const previous = selection.rangeCount > 0 ? selection.getRangeAt(0).cloneRange() : null;
+
+    this.element.focus();
+    const range = document.createRange();
+    range.selectNode(element);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    }
+
+    if (previous && previous.startContainer.isConnected) {
+      selection.removeAllRanges();
+      selection.addRange(previous);
+    }
+    return copied;
+  }
+
+  /** 右键「粘贴」拿到自定义剪贴板格式时，用它插入标记/标签片段。 */
+  insertClipboardPayload(raw: string): boolean {
+    if (this.destroyed) return false;
+    const payload = parseClipboardPayload(raw);
+    if (!payload) return false;
+    return this.insertRichValue(payload);
   }
 
   refresh(): void {
@@ -706,7 +934,7 @@ export class RichTextEditor {
         : range.startContainer instanceof Element
           ? range.startContainer
           : null;
-    if (startElement?.closest(".ref, .inline-tag")) return false;
+    if (startElement?.closest(".ref, .inline-tag, .inline-marker")) return false;
 
     const link = document.createElement("span");
     link.className = "ref";
@@ -718,7 +946,7 @@ export class RichTextEditor {
       if (!text) return false;
       link.append(document.createTextNode(text));
     } else {
-      if (range.cloneContents().querySelector(".ref, .inline-tag")) return false;
+      if (range.cloneContents().querySelector(".ref, .inline-tag, .inline-marker")) return false;
       const fragment = range.extractContents();
       link.append(fragment);
     }
@@ -764,14 +992,9 @@ export class RichTextEditor {
       range.collapse(false);
     }
 
-    const startElement =
-      range.startContainer.nodeType === Node.TEXT_NODE
-        ? range.startContainer.parentElement
-        : range.startContainer instanceof Element
-          ? range.startContainer
-          : null;
-    if (startElement?.closest(".ref, .inline-tag")) return false;
-    if (range.cloneContents().querySelector(".ref, .inline-tag")) return false;
+    const normalized = normalizeInlineInsertionRange(this.element, range);
+    if (!normalized) return false;
+    range = normalized;
 
     // 空正文末尾有一个占位 br；标签要插在它前面，否则会先多出一个空行。
     if (range.startContainer === this.element && range.startOffset > 0) {
@@ -803,6 +1026,96 @@ export class RichTextEditor {
     chip.remove();
     this.emitChange();
     this.grow();
+  }
+
+  /** 在选区/光标处插入一个数据或计算标记；只能插在条目正文里。 */
+  insertMarker(marker: InlineMarker, display?: MarkerDisplay): boolean {
+    if (this.destroyed || !this.options.tagCursor) return false;
+    const normalizedMarker = normalizeMarker(marker);
+    if (!normalizedMarker) return false;
+
+    const selection = window.getSelection();
+    let range: Range | null = null;
+    if (selection && selection.rangeCount > 0) {
+      const current = selection.getRangeAt(0);
+      if (this.element.contains(current.commonAncestorContainer)) range = current;
+    }
+    if (!range) {
+      this.element.focus();
+      range = document.createRange();
+      range.selectNodeContents(this.element);
+      range.collapse(false);
+    }
+
+    const insertionRange = normalizeInlineInsertionRange(this.element, range);
+    if (!insertionRange) return false;
+    range = insertionRange;
+
+    if (range.startContainer === this.element && range.startOffset > 0) {
+      const before = this.element.childNodes[range.startOffset - 1];
+      if (before instanceof HTMLElement && before.dataset.sentinel === "1") {
+        range.setStartBefore(before);
+      }
+    }
+
+    range.collapse(true);
+    const chip = createMarkerChip(
+      normalizedMarker,
+      display ?? fallbackMarkerDisplay(normalizedMarker),
+    );
+    range.insertNode(chip);
+    range.setStartAfter(chip);
+    range.collapse(true);
+
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+
+    this.emitChange();
+    this.grow();
+    return true;
+  }
+
+  /** 替换一个已存在标记的内容；调用方在编辑气泡关闭后负责重画公式结果。 */
+  updateMarker(marker: InlineMarker): boolean {
+    if (this.destroyed) return false;
+    const normalized = normalizeMarker(marker);
+    if (!normalized) return false;
+
+    let changed = false;
+    for (const chip of this.element.querySelectorAll<HTMLElement>(".inline-marker")) {
+      if (chip.dataset.markerId !== normalized.id) continue;
+      setMarkerData(chip, normalized);
+      updateMarkerChip(chip, normalized, fallbackMarkerDisplay(normalized));
+      changed = true;
+    }
+    if (!changed) return false;
+
+    this.emitChange();
+    this.grow();
+    return true;
+  }
+
+  removeMarker(markerId: string): void {
+    if (this.destroyed) return;
+    let changed = false;
+    for (const chip of [...this.element.querySelectorAll<HTMLElement>(".inline-marker")]) {
+      if (chip.dataset.markerId !== markerId) continue;
+      chip.remove();
+      changed = true;
+    }
+    if (!changed) return;
+    this.emitChange();
+    this.grow();
+  }
+
+  getMarker(markerId: string): InlineMarker | undefined {
+    for (const chip of this.element.querySelectorAll<HTMLElement>(".inline-marker")) {
+      if (chip.dataset.markerId !== markerId) continue;
+      return markerFromElement(chip);
+    }
+    return undefined;
   }
 
   updateLinkTarget(link: HTMLElement, targetSectionId: string): void {
@@ -941,7 +1254,8 @@ export class RichTextEditor {
 
   private updateEmpty(text: string, spans: TextSpan[] = []): void {
     const empty =
-      text.length === 0 && !spans.some((span) => span.tag || span.imageId);
+      text.length === 0 &&
+      !spans.some((span) => span.tag || span.imageId || span.marker);
     this.element.dataset.empty = empty ? "true" : "false";
   }
 
@@ -954,6 +1268,7 @@ export class RichTextEditor {
 
   private insertText(text: string): void {
     if (this.destroyed || text.length === 0) return;
+    if (this.options.singleLine) text = text.replace(/[\r\n\t]/g, " ");
     this.element.focus();
 
     if (!this.hasSelection()) this.placeCaretAtEnd();
@@ -1080,30 +1395,40 @@ export class RichTextEditor {
     if (mod && !event.altKey) {
       const key = event.key.toLowerCase();
       const plain = !event.shiftKey;
+      const shortcut =
+        (plain && (key === "b" || key === "i" || key === "u")) ||
+        (event.shiftKey && key === "x");
+      if (shortcut) {
+        // 标题等禁用格式的编辑器也要吞掉浏览器默认的 Ctrl+B/I/U。
+        event.preventDefault();
+        if (!this.canFormat()) return;
+      }
 
       if (plain && key === "b") {
-        event.preventDefault();
         this.format("bold");
         return;
       }
       if (plain && key === "i") {
-        event.preventDefault();
         this.format("italic");
         return;
       }
       if (plain && key === "u") {
-        event.preventDefault();
         this.format("underline");
         return;
       }
       if (event.shiftKey && key === "x") {
-        event.preventDefault();
         this.format("strike");
         return;
       }
     }
 
-    if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (
+      event.key === "Tab" &&
+      !this.options.singleLine &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey
+    ) {
       event.preventDefault();
       if (event.shiftKey) this.outdent();
       else this.insertText("\t");
@@ -1112,6 +1437,10 @@ export class RichTextEditor {
 
     if (event.key === "Enter" && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault();
+      if (this.options.singleLine) {
+        this.element.blur();
+        return;
+      }
       this.insertText("\n");
     }
   }
@@ -1120,7 +1449,7 @@ export class RichTextEditor {
     if (this.destroyed || this.composing) return;
     if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
       event.preventDefault();
-      this.insertText("\n");
+      if (!this.options.singleLine) this.insertText("\n");
     }
   }
 
@@ -1132,9 +1461,20 @@ export class RichTextEditor {
     if (!this.element.contains(range.commonAncestorContainer)) return;
 
     const fragment = range.cloneContents();
-    if (!fragment.querySelector(".inline-tag")) return;
+    if (!fragment.querySelector(".inline-tag, .inline-marker")) return;
+    if (!event.clipboardData) return;
 
-    for (const tag of fragment.querySelectorAll(".inline-tag")) {
+    // 自定义载荷保留标记/标签/引用和格式（当前不复制图片资产，先过滤 imageId）。
+    const richRoot = document.createElement("div");
+    richRoot.append(fragment.cloneNode(true));
+    const value = serialize(richRoot);
+    const payload = {
+      version: 1,
+      text: value.text,
+      spans: value.spans.filter((span) => !span.imageId),
+    };
+
+    for (const tag of fragment.querySelectorAll(".inline-tag, .inline-marker")) {
       tag.replaceWith(document.createTextNode(tag.textContent ?? ""));
     }
     for (const br of fragment.querySelectorAll("br")) {
@@ -1145,15 +1485,27 @@ export class RichTextEditor {
     const container = document.createElement("div");
     container.append(fragment);
     const text = container.textContent ?? "";
-    if (!text || !event.clipboardData) return;
 
-    event.clipboardData.setData("text/plain", text);
+    if (text) event.clipboardData.setData("text/plain", text);
+    try {
+      event.clipboardData.setData(RICH_TEXT_CLIPBOARD_TYPE, JSON.stringify(payload));
+    } catch {
+      // 某些平台不接受自定义剪贴板类型时，至少保留纯文本。
+    }
     event.preventDefault();
   }
 
   private handlePaste(event: ClipboardEvent): void {
+    const data = event.clipboardData;
+
+    const custom = data?.getData(RICH_TEXT_CLIPBOARD_TYPE) ?? "";
+    if (custom && this.insertClipboardPayload(custom)) {
+      event.preventDefault();
+      return;
+    }
+
     if (this.options.onPasteImages) {
-      const images = pastedImageFiles(event.clipboardData);
+      const images = pastedImageFiles(data);
       if (images.length > 0) {
         event.preventDefault();
         this.options.onPasteImages(images, this.captureSelectionRange(), this);
@@ -1162,9 +1514,77 @@ export class RichTextEditor {
     }
 
     event.preventDefault();
-    const text = event.clipboardData?.getData("text/plain") ?? "";
+    let text = normalizeText(data?.getData("text/plain") ?? "");
+    if (this.options.singleLine) text = text.replace(/[\r\n\t]/g, " ");
     if (!text) return;
-    this.insertText(normalizeText(text));
+    this.insertText(text);
+  }
+
+  private insertRichValue(payload: RichTextValue): boolean {
+    if (this.destroyed) return false;
+    let text = payload.text;
+    if (this.options.singleLine) text = text.replace(/[\r\n\t]/g, " ");
+
+    const spans = normalizeSpans(
+      text.length,
+      preparePastedSpans(
+        payload.spans,
+        this.canFormat(),
+        this.options.tagCursor !== undefined,
+      ),
+    );
+    if (text.length === 0 && spans.length === 0) return false;
+
+    const holder = document.createElement("div");
+    renderValue(
+      holder,
+      text,
+      spans,
+      this.options.tagCursor,
+      this.images,
+      this.options.onImageClick,
+      this.markerDisplays,
+    );
+    for (const sentinel of [...holder.querySelectorAll('br[data-sentinel="1"]')]) {
+      sentinel.remove();
+    }
+
+    this.element.focus();
+    const selection = window.getSelection();
+    if (!selection) return false;
+    if (!this.hasSelection()) this.placeCaretAtEnd();
+    if (selection.rangeCount === 0) return false;
+
+    let range = selection.getRangeAt(0);
+    if (!this.element.contains(range.commonAncestorContainer)) {
+      this.placeCaretAtEnd();
+      if (selection.rangeCount === 0) return false;
+      range = selection.getRangeAt(0);
+    }
+
+    if (!range.collapsed) {
+      range.deleteContents();
+      range.collapse(true);
+    }
+    const normalized = normalizeInlineInsertionRange(this.element, range);
+    if (!normalized) return false;
+    range = normalized;
+
+    const nodes = [...holder.childNodes];
+    if (nodes.length === 0) return false;
+    const fragment = document.createDocumentFragment();
+    for (const node of nodes) fragment.append(node);
+    range.insertNode(fragment);
+    range.setStartAfter(nodes[nodes.length - 1]);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    this.reconcileSentinel();
+    this.emitChange();
+    this.grow();
+    this.options.onMarkersPasted?.(this);
+    return true;
   }
 }
 
@@ -1199,6 +1619,60 @@ function createTagChip(
     : "临时标签：下一个时间点及之后变为待更新";
   chip.textContent = pending ? "待更新" : "临时";
   return chip;
+}
+
+function markerFromElement(element: HTMLElement): InlineMarker | undefined {
+  const raw = element.dataset.marker;
+  if (!raw) return undefined;
+  try {
+    return normalizeMarker(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+function setMarkerData(chip: HTMLElement, marker: InlineMarker): void {
+  chip.dataset.markerId = marker.id;
+  chip.dataset.markerKind = marker.kind;
+  chip.dataset.marker = JSON.stringify(marker);
+}
+
+function createMarkerChip(
+  marker: InlineMarker,
+  display: MarkerDisplay | undefined,
+): HTMLSpanElement {
+  const resolved = display ?? fallbackMarkerDisplay(marker);
+  const chip = document.createElement("span");
+  chip.className = `inline-marker inline-marker--${marker.kind}`;
+  if (resolved.invalid) chip.classList.add("is-invalid");
+  if (resolved.error) chip.classList.add("is-error");
+  chip.contentEditable = "false";
+  chip.spellcheck = false;
+  chip.draggable = false;
+  chip.setAttribute("role", "note");
+  chip.textContent = resolved.text;
+  setMarkerData(chip, marker);
+  updateMarkerChip(chip, marker, resolved);
+  return chip;
+}
+
+function updateMarkerChip(
+  chip: HTMLElement,
+  marker: InlineMarker,
+  display: MarkerDisplay,
+): void {
+  chip.textContent = display.text;
+  chip.classList.toggle("inline-marker--data", marker.kind === "data");
+  chip.classList.toggle("inline-marker--calc", marker.kind === "calc");
+  chip.classList.toggle("is-invalid", display.invalid === true);
+  chip.classList.toggle("is-error", display.error !== undefined);
+  const label = marker.kind === "data" ? "数据标记" : "计算标记";
+  const error = markerErrorMessage(display.error);
+  chip.title = error ? `${label}：${error}` : label;
+  chip.setAttribute(
+    "aria-label",
+    error ? `${label}，${error}` : `${label}：${display.text}`,
+  );
 }
 
 function createInlineImage(
@@ -1243,6 +1717,7 @@ function renderValue(
   tagCursor?: Stamp,
   images?: ReadonlyMap<string, ImageAsset>,
   onImageClick?: (image: ImageAsset) => void,
+  markers?: ReadonlyMap<string, MarkerDisplay>,
 ): void {
   root.replaceChildren();
 
@@ -1269,6 +1744,14 @@ function renderValue(
     if (span.tag) {
       if (span.start === cursor) {
         root.append(createTagChip(span.tag, span.tagAt, tagCursor));
+      }
+      index += 1;
+      continue;
+    }
+
+    if (span.marker) {
+      if (span.start === cursor) {
+        root.append(createMarkerChip(span.marker, markers?.get(span.marker.id)));
       }
       index += 1;
       continue;
@@ -1350,8 +1833,8 @@ function styledNode(text: string, span: TextSpan): Node {
 
 function serialize(root: HTMLElement): RichTextValue {
   const runs: TextRun[] = [];
-  const tags: { at: number; kind: InlineTagKind; tagAt?: Stamp }[] = [];
-  const imageSpans: { at: number; imageId: string }[] = [];
+  /** 零长度原子按 DOM 顺序收集；调用方/读档方会在同一正文位置上保留这个先后顺序。 */
+  const atoms: TextSpan[] = [];
   let textLength = 0;
   let pendingBlockBreak = false;
 
@@ -1394,14 +1877,27 @@ function serialize(root: HTMLElement): RichTextValue {
         ensureBreak();
         pendingBlockBreak = false;
       }
-      tags.push({
-        at: textLength,
-        kind:
+      const span: TextSpan = {
+        start: textLength,
+        end: textLength,
+        tag:
           (element as HTMLElement).dataset.tag === "pending"
             ? "pending"
             : "temporary",
-        tagAt: parseTagAt((element as HTMLElement).dataset.tagAt),
-      });
+      };
+      const tagAt = parseTagAt((element as HTMLElement).dataset.tagAt);
+      if (tagAt) span.tagAt = tagAt;
+      atoms.push(span);
+      return;
+    }
+
+    if ((element as HTMLElement).classList.contains("inline-marker")) {
+      if (pendingBlockBreak) {
+        ensureBreak();
+        pendingBlockBreak = false;
+      }
+      const marker = markerFromElement(element as HTMLElement);
+      if (marker) atoms.push({ start: textLength, end: textLength, marker });
       return;
     }
 
@@ -1412,7 +1908,7 @@ function serialize(root: HTMLElement): RichTextValue {
           ensureBreak();
           pendingBlockBreak = false;
         }
-        imageSpans.push({ at: textLength, imageId });
+        atoms.push({ start: textLength, end: textLength, imageId });
       }
       return;
     }
@@ -1464,23 +1960,7 @@ function serialize(root: HTMLElement): RichTextValue {
     spans.push(span);
   }
 
-  for (const tag of tags) {
-    const span: TextSpan = {
-      start: tag.at,
-      end: tag.at,
-      tag: tag.kind,
-    };
-    if (tag.tagAt) span.tagAt = tag.tagAt;
-    spans.push(span);
-  }
-
-  for (const image of imageSpans) {
-    spans.push({
-      start: image.at,
-      end: image.at,
-      imageId: image.imageId,
-    });
-  }
+  spans.push(...atoms);
 
   return { text, spans: normalizeSpans(text.length, spans) };
 }
@@ -1580,7 +2060,7 @@ function syncToolbarState(): void {
 function updateToolbar(): void {
   const editor = editorFromSelection();
   const element = ensureToolbar();
-  if (!editor || !element) {
+  if (!editor || !element || !editor.canFormat()) {
     hideFormatToolbar();
     return;
   }

@@ -24,7 +24,7 @@ import type {
   TimeValueSpec,
 } from "./types.ts";
 import { defaultUnits, isCalendarUnits } from "./time.ts";
-import { normalizeSpans } from "./marks.ts";
+import { normalizeMarker, normalizeSpans } from "./marks.ts";
 import {
   customTopFirstStamp,
   customTopLastStamp,
@@ -442,6 +442,16 @@ function toSpans(raw: unknown, text: string): TextSpan[] {
       continue;
     }
 
+    const marker = normalizeMarker(record.marker);
+    if (marker) {
+      spans.push({
+        start: record.start,
+        end: record.start,
+        marker,
+      });
+      continue;
+    }
+
     spans.push({
       start: record.start,
       end: record.end,
@@ -538,6 +548,8 @@ function toEntries(raw: unknown): Entry[] {
       const revision = rawRevision as Record<string, unknown>;
       if (typeof revision.id !== "string" || !Array.isArray(revision.stamp)) return [];
 
+      const title = typeof revision.title === "string" ? revision.title : "";
+      const titleSpans = toSpans(revision.titleSpans, title);
       const body = typeof revision.body === "string" ? revision.body : "";
       const spans = toSpans(revision.spans, body);
       const parsed: Revision = {
@@ -546,10 +558,11 @@ function toEntries(raw: unknown): Entry[] {
           typeof part === "number" && Number.isFinite(part) ? Math.round(part) : 1,
         ),
         at: typeof revision.at === "number" ? revision.at : 0,
-        title: typeof revision.title === "string" ? revision.title : "",
+        title,
         body,
         removed: revision.removed === true,
       };
+      if (titleSpans.length > 0) parsed.titleSpans = titleSpans;
       if (spans.length > 0) parsed.spans = spans;
       const images = toImages(revision.images);
       if (images.length > 0) parsed.images = images;
@@ -601,7 +614,9 @@ export function parseArchive(raw: string): ArchiveDoc | null {
     record.version !== 3 &&
     record.version !== 4 &&
     record.version !== 5 &&
-    record.version !== 6
+    record.version !== 6 &&
+    record.version !== 7 &&
+    record.version !== 8
   ) {
     return null;
   }
@@ -627,7 +642,7 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   ]);
 
   return {
-    version: 6,
+    version: 8,
     meta: {
       id: meta.id,
       name: typeof meta.name === "string" ? meta.name : "未命名档案",

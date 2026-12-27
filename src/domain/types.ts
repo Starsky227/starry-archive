@@ -68,6 +68,34 @@ export interface ArchiveTimeConfig {
  */
 export type InlineTagKind = "temporary" | "pending";
 
+/** 计算标记的数据范围；缺省 = 当前标记所在板块的全部可见条目。 */
+export interface MarkerScope {
+  /** 明确只取这些条目里的数据。 */
+  entries: string[];
+  /** 明确取这些板块里的全部可见条目。 */
+  sections: string[];
+}
+
+/** 行内数据标记：类型就是数据名；数据可以是数字、文本或留空。 */
+export interface DataMarker {
+  id: string;
+  kind: "data";
+  name: string;
+  /** 原始输入值（字符串）；数字是否合法只在参与计算时判断。 */
+  value: string;
+}
+
+/** 行内计算标记：公式文本；结果永远派生，不写存档。 */
+export interface CalcMarker {
+  id: string;
+  kind: "calc";
+  formula: string;
+  /** 缺省 = 当前所在板块的全部可见数据；显式给出时只取这些条目/板块。 */
+  scope?: MarkerScope;
+}
+
+export type InlineMarker = DataMarker | CalcMarker;
+
 /**
  * 一张图片。图片以 data URL 直接存进 `.stararchive`，保证单文件可移动。
  * `width` / `height` 是像素尺寸，用来在地图/画廊里预留比例。
@@ -132,6 +160,11 @@ export interface TextSpan {
    * 和标签一样是零宽片段（`start === end`），位置就是插入位置。
    */
   imageId?: string;
+  /**
+   * 原子行内数据/计算标记。和标签/图片一样不占正文文字，`start === end`；
+   * 可见文字由标记本身和当前时间点派生，不写进 `body`。
+   */
+  marker?: InlineMarker;
 }
 
 export interface ArchiveMeta {
@@ -177,6 +210,8 @@ export interface Revision {
   /** 现实时间（毫秒），仅用于显示与排序兜底。 */
   at: number;
   title: string;
+  /** 标题里的行内标记/引用等；为空时省略。标题仍以 title 的纯文字为准。 */
+  titleSpans?: TextSpan[];
   body: string;
   /** 正文里的行内格式；为空时省略。 */
   spans?: TextSpan[];
@@ -206,8 +241,8 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  /** v6 起支持任意层数的自定义历法；v2/v3/v4/v5 读档时自动升级。 */
-  version: 6;
+  /** v8 起支持条目标题里的行内标记/引用；旧版 v2~v7 读档时自动升级。 */
+  version: 8;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];
