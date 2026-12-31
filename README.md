@@ -2,14 +2,15 @@
 
 以**时间轴**为核心的本地档案工具：所有内容围绕一条可自定义的时间轴展开，拖动时间轴就能看到「那一刻」的版面快照。全程离线，不联网。
 
-> **当前测试版本：[0.5.0-beta.1](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.0-beta.1)（2026-12-27 预发布；历法设置三页签 + 新建档案统一配置 + 任意层自定义历法 + 时间轮盘跳转 + 完整时间点省略区间 + 失效最近记录自动清理 + 行内数据/计算标记 + 条目标题标记与标记复制）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
+> **当前版本：[0.5.2](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.2)（2027-01-01 发布；地图悬浮界面与关键帧菜单 + 全局撤回 + 按板块筛选时间轴 + 等号公式/INT + 板块模板 + 标签替换与引用修复，存档 v9）** · [更新日志](CHANGELOG.md) · [GitHub Releases](https://github.com/Starsky227/starry-archive/releases)
 >
 > 设计目标见仓库里的 `星空档案馆软件规划.txt`。
 
 ## 下载与安装
 
 - **只想用软件**：去 [GitHub Releases](https://github.com/Starsky227/starry-archive/releases/latest) 下载安装包，一步步的图文式说明见 [docs/install.md](docs/install.md)（安装版 / 便携版怎么选、怎么装、打不开怎么办）。
-- **0.5.0-beta.1 测试版**：[下载安装包或便携版](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.0-beta.1)。这是预发布，不会替换稳定版 0.4.7；试用前请先备份档案（存档格式为 v8，0.4.7 及更早版本无法打开）。
+- **0.5.2 正式版**：[下载安装包或便携版](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.2)。存档格式为 v9，0.5.0-beta.1 及更早版本无法打开；升级前建议先备份档案。
+- **0.5.0-beta.1 旧测试版**：[下载安装包或便携版](https://github.com/Starsky227/starry-archive/releases/tag/v0.5.0-beta.1)。它使用存档 v8，不会替换稳定版 0.4.7；当前 0.5.2 使用 v9，试用新版前建议先备份档案。
 - **想改代码**：全新 Windows 电脑从零配置的完整流程见 [docs/setup.md](docs/setup.md)（版本要求、VS Build Tools、Rust、常见故障）。
 
 ## 一分钟了解
@@ -170,7 +171,7 @@
 - 关闭窗口或返回档案库时，未保存的改动（包括未命名档案）会先确认，不会悄悄丢掉。
 - **最近打开列表**存在 `%APPDATA%\com.starsky227.archive\recent.json`，只记路径、不存档案内容；文件被移动或改名后，用卡片上的「定位」重新链接，「✕」只移除记录、不删除文件。失效记录会记下首次发现失效的时间（`missingSince`），超过 7 天后自动移除；顶栏「清理已删除」可一键移除。
 - **图片直接内嵌在 JSON 里**（data URL，WebP），所以 `.stararchive` 仍是单文件、可直接拷贝；插入图片会让文件变大，条目图片长边限 2000px、地图底图限 4096px。
-- 存档格式是 **v8**（任意层自定义历法与完整时间点省略区间 + 行内数据/计算标记 + 条目标题里的标记/引用）：新版能读 v2/v3/v4/v5/v6/v7 并自动升级，但 **0.4.7 及更早的程序打不开 v8 文件**，升级前建议先备份一份 `.stararchive`。
+- 存档格式是 **v9**（在 v8 的行内标记和标题标记基础上，增加带数据名的公式标记与地图底图关键帧）：新版能读 v2~v8 并自动升级，但 **0.5.0-beta.1 及更早的程序打不开 v9 文件**，升级前建议先备份一份 `.stararchive`。
 - **0.3.0 起不再读写 `%APPDATA%\...\archives\*.json` 库内存档**；升级前如果还有需要的旧档案，请先用 0.2.0 打开并「导出存档」。
 
 ### 双击打开存档
@@ -268,7 +269,7 @@ src/domain/
   time.ts                 自定义时间单位、混合进制坐标、进位、格式化
   project.ts              「更新制」投影：doc + 时间点 → 那一刻的版面
   mutations.ts            纯函数式改档案
-  serialize.ts            存档解析与字段校验（v2~v7 → v8 迁移）
+  serialize.ts            存档解析与字段校验（v2~v8 → v9 迁移）
   *.test.ts               领域测试
   README.md               领域层说明
 src/media/

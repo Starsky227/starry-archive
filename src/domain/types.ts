@@ -80,6 +80,7 @@ export interface MarkerScope {
 export interface DataMarker {
   id: string;
   kind: "data";
+  /** 数据名（可选）；留空时只是普通的固定值标记，不参与按名称统计。 */
   name: string;
   /** 原始输入值（字符串）；数字是否合法只在参与计算时判断。 */
   value: string;
@@ -89,6 +90,8 @@ export interface DataMarker {
 export interface CalcMarker {
   id: string;
   kind: "calc";
+  /** 可选数据名；有名称的公式结果也能被 COUNT/SUM 等按名称聚合。 */
+  name: string;
   formula: string;
   /** 缺省 = 当前所在板块的全部可见数据；显式给出时只取这些条目/板块。 */
   scope?: MarkerScope;
@@ -118,9 +121,21 @@ export interface MapPosition {
 
 export type SectionKind = "text" | "map";
 
-/** 地图板块的静态底图；不参与时间旅行。 */
+/** 地图底图的一次关键帧；从该时间点起改用这张底图。 */
+export interface MapBackgroundRevision {
+  id: string;
+  stamp: Stamp;
+  /** 现实时间（毫秒），用于显示和排序兜底。 */
+  at: number;
+  image: ImageAsset;
+}
+
+/** 地图板块的底图历史；缺省或为空时兼容 v8 的静态 background。 */
 export interface SectionMap {
-  background: ImageAsset | null;
+  /** v8 及更早的静态底图；仅作为读档兼容时的历史回退，不再写入新的底图修改。 */
+  background?: ImageAsset | null;
+  /** v9 起按时间点生效的底图关键帧。 */
+  backgroundRevisions?: MapBackgroundRevision[];
 }
 
 /** 板块头像：显示用的小方形缩略图 + 来源图片/裁剪信息（便于之后重新调整）。 */
@@ -241,8 +256,8 @@ export interface Entry {
 }
 
 export interface ArchiveDoc {
-  /** v8 起支持条目标题里的行内标记/引用；旧版 v2~v7 读档时自动升级。 */
-  version: 8;
+  /** v9 起支持底图关键帧和带数据名的公式标记；旧版 v2~v8 读档时自动升级。 */
+  version: 9;
   meta: ArchiveMeta;
   sections: Section[];
   entries: Entry[];

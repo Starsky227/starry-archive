@@ -76,24 +76,23 @@ export function dataMarkerName(marker: DataMarker): string {
   return marker.name.trim();
 }
 
+/** 任何标记（固定值或公式）的可选数据名；空名称不参与按名称聚合。 */
+export function markerName(marker: InlineMarker): string {
+  return marker.name.trim();
+}
+
 /** 数据标记作为普通显示文字；数据为空时显示数据名。 */
 export function dataMarkerText(marker: DataMarker): string {
   const value = marker.value.trim();
   if (value) return value;
   const name = marker.name.trim();
-  return name || "数据标记";
+  return name || "固定值";
 }
 
 /** 纯显示兜底：即使还没算到结果，也能把标记画出来。 */
 export function fallbackMarkerDisplay(marker: InlineMarker): MarkerDisplay {
   if (marker.kind === "data") {
-    const invalid = !dataMarkerName(marker);
-    return {
-      text: dataMarkerText(marker),
-      ...(invalid
-        ? { invalid: true, error: { code: "#VALUE!", message: "数据标记缺少数据名" } }
-        : {}),
-    };
+    return { text: dataMarkerText(marker) };
   }
   return {
     text: "#ERROR!",
@@ -133,6 +132,7 @@ const FUNCTIONS = new Set([
   "MIN",
   "MAX",
   "ROUND",
+  "INT",
   "ABS",
   "IF",
   "PREVIOUS",
@@ -426,6 +426,11 @@ function validateCall(node: Extract<FormulaExpr, { type: "call" }>): string | nu
     return null;
   }
 
+  if (name === "INT") {
+    if (node.args.length !== 1) return "INT 只接受一个参数";
+    return null;
+  }
+
   if (name === "ABS") {
     if (node.args.length !== 1) return "ABS 只接受一个参数";
     return null;
@@ -528,9 +533,7 @@ export function validateMarkerFormat(
   marker: InlineMarker,
   levelCount?: number,
 ): string | null {
-  if (marker.kind === "data") {
-    return dataMarkerName(marker) ? null : "数据名不能为空";
-  }
+  if (marker.kind === "data") return null;
   return validateFormulaSyntax(marker.formula, levelCount);
 }
 
@@ -646,13 +649,15 @@ function scopeMarkerScope(marker: CalcMarker): MarkerScope | undefined {
   return scope;
 }
 
-/** 标记所在条目可见时，按当前作用域挑出参与聚合的数据标记。 */
+/** 标记所在条目可见时，按当前作用域挑出参与聚合的具名标记（固定值和公式都可）。 */
 function markersInScope(context: MarkerContext, location: MarkerLocation): MarkerLocation[] {
   const marker = location.marker;
   const scope = marker.kind === "calc" ? scopeMarkerScope(marker) : undefined;
 
   return context.locations.filter((item) => {
-    if (item.marker.kind !== "data") return false;
+    // 聚合参数所在的标记自身不进入参数集合，避免 SUM("总量") 自己引用自己。
+    if (item === location) return false;
+    if (!markerName(item.marker)) return false;
     if (scope) {
       if (item.entryId && scope.entries.includes(item.entryId)) return true;
       if (scope.sections.includes(item.sectionId)) return true;
@@ -701,16 +706,12 @@ class MarkerEngine {
     context.visiting.add(id);
     let result: EvalResult;
     if (location.marker.kind === "data") {
-      const name = dataMarkerName(location.marker);
-      if (!name) {
-        result = failed("#VALUE!", "数据标记缺少数据名");
-      } else {
-        const numeric = parseNumericText(location.marker.value);
-        result =
-          numeric === null
-            ? failed("#VALUE!", `数据标记「${name}」没有数字数据`)
-            : ok(numeric);
-      }
+      const numeric = parseNumericText(location.marker.value);
+      const name = markerName(location.marker);
+      result =
+        numeric === null
+          ? failed("#VALUE!", `${name ? `数据标记「${name}」` : "固定值标记"}没有数字数据`)
+          : ok(numeric);
     } else {
       result = this.evaluateCalc(context, location, location.marker);
     }
@@ -894,25 +895,38 @@ class MarkerEngine {
       if (isFormulaFailure(typeResult)) return typeResult;
       const typeName = typeResult.value;
       const matching = markersInScope(context, owner).filter(
-        (item) => item.marker.kind === "data" && dataMarkerName(item.marker) === typeName,
+        (item) => markerName(item.marker) === typeName,
       );
 
       if (call.name === "COUNT") return { ok: true, value: matching.length };
 
       const numbers: number[] = [];
       for (const item of matching) {
-        if (item.marker.kind !== "data") continue;
-        const numeric = parseNumericText(item.marker.value);
-        if (numeric === null) {
-          return {
-            ok: false,
-            error: {
-              code: "#VALUE!",
-              message: `数据标记「${typeName}」中有空数据或文本，不能用 ${call.name}`,
-            },
-          };
+        if (item.marker.kind === "data") {
+          const numeric = parseNumericText(item.marker.value);
+          if (numeric === null) {
+            return {
+              ok: false,
+              error: {
+                code: "#VALUE!",
+                message: `数据标记「${typeName}」中有空数据或文本，不能用 ${call.name}`,
+              },
+            };
+          }
+          numbers.push(numeric);
+        } else {
+          const evaluated = this.evaluateLocation(context, item);
+          if (!evaluated.ok) {
+            return {
+              ok: false,
+              error: evaluated.error ?? {
+                code: "#VALUE!",
+                message: `公式标记「${typeName}」不能用于 ${call.name}`,
+              },
+            };
+          }
+          numbers.push(evaluated.value);
         }
-        numbers.push(numeric);
       }
 
       if (call.name === "SUM") {
@@ -953,6 +967,20 @@ class MarkerEngine {
       return { ok: true, value: Math.round(number.value * factor) / factor };
     }
 
+    if (call.name === "INT") {
+      if (call.args.length !== 1) {
+        return { ok: false, error: { code: "#VALUE!", message: "INT 只接受一个参数" } };
+      }
+      const number = valueNumber(this.evalExpr(call.args[0], context, owner), "INT");
+      if (!number.ok) {
+        return {
+          ok: false,
+          error: number.error ?? { code: "#VALUE!", message: "INT 参数错误" },
+        };
+      }
+      return { ok: true, value: Math.floor(number.value) };
+    }
+
     if (call.name === "ABS") {
       if (call.args.length !== 1) {
         return { ok: false, error: { code: "#VALUE!", message: "ABS 只接受一个参数" } };
@@ -981,13 +1009,10 @@ class MarkerEngine {
     if (expr.type === "ref") {
       const target = context.byId.get(expr.id)?.length === 1 ? context.byId.get(expr.id)?.[0] : undefined;
       if (!target) return { ok: false, error: { code: "#REF!", message: `找不到标记引用：${expr.id}` } };
-      if (target.marker.kind !== "data") {
-        return { ok: false, error: { code: "#VALUE!", message: "聚合函数的参数必须是数据标记" } };
-      }
-      if (!dataMarkerName(target.marker)) {
+      if (!markerName(target.marker)) {
         return { ok: false, error: { code: "#VALUE!", message: "数据标记缺少数据名" } };
       }
-      return { ok: true, value: dataMarkerName(target.marker) };
+      return { ok: true, value: markerName(target.marker) };
     }
     return {
       ok: false,
@@ -1091,17 +1116,9 @@ class MarkerEngine {
   }
 
   private dataDisplay(marker: DataMarker): MarkerDisplay {
-    const name = dataMarkerName(marker);
+    const name = markerName(marker);
     const value = marker.value.trim();
-    const text = value || name || "数据标记";
-    if (!name) {
-      return {
-        text,
-        invalid: true,
-        error: { code: "#VALUE!", message: "数据标记缺少数据名" },
-      };
-    }
-    return { text };
+    return { text: value || name || "固定值" };
   }
 }
 
@@ -1158,6 +1175,94 @@ export function rewriteMarkerReferences(
         index = end;
         continue;
       }
+    }
+    result += ch;
+    index += 1;
+  }
+  return result;
+}
+
+/** 列出公式字符串字面量之外出现的全部 `@ID`（按出现顺序去重）。 */
+export function markerReferencesInFormula(formula: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let index = 0;
+  while (index < formula.length) {
+    const ch = formula[index];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      index += 1;
+      while (index < formula.length) {
+        const current = formula[index];
+        index += 1;
+        if (current === "\\" && index < formula.length) {
+          index += 1;
+          continue;
+        }
+        if (current === quote) break;
+      }
+      continue;
+    }
+    if (ch === MARKER_REF_PREFIX) {
+      let end = index + 1;
+      while (end < formula.length && /[A-Za-z0-9_]/.test(formula[end])) end += 1;
+      const id = formula.slice(index + 1, end);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+      index = end;
+      continue;
+    }
+    index += 1;
+  }
+  return ids;
+}
+
+/**
+ * 把公式里的函数名统一成大写（`sum("粮食")` → `SUM("粮食")`）。
+ * 字符串字面量、@ID 引用、普通名称/数据名保持原样，避免改写用户数据。
+ */
+export function normalizeFormulaFunctionCase(formula: string): string {
+  let result = "";
+  let index = 0;
+  while (index < formula.length) {
+    const ch = formula[index];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      result += ch;
+      index += 1;
+      while (index < formula.length) {
+        const current = formula[index];
+        result += current;
+        index += 1;
+        if (current === "\\" && index < formula.length) {
+          result += formula[index];
+          index += 1;
+          continue;
+        }
+        if (current === quote) break;
+      }
+      continue;
+    }
+    if (ch === MARKER_REF_PREFIX) {
+      let end = index + 1;
+      while (end < formula.length && /[A-Za-z0-9_]/.test(formula[end])) end += 1;
+      result += formula.slice(index, end);
+      index = end;
+      continue;
+    }
+    if (/[A-Za-z_\u0080-\uffff]/.test(ch)) {
+      let end = index + 1;
+      while (end < formula.length && /[A-Za-z0-9_\u0080-\uffff]/.test(formula[end])) {
+        end += 1;
+      }
+      const name = formula.slice(index, end);
+      let look = end;
+      while (look < formula.length && /\s/.test(formula[look])) look += 1;
+      result += formula[look] === "(" ? name.toUpperCase() : name;
+      index = end;
+      continue;
     }
     result += ch;
     index += 1;

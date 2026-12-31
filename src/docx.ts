@@ -123,7 +123,7 @@ export function textRuns(
     if (span.marker) {
       const fallback =
         span.marker.kind === "data"
-          ? span.marker.value.trim() || span.marker.name.trim() || "数据标记"
+          ? span.marker.value.trim() || span.marker.name.trim() || "固定值"
           : "#ERROR!";
       push(markerTexts?.get(span.marker.id) ?? fallback, {});
       cursor = span.end;

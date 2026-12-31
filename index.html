@@ -30,8 +30,10 @@
       <div class="menu" data-menu>
         <button class="menu__title" type="button">编辑</button>
         <div class="menu__list" hidden>
-          <button type="button" data-action="new-section">新建板块</button>
-          <button type="button" data-action="new-entry">新建条目<span class="menu__key">Ctrl+N</span></button>
+          <div class="menu__section-title">撤回</div>
+          <div id="edit-undo-list" class="menu__undo-list"></div>
+          <div class="menu__sep"></div>
+          <button type="button" data-action="manage-templates">管理模板…</button>
         </div>
       </div>
 
@@ -48,6 +50,7 @@
       <div class="menu" data-menu>
         <button class="menu__title" type="button">帮助</button>
         <div class="menu__list" hidden>
+          <button type="button" data-action="formula-help">公式用法…</button>
           <button type="button" data-action="about">关于星空档案馆</button>
         </div>
       </div>
@@ -441,6 +444,46 @@
         <button id="about-close" class="btn btn--primary" type="button">知道了</button>
       </div>
     </dialog>
+    <!-- ========== 公式用法 ========== -->
+    <dialog id="formula-dialog" class="dialog dialog--wide formula-dialog">
+      <div class="form">
+        <h2 class="dialog__title">公式用法</h2>
+        <p class="dialog__text muted">公式写在标记内容里，以 = 开头；模糊搜索函数名或说明即可。</p>
+        <input
+          id="formula-help-search"
+          class="input formula-help__search"
+          type="search"
+          placeholder="搜索函数或说明，例如 SUM、上一期、小数…"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="搜索公式用法"
+        />
+        <div id="formula-help-list" class="formula-help-list"></div>
+        <div class="dialog__actions">
+          <div class="spacer"></div>
+          <button id="formula-help-close" class="btn btn--primary" type="button">关闭</button>
+        </div>
+      </div>
+    </dialog>
+    <!-- ========== 板块模板管理 ========== -->
+    <dialog id="template-dialog" class="dialog dialog--wide template-dialog">
+      <div class="form">
+        <h2 class="dialog__title">板块模板</h2>
+        <p class="dialog__text muted">模板保存在程序内，不随档案移动。模板记录某个时间点的板块内容，创建板块时可以直接使用。</p>
+        <div class="template-manager">
+          <div class="template-manager__sidebar">
+            <div id="template-list" class="template-list"></div>
+            <button id="template-new" class="btn" type="button">＋ 新建空白模板</button>
+          </div>
+          <div id="template-detail" class="template-detail"></div>
+        </div>
+        <div class="dialog__actions">
+          <span id="template-status" class="muted template-manager__status"></span>
+          <div class="spacer"></div>
+          <button id="template-close" class="btn btn--primary" type="button">关闭</button>
+        </div>
+      </div>
+    </dialog>
     <!-- ========== 文字格式工具栏 ========== -->
     <div id="format-toolbar" class="format-toolbar" role="toolbar" aria-label="文字格式" hidden>
       <button type="button" data-format="bold" title="加粗（Ctrl+B）" aria-label="加粗">B</button>
@@ -464,33 +507,26 @@
       </button>
     </div>
 
-    <!-- ========== 行内数据/计算标记编辑浮窗 ========== -->
+    <!-- ========== 行内标记编辑浮窗 ========== -->
     <div id="marker-editor" class="marker-editor" hidden>
       <div class="marker-editor__head">
-        <span id="marker-editor-title">数据标记</span>
+        <span id="marker-editor-title">行内标记</span>
         <span id="marker-editor-id" class="marker-editor__id" hidden></span>
         <button id="marker-editor-close" class="icon-btn marker-editor__close" type="button" title="取消编辑（不保存本次修改）" aria-label="取消编辑">✕</button>
       </div>
-      <div id="marker-editor-data" class="marker-editor__body">
-        <label class="marker-editor__field">
-          <span>数据名</span>
-          <input id="marker-data-name" type="text" autocomplete="off" maxlength="80" />
-        </label>
-        <div id="marker-data-suggestions" class="marker-suggestions" hidden></div>
-        <label class="marker-editor__field">
-          <span>数据</span>
-          <input id="marker-data-value" type="text" autocomplete="off" maxlength="120" />
-        </label>
-        <p class="marker-editor__hint">数据留空时显示数据名，COUNT 仍计 1；SUM 只接受数字。</p>
-      </div>
-      <div id="marker-editor-calc" class="marker-editor__body" hidden>
-        <label class="marker-editor__field">
-          <span>公式</span>
-          <input id="marker-formula" type="text" autocomplete="off" spellcheck="false" maxlength="2000" />
-        </label>
-        <p class="marker-editor__hint">输入时单击正文中的其他标记，可插入它的引用 ID。</p>
+      <label class="marker-editor__field">
+        <span>数据名（可选）</span>
+        <input id="marker-data-name" type="text" autocomplete="off" maxlength="80" />
+      </label>
+      <div id="marker-data-suggestions" class="marker-suggestions" hidden></div>
+      <label class="marker-editor__field">
+        <span>值 / 公式</span>
+        <input id="marker-content" type="text" autocomplete="off" spellcheck="false" maxlength="2000" placeholder="固定值，或以 = 开头的公式" />
+      </label>
+      <p id="marker-editor-reference-error" class="marker-editor__references" hidden></p>
+      <p class="marker-editor__hint">直接输入固定值；以 <code>=</code> 开头表示公式。输入公式时单击正文中的其他标记可插入引用 ID。</p>
+      <div id="marker-formula-controls" hidden>
         <div class="marker-editor__row">
-          <button id="marker-formula-help-btn" class="btn btn--ghost" type="button">公式用法</button>
           <button id="marker-scope-btn" class="btn btn--ghost" type="button">范围：本板块</button>
         </div>
         <div id="marker-scope-panel" class="marker-scope" hidden></div>
@@ -498,18 +534,6 @@
       <div class="marker-editor__actions">
         <span id="marker-editor-status" class="marker-editor__status" hidden></span>
         <button id="marker-editor-done" class="btn btn--primary" type="button">完成</button>
-      </div>
-      <div id="formula-help" class="formula-help" hidden>
-        <div class="formula-help__title">公式用法</div>
-        <div class="formula-help__line"><code>COUNT("粮食")</code> 统计范围内数据名为“粮食”的标记数；空数据也算 1 个。</div>
-        <div class="formula-help__line"><code>SUM("粮食")</code> 对范围内该类型的所有数字求和；有文本或空数据会报错。</div>
-        <div class="formula-help__line"><code>AVERAGE("粮食")</code> / <code>AVG</code>、<code>MIN</code>、<code>MAX</code> 也只接受数字。</div>
-        <div class="formula-help__line"><code>ROUND(数值, 小数位)</code>、<code>ABS(数值)</code> 可用于格式化结果，<code>IF(条件, 真值, 假值)</code> 可按条件分支。</div>
-        <div class="formula-help__line">比较运算：<code>= &lt;&gt; &lt; &lt;= &gt; &gt;=</code>，例如 <code>IF(SUM("粮食") &gt; 100, 1, 0)</code>。</div>
-        <div class="formula-help__line"><code>previous()</code>：当前标记自己的上一期值。<code>previous(ID)</code> / <code>previous(ID, 时间跨度)</code>：指定标记的上一期值。</div>
-        <div class="formula-help__line">以当前显示时间在时间线上的上一期为准：时间跨度 <code>1</code> 是最高时间级（上一年），<code>2</code> 是第二级（上一月），留空取最短时间级（上一日）；找不到有效值为 0。</div>
-        <div class="formula-help__line">算术运算符：<code>+ - * / ^ ( )</code>。点击正文中的其他标记可插入 <code>@引用ID</code>。</div>
-        <div class="formula-help__line">默认范围是本板块的全部可见数据；可以用「范围」选择条目或其他板块。</div>
       </div>
     </div>
 
@@ -608,14 +632,21 @@
       <button type="button" data-new-section-action="blank">新建空白板块</button>
       <button type="button" data-new-section-action="map">新建地图板块</button>
       <button type="button" data-new-section-action="import">从 Word 导入为新板块…</button>
+      <div class="section-menu__sep"></div>
+      <div class="menu__section-title">从模板创建</div>
+      <div id="new-section-templates" class="new-section-templates"></div>
     </div>
 
     <!-- ========== 板块三点菜单 ========== -->
     <div id="section-menu" class="section-menu" popover role="menu" aria-label="板块操作">
-      <button type="button" data-section-action="map-background" data-map-only>导入底图…</button>
+      <button type="button" data-section-action="map-background" data-map-only>添加/更换底图…</button>
+      <button type="button" data-section-action="map-keyframe" data-map-only>添加底图关键帧</button>
+      <button type="button" data-section-action="map-delete-keyframe" data-map-only>删除底图关键帧</button>
       <button type="button" data-section-action="map-export" data-map-only>导出地图 PNG…</button>
       <button type="button" data-section-action="import" data-text-only>用 Word 匹配导入…</button>
       <button type="button" data-section-action="export" data-text-only>导出 Word…</button>
+      <button type="button" data-section-action="add-keyframe">添加关键帧（全部条目）</button>
+      <button type="button" data-section-action="save-template">保存为模板…</button>
       <button type="button" data-section-action="clear-keyframes">清除板块当前关键帧…</button>
       <div class="section-menu__sep"></div>
       <button type="button" data-section-action="delete" class="is-danger">删除板块</button>
@@ -629,6 +660,7 @@
 
     <!-- ========== 条目三点菜单 ========== -->
     <div id="entry-menu" class="section-menu entry-menu" popover role="menu" aria-label="条目操作">
+      <button type="button" data-entry-action="add-keyframe">添加关键帧</button>
       <button type="button" data-entry-action="hide">在此时间隐藏</button>
       <button type="button" data-entry-action="delete-revision">删除关键帧</button>
       <div class="section-menu__sep"></div>
@@ -686,7 +718,7 @@
       />
       <ul id="section-tag-list" class="tags-popover__list"></ul>
       <div class="tags-popover__foot">
-        <p class="tags-popover__hint">点已有标签加入或移出（移出不会立刻删除）；输入新名字后回车创建</p>
+        <p id="section-tag-picker-hint" class="tags-popover__hint">点已有标签加入或移出（移出不会立刻删除）；输入新名字后回车创建</p>
         <div class="tags-popover__actions">
           <span id="section-tag-count" class="tags-popover__count"></span>
           <div class="tags-popover__buttons">

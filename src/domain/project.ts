@@ -77,6 +77,18 @@ export function revisionAt(entry: Entry, at: Stamp | null): Revision | null {
   return found;
 }
 
+/** 地图板块在某个时间点实际使用的底图：取最近的有效底图关键帧，没有时回退旧静态底图。 */
+export function mapBackgroundAt(section: Section, at: Stamp | null): ImageAsset | null {
+  const revisions = section.map?.backgroundRevisions ?? [];
+  let found: (typeof revisions)[number] | null = null;
+  for (const revision of revisions) {
+    if (at !== null && compareStamps(revision.stamp, at) > 0) continue;
+    if (found === null || compareStamps(revision.stamp, found.stamp) >= 0) found = revision;
+  }
+  if (found) return found.image;
+  return section.map?.background ?? null;
+}
+
 /** 版面上每个板块显示什么。 */
 export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSection[] {
   const buckets = new Map<string, ProjectedEntry[]>();
@@ -136,10 +148,33 @@ export function projectSections(doc: ArchiveDoc, at: Stamp | null): ProjectedSec
 }
 
 /** 时间轴上所有关键帧（有写入的时间点），升序去重。 */
+export function sectionKeyframeStamps(doc: ArchiveDoc, sectionId: string): Stamp[] {
+  const seen = new Map<string, Stamp>();
+  for (const entry of doc.entries) {
+    if (entry.sectionId !== sectionId) continue;
+    for (const revision of entry.revisions) {
+      const key = revision.stamp.join("-");
+      if (!seen.has(key)) seen.set(key, revision.stamp);
+    }
+  }
+  const section = doc.sections.find((item) => item.id === sectionId);
+  for (const revision of section?.map?.backgroundRevisions ?? []) {
+    const key = revision.stamp.join("-");
+    if (!seen.has(key)) seen.set(key, revision.stamp);
+  }
+  return [...seen.values()].sort(compareStamps);
+}
+
 export function keyframeStamps(doc: ArchiveDoc): Stamp[] {
   const seen = new Map<string, Stamp>();
   for (const entry of doc.entries) {
     for (const revision of entry.revisions) {
+      const key = revision.stamp.join("-");
+      if (!seen.has(key)) seen.set(key, revision.stamp);
+    }
+  }
+  for (const section of doc.sections) {
+    for (const revision of section.map?.backgroundRevisions ?? []) {
       const key = revision.stamp.join("-");
       if (!seen.has(key)) seen.set(key, revision.stamp);
     }

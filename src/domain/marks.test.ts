@@ -81,7 +81,7 @@ test("数据/计算标记是零长度标记，深拷贝并拆开格式片段", (
     {
       start: 3,
       end: 3,
-      marker: { id: "m2", kind: "calc", formula: 'SUM("粮食")', scope },
+      marker: { id: "m2", kind: "calc", name: "", formula: 'SUM("粮食")', scope },
     },
   ]);
 
@@ -89,7 +89,7 @@ test("数据/计算标记是零长度标记，深拷贝并拆开格式片段", (
     { start: 0, end: 2, bold: true },
     { start: 2, end: 2, marker: { id: "m1", kind: "data", name: "粮食", value: "300" } },
     { start: 2, end: 3, bold: true },
-    { start: 3, end: 3, marker: { id: "m2", kind: "calc", formula: 'SUM("粮食")', scope } },
+    { start: 3, end: 3, marker: { id: "m2", kind: "calc", name: "", formula: 'SUM("粮食")', scope } },
     { start: 3, end: 4, bold: true },
   ]);
   if (spans[1].marker?.kind !== "data" || spans[3].marker?.kind !== "calc") {

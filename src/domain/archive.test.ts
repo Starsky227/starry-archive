@@ -582,7 +582,7 @@ test("参考存档（环境变量 STARRY_REFERENCE_ARCHIVE）仍能读出并往�
 
   const doc = parseArchive(readFileSync(path, "utf8"));
   assert.ok(doc, `参考存档应能解析：${path}`);
-  assert.equal(doc.version, 8);
+  assert.equal(doc.version, 9);
   assert.ok(doc.sections.length > 0);
   assert.ok(doc.entries.length > 0);
 

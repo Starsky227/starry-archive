@@ -6,6 +6,8 @@ import { defaultUnits } from "./time.ts";
 import {
   evaluateMarkers,
   markerEntriesAt,
+  markerReferencesInFormula,
+  normalizeFormulaFunctionCase,
   validateFormulaSyntax,
   validateMarkerFormat,
 } from "./formula.ts";
@@ -46,7 +48,9 @@ function dataMarker(id: string, name: string, value: string): InlineMarker {
 }
 
 function calcMarker(id: string, formula: string, scope?: { entries: string[]; sections: string[] }): InlineMarker {
-  return scope ? { id, kind: "calc", formula, scope } : { id, kind: "calc", formula };
+  return scope
+    ? { id, kind: "calc", name: "", formula, scope }
+    : { id, kind: "calc", name: "", formula };
 }
 
 test("公式支持四则、括号、幂、一元正负号与数学优先级", () => {
@@ -61,6 +65,7 @@ test("公式支持四则、括号、幂、一元正负号与数学优先级", ()
     ["c5", "2 ^ -2", "0.25"],
     ["c6", "=10 / 4 + 1", "3.5"],
     ["c7", "ABS(-3) + ROUND(10 / 3, 2)", "6.33"],
+    ["c8", "INT(1.9) + INT(-1.1) + INT(4)", "3"],
   ];
   for (const [id, formula] of formulas) {
     const marker = calcMarker(id, formula);
@@ -174,7 +179,7 @@ test("COUNT 只按数据名计数，忽略数字、文本和空数据；SUM 只�
   assert.equal(displays.get("d5"), "将军");
 });
 
-test("数据名为空的标记算格式错误，引用它会让计算报错", () => {
+test("数据名可省略：无名固定值仍可直接引用，但不参与按名称聚合", () => {
   let doc = newArchive("错误", units);
   doc = addSection(doc, { name: "甲", tags: [] });
   const sectionId = doc.sections[0].id;
@@ -184,12 +189,12 @@ test("数据名为空的标记算格式错误，引用它会让计算报错", ()
   doc = addMarkerEntry(doc, sectionId, T, calcMarker("c2", 'SUM("")'), "空类型").doc;
 
   const displays = evaluateMarkers(doc, { at: T, entries: markerEntriesAt(doc, T) });
-  assert.equal(displays.get("bad")?.invalid, true);
+  assert.equal(displays.get("bad")?.invalid, undefined);
   assert.equal(displays.get("bad")?.text, "10");
-  assert.equal(displays.get("c1")?.text, "#VALUE!");
+  assert.equal(displays.get("c1")?.text, "11");
   assert.equal(displays.get("c2")?.text, "#VALUE!");
 
-  assert.ok(validateMarkerFormat(dataMarker("bad2", "", "1")));
+  assert.equal(validateMarkerFormat(dataMarker("bad2", "", "1")), null);
   assert.equal(validateMarkerFormat(dataMarker("ok", "粮食", "1")), null);
 });
 
@@ -454,4 +459,48 @@ test("语法错误标记本身报错，引用它的标记继续传播错误", ()
   assert.equal(displays.get("dependent")?.text, "#ERROR!");
   assert.ok(validateFormulaSyntax("NO_SUCH_FN(1)", 3));
   assert.ok(validateFormulaSyntax("1 / 0", 3) === null);
+});
+
+test("带数据名的公式标记既显示计算结果，也能被 COUNT/SUM 按名称使用", () => {
+  let doc = newArchive("具名公式", units);
+  doc = addSection(doc, { name: "甲", tags: [] });
+  const sectionId = doc.sections[0].id;
+
+  doc = addMarkerEntry(doc, sectionId, T, dataMarker("d1", "粮", "10"), "粮").doc;
+  doc = addMarkerEntry(doc, sectionId, T, dataMarker("d2", "粮", "20"), "粮").doc;
+  const named = (id: string, name: string, formula: string): InlineMarker => ({
+    id,
+    kind: "calc",
+    name,
+    formula,
+  });
+  doc = addMarkerEntry(doc, sectionId, T, named("total", "总量", 'SUM("粮")'), "总量").doc;
+  doc = addMarkerEntry(doc, sectionId, T, named("count", "总数", 'COUNT("总量")'), "总数").doc;
+  doc = addMarkerEntry(doc, sectionId, T, named("double", "翻倍", 'SUM("总量") * 2'), "翻倍").doc;
+  doc = addMarkerEntry(doc, sectionId, T, named("selfSum", "自环", 'SUM("自环")'), "自环").doc;
+
+  const displays = displaysAt(doc, T);
+  assert.equal(displays.get("total"), "30");
+  assert.equal(displays.get("count"), "1");
+  assert.equal(displays.get("double"), "60");
+  assert.equal(displays.get("selfSum"), "0");
+});
+
+test("缺失引用检查只列出字符串字面量之外的 @ID", () => {
+  assert.deepEqual(
+    markerReferencesInFormula('SUM("粮") + @gone + previous(@gone, 1) + "@notRef"'),
+    ["gone"],
+  );
+  assert.deepEqual(markerReferencesInFormula('COUNT("a@b") + @ok'), ["ok"]);
+});
+
+test("公式函数名自动统一为大写，字符串、数据名和引用 ID 不改写", () => {
+  assert.equal(
+    normalizeFormulaFunctionCase('round(sum("foo") / 2, 1) + if(true, 1, 0)'),
+    'ROUND(SUM("foo") / 2, 1) + IF(true, 1, 0)',
+  );
+  assert.equal(normalizeFormulaFunctionCase("previous(@mAbc)"), "PREVIOUS(@mAbc)");
+  assert.equal(normalizeFormulaFunctionCase('"round(1)" & INT(2.9)'), '"round(1)" & INT(2.9)');
+  assert.equal(validateFormulaSyntax("int(1.5)", 3), null);
+  assert.ok(validateFormulaSyntax("INT()", 3));
 });

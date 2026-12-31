@@ -220,6 +220,7 @@ function preparePastedSpans(
         const next: CalcMarker = {
           id,
           kind: "calc",
+          name: marker.name,
           formula: rewriteMarkerReferences(marker.formula, mapping),
         };
         if (marker.scope && (marker.scope.entries.length > 0 || marker.scope.sections.length > 0)) {
@@ -668,8 +669,26 @@ export class RichTextEditor {
     ]);
   }
 
-  focus(): void {
-    this.element.focus();
+  focus(options?: FocusOptions): void {
+    this.element.focus(options);
+  }
+
+  /** 把光标放到某个标记之后并保持编辑状态；为了不打断正在编辑的位置，不滚动视口。 */
+  focusAfterMarker(markerId: string): boolean {
+    if (this.destroyed) return false;
+    const chip = [...this.element.querySelectorAll<HTMLElement>(".inline-marker")].find(
+      (item) => item.dataset.markerId === markerId,
+    );
+    if (!chip) return false;
+    this.element.focus({ preventScroll: true });
+    const range = document.createRange();
+    range.setStartAfter(chip);
+    range.collapse(true);
+    const selection = window.getSelection();
+    if (!selection) return false;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return true;
   }
 
   canFormat(): boolean {
@@ -913,10 +932,13 @@ export class RichTextEditor {
   insertLink(targetSectionId: string, label?: string): boolean {
     if (this.destroyed) return false;
 
-    const offsets = this.getSelection();
     let range: Range | null = null;
-    if (offsets) {
-      range = rangeFromOffsets(this.element, offsets.start, offsets.end);
+    const currentSelection = window.getSelection();
+    if (currentSelection && currentSelection.rangeCount > 0) {
+      const current = currentSelection.getRangeAt(0);
+      if (this.element.contains(current.commonAncestorContainer)) {
+        range = current.cloneRange();
+      }
     }
     if (!range) {
       this.element.focus();
@@ -934,7 +956,7 @@ export class RichTextEditor {
         : range.startContainer instanceof Element
           ? range.startContainer
           : null;
-    if (startElement?.closest(".ref, .inline-tag, .inline-marker")) return false;
+    if (startElement?.closest(".ref")) return false;
 
     const link = document.createElement("span");
     link.className = "ref";
@@ -946,7 +968,8 @@ export class RichTextEditor {
       if (!text) return false;
       link.append(document.createTextNode(text));
     } else {
-      if (range.cloneContents().querySelector(".ref, .inline-tag, .inline-marker")) return false;
+      // 行内标记/状态标签是零宽原子，允许跟文字一起被包进引用；已有引用仍不允许嵌套。
+      if (range.cloneContents().querySelector(".ref")) return false;
       const fragment = range.extractContents();
       link.append(fragment);
     }
@@ -1662,11 +1685,12 @@ function updateMarkerChip(
   display: MarkerDisplay,
 ): void {
   chip.textContent = display.text;
-  chip.classList.toggle("inline-marker--data", marker.kind === "data");
-  chip.classList.toggle("inline-marker--calc", marker.kind === "calc");
+  const named = marker.name.trim().length > 0;
+  chip.classList.toggle("inline-marker--data", named);
+  chip.classList.toggle("inline-marker--calc", !named);
   chip.classList.toggle("is-invalid", display.invalid === true);
   chip.classList.toggle("is-error", display.error !== undefined);
-  const label = marker.kind === "data" ? "数据标记" : "计算标记";
+  const label = named ? "具名标记" : "未命名标记";
   const error = markerErrorMessage(display.error);
   chip.title = error ? `${label}：${error}` : label;
   chip.setAttribute(
@@ -2108,6 +2132,33 @@ function scheduleToolbarUpdate(): void {
   });
 }
 
+/**
+ * 行首原子（标签/标记）前的换行符不能被带进选区。
+ * 浏览器把「行首」吸附到上一行文本节点的换行符之前，拖选行首标签时会多选一个 \n；
+ * 只要选区从「紧邻原子前的最后一个换行符」开始并包含这个原子，就把起点移到换行符之后。
+ */
+function trimLeadingNewlineBeforeAtom(): void {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  const start = range.startContainer;
+  if (start.nodeType !== Node.TEXT_NODE) return;
+  const text = start as Text;
+  const offset = range.startOffset;
+  if (text.data[offset] !== "\n" || offset !== text.data.length - 1) return;
+  const next = text.nextSibling;
+  if (!(next instanceof HTMLElement)) return;
+  if (!next.matches(".inline-tag, .inline-marker")) return;
+  if (!next.closest(".rich-editor")?.contains(text)) return;
+  if (!range.intersectsNode(next)) return;
+
+  const adjusted = range.cloneRange();
+  adjusted.setStart(text, offset + 1);
+  if (adjusted.collapsed) return;
+  selection.removeAllRanges();
+  selection.addRange(adjusted);
+}
+
 export function hideFormatToolbar(): void {
   if (toolbarFrame !== 0) {
     window.cancelAnimationFrame(toolbarFrame);
@@ -2130,7 +2181,10 @@ function valueKey(text: string, spans: TextSpan[]): string {
 /* ---------- 全局监听 ---------- */
 
 if (typeof document !== "undefined") {
-  document.addEventListener("selectionchange", scheduleToolbarUpdate);
+  document.addEventListener("selectionchange", () => {
+    trimLeadingNewlineBeforeAtom();
+    scheduleToolbarUpdate();
+  });
   document.addEventListener("focusin", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;

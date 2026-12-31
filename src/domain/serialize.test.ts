@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { parseArchive, serializeArchive } from "./serialize.ts";
-import { addEntry, addSection, newArchive, removeEntryAt, restoreEntryAt, saveRevision, updateSection } from "./mutations.ts";
-import { projectSections } from "./project.ts";
+import { addEntry, addSection, deleteMapBackgroundAt, newArchive, removeEntryAt, restoreEntryAt, saveMapBackground, saveRevision, updateSection } from "./mutations.ts";
+import { keyframeStamps, mapBackgroundAt, projectSections } from "./project.ts";
 import { defaultUnits } from "./time.ts";
 
 const NOV1 = [2010, 11, 1];
@@ -108,7 +108,7 @@ test("没有 folders 字段的旧 v3 存档可以正常读回", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 8);
+  assert.equal(doc.version, 9);
   assert.equal(doc.sections.length, 2);
   assert.deepEqual(doc.sections[0].tags, ["城市"]);
   assert.equal(doc.sections[0].note, "旧备注");
@@ -205,6 +205,7 @@ test("行内数据/计算标记随存档往返，scope 不丢", () => {
   const calcMarker = {
     id: "m2",
     kind: "calc" as const,
+    name: "",
     formula: 'SUM("粮食")',
     scope: { entries: ["ent-a"], sections: [sectionId] },
   };
@@ -226,7 +227,7 @@ test("行内数据/计算标记随存档往返，scope 不丢", () => {
   const spans = revision.spans ?? [];
   assert.deepEqual(spans.map((span) => span.marker), [dataMarker, calcMarker]);
   assert.deepEqual(revision.titleSpans?.map((span) => span.marker), [titleMarker]);
-  assert.equal(restored.version, 8);
+  assert.equal(restored.version, 9);
 });
 
 test("零长度标签和 tagAt 随正文一起存取", () => {
@@ -297,7 +298,7 @@ test("v7 存档仍能读并升级成 v8", () => {
   };
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 8);
+  assert.equal(doc.version, 9);
 });
 
 test("旧 v2 存档读成 v8，格式区间为空", () => {
@@ -316,7 +317,7 @@ test("旧 v2 存档读成 v8，格式区间为空", () => {
 
   const doc = parseArchive(JSON.stringify(legacy));
   assert.ok(doc);
-  assert.equal(doc.version, 8);
+  assert.equal(doc.version, 9);
   assert.equal(doc.sections[0].noteSpans, undefined);
   assert.equal(doc.entries[0].revisions[0].spans, undefined);
 });
@@ -413,7 +414,7 @@ test("地图底图、图片条目和位置随存档往返", () => {
 
   const restored = parseArchive(serializeArchive(built.doc));
   assert.ok(restored);
-  assert.equal(restored.version, 8);
+  assert.equal(restored.version, 9);
   assert.equal(restored.sections[0].kind, "map");
   assert.equal(restored.sections[0].map?.background?.id, "bg");
   const revision = restored.entries[0].revisions[0];
@@ -560,7 +561,7 @@ test("历法设置随存档往返，旧存档读成 v8 但没有 time", () => {
   });
   const restored = parseArchive(serializeArchive(doc));
   assert.ok(restored);
-  assert.equal(restored.version, 8);
+  assert.equal(restored.version, 9);
   assert.equal(restored.meta.time?.mode, "custom");
   assert.equal(restored.meta.time?.start, 2026);
   assert.deepEqual(restored.meta.time?.hidden, [
@@ -577,7 +578,7 @@ test("历法设置随存档往返，旧存档读成 v8 但没有 time", () => {
   delete legacyRecord.meta.time;
   const legacy = parseArchive(JSON.stringify(legacyRecord));
   assert.ok(legacy);
-  assert.equal(legacy.version, 8);
+  assert.equal(legacy.version, 9);
   assert.equal(legacy.meta.time, undefined);
 });
 
@@ -622,7 +623,7 @@ test("v5 自定义历法和顶层省略区间会迁移为 v8 完整时间点", (
   };
   const restored = parseArchive(JSON.stringify(v5));
   assert.ok(restored);
-  assert.equal(restored.version, 8);
+  assert.equal(restored.version, 9);
   assert.equal(restored.meta.time?.custom?.root.label, "年");
   assert.deepEqual(restored.meta.time?.hidden, [
     { from: [2027, 1, 1], to: [2028, 12, 31] },
@@ -647,4 +648,50 @@ test("更新地图底图不会丢掉已有图片条目的位置", () => {
   doc = updateSection(built.doc, sectionId, { map: { background: sampleImage("bg-2") } });
   assert.equal(doc.sections[0].map?.background?.id, "bg-2");
   assert.deepEqual(doc.entries[0].revisions[0].mapPos, { x: 0.4, y: 0.6 });
+});
+
+test("地图底图按时间点取最近关键帧，并参与全局关键帧时间轴", () => {
+  let doc = newArchive("底图关键帧", defaultUnits());
+  doc = addSection(doc, { name: "地图", tags: [], kind: "map", map: { background: null } });
+  const sectionId = doc.sections[0].id;
+  doc = addEntry(doc, sectionId, NOV1, { title: "据点", body: "" }).doc;
+  const bg1 = { id: "bg1", data: "data:image/png;base64,AA==", width: 100, height: 100, name: "一" };
+  const bg2 = { id: "bg2", data: "data:image/png;base64,BB==", width: 200, height: 100, name: "二" };
+  doc = saveMapBackground(doc, sectionId, NOV1, bg1);
+  doc = saveMapBackground(doc, sectionId, NOV3, bg2);
+
+  assert.equal(mapBackgroundAt(doc.sections[0], NOV1)?.id, "bg1");
+  assert.equal(mapBackgroundAt(doc.sections[0], NOV3)?.id, "bg2");
+  assert.equal(mapBackgroundAt(doc.sections[0], [2010, 11, 10])?.id, "bg2");
+  assert.ok(keyframeStamps(doc).some((stamp) => stamp.join("-") === NOV1.join("-")));
+  assert.ok(keyframeStamps(doc).some((stamp) => stamp.join("-") === NOV3.join("-")));
+
+  const restored = parseArchive(serializeArchive(doc));
+  assert.ok(restored);
+  assert.equal(restored.version, 9);
+  assert.equal(restored.sections[0].map?.backgroundRevisions?.length, 2);
+  assert.equal(mapBackgroundAt(restored.sections[0], NOV3)?.id, "bg2");
+
+  doc = deleteMapBackgroundAt(doc, sectionId, NOV3);
+  assert.equal(mapBackgroundAt(doc.sections[0], NOV3)?.id, "bg1");
+});
+
+test("v8 静态底图升级到 v9 时迁到最早关键帧", () => {
+  let doc = newArchive("旧底图", defaultUnits());
+  doc = addSection(doc, { name: "地图", tags: [], kind: "map", map: { background: null } });
+  const sectionId = doc.sections[0].id;
+  doc = addEntry(doc, sectionId, NOV1, { title: "条目", body: "" }).doc;
+  const legacy = JSON.parse(serializeArchive(doc));
+  legacy.version = 8;
+  legacy.sections[0].map = {
+    background: { id: "old-bg", data: "data:image/png;base64,CC==", width: 80, height: 60, name: "旧底图" },
+  };
+
+  const restored = parseArchive(JSON.stringify(legacy));
+  assert.ok(restored);
+  assert.equal(restored.version, 9);
+  assert.equal(restored.sections[0].map?.background, undefined);
+  assert.equal(restored.sections[0].map?.backgroundRevisions?.length, 1);
+  assert.equal(mapBackgroundAt(restored.sections[0], NOV1)?.id, "old-bg");
+  assert.equal(mapBackgroundAt(restored.sections[0], [2010, 11, 20])?.id, "old-bg");
 });

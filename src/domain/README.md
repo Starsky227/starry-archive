@@ -9,7 +9,7 @@
 ## 设计约束
 
 - 所有改写函数都是纯函数：输入旧 `ArchiveDoc`，返回新 `ArchiveDoc`，不原地修改（为撤销/重做留余地）。
-- 存档格式固定为 `version: 8`；读档时接受 v2/v3/v4/v5/v6/v7/v8 并迁成 v8，一律做形状校验，不信任文件内容。
+- 存档格式固定为 `version: 9`；读档时接受 v2/v3/v4/v5/v6/v7/v8/v9 并迁成 v9，一律做形状校验，不信任文件内容。
 - 时间点是**整数向量** `Stamp = number[]`；普通格式长度等于 `units`，自定义历法长度等于当前历法树的层数；比较按字典序。
 
 ## 数据模型（types.ts）
@@ -18,21 +18,21 @@
 | --- | --- | --- |
 | `Stamp` | `number[]`，如 `[2010, 11, 1]` | 与 `units` 等长；不要求是真实日期 |
 | `TimeUnit` | `{ label, max: number \| null }` | `max: null` 表示无上限（年、页码） |
-| `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt?, imageId?, marker? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；`imageId` 是零长度行内图片（引用 `Revision.images` 的 id）；`marker` 是零长度行内数据/计算标记（`DataMarker` / `CalcMarker`）；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
+| `TextSpan` | `{ start, end, bold?, italic?, underline?, strike?, sectionId?, tag?, tagAt?, imageId?, marker? }` | 行内格式区间；`sectionId` 表示跳转到板块的引用；`tag` 是零长度原子标签（`start === end`）：`temporary` 过 `tagAt` 后变待更新，`pending` 一直待更新；`imageId` 是零长度行内图片（引用 `Revision.images` 的 id）；`marker` 是零长度行内固定值/公式标记（`DataMarker` / `CalcMarker`）；UTF-16、半开区间、互不重叠；正文本身仍是纯字符串 |
 | `ArchiveMeta` | `id / name / units / time? / pinnedTags / tagPool / createdAt / updatedAt` | `time` 是档案级历法设置（模式、公元前、开始/结束、省略、自定义历法）；`createdAt`、`updatedAt` 是**现实时间**，只用于排序 |
 | `ImageAsset` | `{ id, data, width, height, name }` | 图片以 data URL 内嵌（单文件存档）；`width`/`height` 是像素尺寸 |
 | `MapPosition` | `{ x, y }` | 地图归一化坐标，0~1，`{0,0}` 左上、`{1,1}` 右下 |
-| `Section` | `{ id, name, tags, note, kind?, map?, updatedAt?, noteSpans?, avatar? }` | `kind` 缺省是文字板块；`kind:"map"` 时 `map.background` 是静态底图。`updatedAt` 用于侧栏倒序；`avatar` 是板块级圆形头像（`sourceImageId + 裁剪坐标 + 192×192 WebP data`），**不参与时间旅行** |
+| `Section` | `{ id, name, tags, note, kind?, map?, updatedAt?, noteSpans?, avatar? }` | `kind` 缺省是文字板块；`kind:"map"` 时 `map.backgroundRevisions` 是按时间点生效的底图关键帧（v8 静态 `map.background` 只作兼容回退）。`updatedAt` 用于侧栏倒序；`avatar` 是板块级圆形头像（`sourceImageId + 裁剪坐标 + 192×192 WebP data`），**不参与时间旅行** |
 | `Entry` | `{ id, sectionId, revisions }` | `revisions` 按 stamp 升序，既有版本不删改 |
 | `Revision` | `{ id, stamp, at, title, titleSpans?, body, spans?, images?, mapPos?, mapTargetSectionId?, mapRotation?, mapScale?, mapLayer?, mapShowLabel?, removed }` | `removed: true` 是「在当前及之后的时间点隐藏」标记；`titleSpans` 是条目名称里的引用/标记（可选；v8 起）；`images` 是条目图片（文字板块用 `spans[].imageId` 内联在正文里，旧版地图取第一张），`mapPos` 是地图位置；`mapTargetSectionId` 有值时是地图上的板块物件，`mapRotation`（0~360°）/`mapScale`（0.25~3）是物件的旋转/缩放，`mapLayer`（越大越靠上）是图层，`mapShowLabel` 控制下方标题是否显示（缺省 true） |
-| `ArchiveDoc` | `{ version: 8, meta, sections, entries }` | 一份档案一个 JSON；v2~v7 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
+| `ArchiveDoc` | `{ version: 9, meta, sections, entries }` | 一份档案一个 JSON；v2~v8 读入时自动升级；旧的 `folders`/`folderId` 字段忽略 |
 
 ### 行内数据 / 计算标记
 
-- `DataMarker = { id, kind: "data", name, value }`：`name` 是数据名（查询/聚合用的“类型”），`value` 可以是数字、文本或空；空表示纯标签，显示为数据名，`COUNT` 仍计 1，但不能参与 `SUM` 或算术。
-- `CalcMarker = { id, kind: "calc", formula, scope? }`：公式的显示结果只派生、不写存档。`scope` 缺省（或两个数组都为空）= 当前标记所在板块的全部可见数据；显式给出时只取 `scope.entries` / `scope.sections` 里的数据。
-- 标记 ID 只允许字母、数字、下划线；正文引用写成 `@ID`。标记可以带 `invalid` 状态（空数据名/公式语法错误）；无效标记被引用时错误会沿依赖传播。
-- 标记可以放在条目正文（`Revision.spans`）和条目标题（`Revision.titleSpans`）；`MarkerSnapshotEntry` 同时接收 `spans` 与 `titleSpans`，所以标题里的数据/计算标记参与聚合和 previous 历史，标题里的计算标记也会得到显示结果。
+- `DataMarker = { id, kind: "data", name, value }`：固定值标记；`name` 是可选数据名（查询/聚合用的“类型”），`value` 可以是数字、文本或空；空表示纯标签，有名称时显示为数据名、无名称时显示为「固定值」。`COUNT` 只统计有名称的标记。
+- `CalcMarker = { id, kind: "calc", name, formula, scope? }`：公式标记；`name` 是可选数据名。公式的显示结果只派生、不写存档。`scope` 缺省（或两个数组都为空）= 当前标记所在板块的全部可见数据；显式给出时只取 `scope.entries` / `scope.sections` 里，且只取有数据名的固定值/公式标记。
+- 有数据名的公式标记也能被 `COUNT/SUM/...` 按名称聚合；聚合时不会把调用聚合函数的标记自身算进去。标记 ID 只允许字母、数字、下划线；正文引用写成 `@ID`。标记可以带 `invalid` 状态（公式语法错误等）；无效/缺失标记被引用时错误会沿依赖传播。
+- 标记可以放在条目正文（`Revision.spans`）和条目标题（`Revision.titleSpans`）；`MarkerSnapshotEntry` 同时接收 `spans` 与 `titleSpans`，所以标题里的固定值/公式标记参与聚合和 previous 历史，标题里的公式标记也会得到显示结果。
 - 标记本身随条目版本链保存；**结果不保存**。历史公式和当前公式一样是版本化内容，所以 `previous()` 在历史快照里按当时的公式计算。
 | `ArchiveTimeConfig` | `mode / bce? / start? / end? / hidden? / custom?` | `mode` = `calendar`（模板：真实公历）/ `custom`（进阶：自定义历法）/ `radix`（基础：沿用档案单位固定进制）；`start`/`end` 是**顶层值**，`hidden` 是完整 `Stamp` 区间（两端包含）；新建档案显式写 `radix`，旧档案缺省时按 `units` 推断 |
 | `CustomCalendarSpec` | `{ root: CalendarLevelSpec }` | `CalendarLevelSpec = { label, values, child?, specials? }`；每层是一个单位，`child` 是默认下一层，`specials` 用指定值覆盖下一层；层数任意，整棵树所有分支必须同深度 |
@@ -64,10 +64,10 @@
 
 - **运算符**：`+ - * / ^ ( )`，以及比较运算 `= <> < <= > >=`（比较优先级低于四则运算）；常用数学优先级（`^` 右结合，`-2^2 = -4`）；除零、无符号/无效结果返回错误码。
 - **IF**：`IF(条件, 真值[, 假值])`；条件支持比较，真假分支惰性求值（未选中的分支不会因为引用失效/除零而报错）；不写假值时返回 `false`，顶层标记最终仍必须得到数字。
-- **聚合**：`COUNT("粮食")` / `COUNT(粮食)` 只按数据名计数，忽略数字/文本/空数据，每个标记算 1；`SUM/AVERAGE/AVG/MIN/MAX` 只接受数字，范围里出现空或文本会报 `#VALUE!`。参数也能是数据标记引用（`@ID`）或中文标识符；聚合范围由该**计算标记的 scope** 决定，默认当前板块，`scope.entries` / `scope.sections` 可显式指定条目或整个板块。
-- **其他函数**：`ROUND(数值[, 小数位])`、`ABS(数值)`。
+- **聚合**：`COUNT("粮食")` / `COUNT(粮食)` 只按数据名计数，忽略数字/文本/空数据，每个有名称的固定值/公式标记算 1；`SUM/AVERAGE/AVG/MIN/MAX` 只接受数字，范围里出现空、文本或计算失败的公式会报错。参数也能是有数据名的标记引用（`@ID`）或中文标识符；聚合范围由该**公式标记的 scope** 决定，默认当前板块，`scope.entries` / `scope.sections` 可显式指定条目或整个板块。
+- **其他函数**：`ROUND(数值[, 小数位])`、`INT(数值)`（向下取整，`INT(-1.1)=-2`）、`ABS(数值)`。函数名不区分大小写，编辑器保存前用 `normalizeFormulaFunctionCase()` 把函数名统一成大写（字符串、数据名和 `@ID` 不改写）。
 - **previous**：`previous()` / `previous(@ID)` / `previous(@ID, 时间跨度)`。时间跨度 `1` = 最高时间级、`2` = 第二级……，省略 = 最短时间级。以当前显示时间为基准，取当前周期开始**之前**最近一个有效关键帧的数值；找不到有效值为 0。计算标记取历史值时会用**当时的公式和当时的数据**。时间跨度超出当前历法层数时校验报错。
-- **错误传播**：空数据名、公式语法错误、`#REF!`、`#VALUE!`、`#DIV/0!`、`#CYCLE!` 等统一用 `{ code, message }` 返回；无效/缺失的数据标记会沿依赖传播。比较两边类型不一致（数字/文本）报 `#VALUE!`。
+- **错误传播**：公式语法错误、`#REF!`、`#VALUE!`、`#DIV/0!`、`#CYCLE!` 等统一用 `{ code, message }` 返回；固定值不是数字/空、或引用缺失时错误沿依赖传播。比较两边类型不一致（数字/文本）报 `#VALUE!`。没有数据名的固定值合法且可被 `@ID` 引用；没有数据名的公式标记只是显示计算结果，不参与按名称聚合。
 - **复制板块**：`duplicateSection()` 会重映射标记 ID、公式里的 `@ID` 引用、`previous()` 参数和内部 scope 的条目/板块 ID；外部引用保持不变。标题里的标记也走同一套 remap。
 - **标题标记**：`MarkerSnapshotEntry.titleSpans` 和 `projectSections()` 的 `ProjectedEntry.titleSpans` 让标题标记在求值、待更新判断（`entryHasPendingTag()`）和导出中与正文标记同样参与。
 - **测试**：`node src/domain/formula.test.ts` 覆盖运算符、聚合、作用域、previous 各时间级、历史公式、复制重映射和标题标记。
@@ -183,7 +183,7 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `newArchive(name, units, time?)` | 建空档案（`version: 8`、标签池为空；可带 `meta.time`） |
+| `newArchive(name, units, time?)` | 建空档案（`version: 9`、标签池为空；可带 `meta.time`） |
 | `renameArchive(doc, name)` | 改名，空名字保留原名 |
 | `togglePinnedTag(doc, tag)` | 置顶/取消置顶；置顶时顺手把标签并入标签池 |
 | `pruneIdleTags(doc)` | **唯一的删标签入口**：清掉没有板块在用的标签，并同步取消其置顶 |
@@ -192,10 +192,12 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addSection(doc, {name, tags, note, noteSpans?, kind?, map?})` | 追加板块；文字板块缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；`kind:"map"` 时名为「新地图」、带 `map.background`，并自动补「地图」标签；标签并入池；`noteSpans` 会按备注长度归一 |
+| `addSection(doc, {name, tags, note, noteSpans?, kind?, map?}, sectionId?)` | 追加板块；文字板块缺省名为「新板块」、备注为「板块下不随时间线变化的内容」；`kind:"map"` 时名为「新地图」、带 `map` 底图结构，并自动补「地图」标签；标签并入池；`noteSpans` 会按备注长度归一；可选 `sectionId` 供模板实例化预生成 id |
 | `updateSection(doc, id, patch)` | 就地改名称/标签/备注/备注格式/地图底图/头像，并更新 `Section.updatedAt`；`patch.avatar = null` 恢复默认头像；`patch.map` 会把板块变成地图并补「地图」标签；新标签并入池（只加不删）；**只改 `note` 而不带 `noteSpans` 时会清空旧格式**，防止区间错位 |
 | `removeSection(doc, id)` | 删板块，连同它的所有条目（不可找回） |
-| `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/头像/全部条目的全部版本深拷贝并换新 id；正文和标题里的行内标记同时重映射 ID、公式里的 `@ID` 引用、`previous()` 参数和内部 scope；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
+| `duplicateSection(doc, id)` | 复制板块：名称加「（副本）」，标签/备注/头像/地图底图关键帧/全部条目的全部版本深拷贝并换新 id；正文和标题里的行内标记同时重映射 ID、公式里的 `@ID` 引用、`previous()` 参数和内部 scope；副本插在原板块后、条目插在原条目后；选中/展示由前端决定 |
+| `saveMapBackground(doc, sectionId, stamp, image)` | 在当前时间点写入/覆盖地图底图关键帧；旧静态 `background` 仍作为更早时间的兼容回退 |
+| `deleteMapBackgroundAt(doc, sectionId, stamp)` | 删除某一个时间点的底图关键帧 |
 | `reorderSectionEntries(doc, sectionId, orderedIds)` | 拖动排序：**只重排当前可见条目的槽位**，未来才出现/被隐藏的条目留在原位；同时更新板块 `updatedAt` |
 
 `addSection` / `updateSection` 只往 `meta.tagPool` 里加，从板块移出标签只影响板块本身（变成闲置标签），这是「移出后能马上加回来」的实现基础。
@@ -204,7 +206,7 @@
 
 | 函数 | 语义 |
 | --- | --- |
-| `addEntry(doc, sectionId, stamp, {title, titleSpans?, body, spans?, images?, mapPos?, mapTargetSectionId?, mapRotation?, mapScale?, mapLayer?, mapShowLabel?})` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`titleSpans` 按 `title` 长度归一，`spans` 按 `body` 长度归一，图片/位置按输入保存；`mapTargetSectionId` 用于地图板块物件 |
+| `addEntry(doc, sectionId, stamp, {title, titleSpans?, body, spans?, images?, mapPos?, mapTargetSectionId?, mapRotation?, mapScale?, mapLayer?, mapShowLabel?}, entryId?)` | 新建条目并写入第一个版本，返回新 doc 与 entryId；`titleSpans` 按 `title` 长度归一，`spans` 按 `body` 长度归一，图片/位置按输入保存；`mapTargetSectionId` 用于地图板块物件；可选 `entryId` 供模板实例化预生成 id |
 | `saveRevision(doc, entryId, stamp, input)` | 在指定时间点写入新版本；**同一 stamp 是覆盖**，不会叠成两版；`titleSpans` 不传时仅当标题文字不变才继承上一版；`images`/`mapPos`/`mapTargetSectionId`/`mapRotation`/`mapScale`/`mapLayer`/`mapShowLabel` 不传时继承该时间点可见的上一版（Word 导入用），传 `[]` 才是清空图片 |
 | `removeEntryAt(doc, entryId, stamp)` | 在该时间点起隐藏；隐藏版本会带上当时的 title/body/spans，因此能原样找回 |
 | `restoreEntryAt(doc, entryId, stamp)` | 在当前时间点写回一个可见版本（优先用隐藏时保留的内容与格式，并保留地图目标/位置/旋转/缩放/图层/标题显示状态） |
@@ -216,6 +218,11 @@
 
 所有 `touch()` 过的函数都会更新 `meta.updatedAt`（现实时间），供档案库列表排序。
 
+## ../templates.ts —— 板块模板
+
+- `SectionTemplate` 保存板块元数据、捕获时间点的地图底图、可见条目及其 `TextSpan` 行内内容（纯数据快照），不把模板塞进 `ArchiveDoc`。
+- `captureSectionTemplate(doc, sectionId, at)` 按时间点投影并深拷贝内容；`instantiateTemplate(template, doc, at)` 生成新板块/新条目 id，并重映射标记 ID、公式 `@ID`、聚合 scope、自引用板块链接和自引用 `mapTargetSectionId`；指向外部板块的链接保持旧 id（目标不存在时由前端显示断链）。模板存储由应用层用 localStorage 完成，纯函数本身不碰浏览器存储。
+
 ## match.ts —— Word 标题匹配
 
 - `normalizeTitle()`：NFKC（全角转半角）、裁首尾、合并空白、小写，用于精确匹配。
@@ -225,9 +232,9 @@
 
 ## serialize.ts —— 存档解析与校验
 
-- `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段；写入 `version: 8`。
+- `serializeArchive(doc)` = `JSON.stringify(doc)`，不做压缩、不排序字段；写入 `version: 9`。
 - `parseArchive(raw)` 返回 `ArchiveDoc | null`（结构对不上整份拒绝）：
-  - 必须是 JSON 对象且 `version` 是 2、3、4、5、6、7 或 8、`meta.id` 是字符串，否则返回 `null`；v2~v7 读入后统一升级为 v8；
+  - 必须是 JSON 对象且 `version` 是 2、3、4、5、6、7、8 或 9、`meta.id` 是字符串，否则返回 `null`；v2~v8 读入后统一升级为 v9；
   - 板块缺 `id`/`name` 丢弃；条目缺 `id`/`sectionId`/`revisions` 丢弃；版本缺 `id`/`stamp` 丢弃；
   - 旧的 `folders`/`section.folderId` 字段直接忽略（文件夹功能已移除），不影响旧 v2/v3 存档读入；
   - 字段类型不对时给默认值（空标题/空正文/`removed: false`/`at: 0`）；`units` 非法时退回 `年-月-日`；
@@ -235,8 +242,9 @@
   - `section.avatar` 仅在 `data` 为 `data:image/` 且宽高有效时保留；`x/y` 夹到 0~1、`size` 夹到 0.05~1，`sourceImageId` 缺失时置空；损坏则丢弃头像，不拒绝整份存档；
   - `revision.mapRotation` 夹到 0~360、`revision.mapScale` 夹到 0.25~3、`revision.mapLayer` 取 >=0 的整数；非法则忽略（投影默认 0/1/0）；`mapShowLabel` 必须是布尔值才保留（投影默认 true）；`mapTargetSectionId` 必须是字符串且非空；
   - `tagPool` 缺失时从 `pinnedTags` + 板块标签补齐（兼容没有标签池的旧存档）；
-  - `meta.time` 可选；存在时必须是合法结构（`mode`、`start`/`end`/完整时间点 `hidden`、通用历法树及其取值/特殊覆盖），自定义历法还会过 `validateCustomCalendar`；不合法的 `time` 会让整份存档被拒绝；v5 的年/月/日结构和顶层 `hidden` 会迁移成 v8；
-  - `titleSpans[].marker` 和 `spans[].marker` 只在 ID/kind/字段类型合法时保留；数据名空白或公式语法错误属于文档内错误，仍原样保存，由公式引擎显示 `!`/错误；
+  - `meta.time` 可选；存在时必须是合法结构（`mode`、`start`/`end`/完整时间点 `hidden`、通用历法树及其取值/特殊覆盖），自定义历法还会过 `validateCustomCalendar`；不合法的 `time` 会让整份存档被拒绝；v5 的年/月/日结构和顶层 `hidden` 会迁移成 v9；
+  - `titleSpans[].marker` 和 `spans[].marker` 只在 ID/kind/字段类型合法时保留；公式里的 `name` 为可选字符串，旧 v8 的 `calc` 读入时补空名称；固定值没有数据名是合法状态；公式语法错误仍原样保存，由公式引擎显示 `!`/错误；
+  - `map.backgroundRevisions` 的每一项只在 `stamp`/`image` 合法时保留并按 stamp 排序；v8 及更早的静态 `map.background` 若有全局最早关键帧，会迁成那个时间点的底图关键帧；没有关键帧时保留静态字段作为兼容回退；
   - 旧存档里的未知字段（例如更旧版本的 `section.tags`）被静默忽略；`kind` 不是 `"map"` 一律按文字板块处理；`kind:"map"` 且缺「地图」标签时读档自动补上。
 
 ## 测试
@@ -249,19 +257,20 @@ npm run test          # node --test src/domain/*.test.ts src/ui/*.test.ts
 | --- | --- |
 | `time.test.ts` | 字典序、坐标一一对应、混合进制、年-季稠密性、公历闰年/月长/连续坐标、周期起点与进位、越界夹取 |
 | `time-custom.test.ts` | 任意深度自定义历法、特殊覆盖、4 年循环/文字纪元/无限月、公元前跳 0、叶子坐标往返、完整时间点省略区间压缩、时间输入解析 |
-| `marks.test.ts` | 重叠区间拆分、越界裁剪、相邻合并、空正文、纯链接片段、链接与格式重叠、零长度标签（临时/待更新）、数据/计算标记归一化与深拷贝、格式/目标/标签比较 |
-| `formula.test.ts` | 四则/括号/幂/一元正负号、比较与 IF（含惰性分支）、COUNT/SUM 的数据语义、作用域（当前板块/条目/其他板块/组合）、previous 各时间级与历史公式、错误传播、复制板块的标记重映射、标题标记参与统计与复制 |
+| `marks.test.ts` | 重叠区间拆分、越界裁剪、相邻合并、空正文、纯链接片段、链接与格式重叠、零长度标签（临时/待更新）、固定值/公式标记归一化与深拷贝、格式/目标/标签比较 |
+| `formula.test.ts` | 四则/括号/幂/一元正负号、比较与 IF（含惰性分支）、COUNT/SUM 的数据语义、具名公式参与聚合、作用域（当前板块/条目/其他板块/组合）、previous 各时间级与历史公式、错误传播、缺失引用扫描、复制板块的标记重映射、标题标记参与统计与复制 |
+| `templates.test.ts` | 文字/地图模板按时间点捕获、模板实例化重映射标记与自引用链接、外部链接保留、地图底图/物件随模板创建、sectionKeyframeStamps 按板块过滤 |
 | `archive.test.ts` | 投影的「到了才出现」「后续更新」「累加」「同点覆盖」、关键帧、hasNewer、板块默认值、标签与、标签池/闲置标签、拖动排序、隐藏与找回、删关键帧、批量删除时间点并移除空条目、备注/正文格式随版本保留、标题标签、临时标签转待更新、直接待更新标签、Word 匹配导入写新关键帧且不删条目、复制板块保留全部版本并深拷贝、参考存档往返（`STARRY_REFERENCE_ARCHIVE`） |
 | `match.test.ts` | 标题归一化（NFKC/空白/大小写）、包含关系、相似度阈值、精确优先、1:1 与重名 |
 | `version.test.ts` | 版本号按数字比较、前缀/后缀、空段与无效字符容错 |
-| `serialize.test.ts` | 序列化往返一致、v2~v7→v8 迁移、任意层自定义历法与完整时间点省略区间往返、格式/引用/标签/标题与正文的数据/计算标记区间往返、图片/地图底图/坐标/板块物件（目标/旋转/缩放/图层/标题显示）往返、图片继承与清空、隐藏/找回保留地图字段、标签池回填、损坏存档拒绝、缺失字段容错 |
+| `serialize.test.ts` | 序列化往返一致、v2~v8→v9 迁移、任意层自定义历法与完整时间点省略区间往返、格式/引用/标签/标题与正文的固定值/公式标记区间往返、图片/地图底图关键帧/坐标/板块物件（目标/旋转/缩放/图层/标题显示）往返、v8 静态底图迁移、图片继承与清空、隐藏/找回保留地图字段、标签池回填、损坏存档拒绝、缺失字段容错 |
 
 ## 待办
 
 领域层相关的待办（完整清单见 [`../../TODO.md`](../../TODO.md)）：
 
 - [ ] 撤销 / 重做：改写函数已是纯函数，还缺一层命令栈与快照策略。
-- [ ] 富文本继续扩展：字号、颜色、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。地图目前有静态底图 + 板块物件（目标/位置/旋转/缩放），区域/图层待做。
+- [ ] 富文本继续扩展：字号、颜色、原生表格需要新的 `TextSpan` 字段或块级模型，并要写迁移；行内引用只支持板块，行内标签目前只有「临时 / 待更新」两种。地图目前有底图关键帧 + 板块物件（目标/位置/旋转/缩放），区域/图层待做。
 - [ ] Word 列表编号：导入时把自动编号固化成正文文本（属于 `docx.rs`，但会影响条目正文的表示）。
 - [ ] 更细的校验错误反馈：现在只有「整份拒绝 / 给默认值」两档，没有逐字段错误说明。
 

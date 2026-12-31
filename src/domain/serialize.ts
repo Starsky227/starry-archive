@@ -13,6 +13,7 @@ import type {
   CustomCalendarSpec,
   Entry,
   ImageAsset,
+  MapBackgroundRevision,
   MapPosition,
   Revision,
   Section,
@@ -23,7 +24,7 @@ import type {
   TimeUnit,
   TimeValueSpec,
 } from "./types.ts";
-import { defaultUnits, isCalendarUnits } from "./time.ts";
+import { compareStamps, defaultUnits, isCalendarUnits } from "./time.ts";
 import { normalizeMarker, normalizeSpans } from "./marks.ts";
 import {
   customTopFirstStamp,
@@ -402,10 +403,51 @@ function toMapPosition(raw: unknown): MapPosition | undefined {
   return { x: clampUnit(record.x), y: clampUnit(record.y) };
 }
 
-function toSectionMap(raw: unknown): SectionMap {
+function toMapBackgroundRevision(raw: unknown): MapBackgroundRevision | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const stamp = toStampArray(record.stamp);
+  const image = toImage(record.image);
+  if (!stamp || !image) return null;
+  return {
+    id:
+      typeof record.id === "string" && record.id
+        ? record.id
+        : `bgrev-${Math.random().toString(36).slice(2, 10)}`,
+    stamp,
+    at: typeof record.at === "number" && Number.isFinite(record.at) ? record.at : 0,
+    image,
+  };
+}
+
+function toSectionMap(raw: unknown, legacyMigrationStamp?: Stamp): SectionMap {
   const record =
     typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
-  return { background: toImage(record.background) };
+  const background = toImage(record.background);
+  const revisions: MapBackgroundRevision[] = [];
+  if (Array.isArray(record.backgroundRevisions)) {
+    for (const item of record.backgroundRevisions) {
+      const revision = toMapBackgroundRevision(item);
+      if (revision) revisions.push(revision);
+    }
+  }
+  revisions.sort((a, b) => compareStamps(a.stamp, b.stamp));
+
+  // v8 及更早的底图是静态的：读档时放到全局最早关键帧，之后按正常关键帧选取。
+  // 没有任何关键帧时保留旧字段作为回退，等用户第一次导入底图时再生成关键帧。
+  if (revisions.length === 0 && background && legacyMigrationStamp) {
+    revisions.push({
+      id: `bgrev-legacy-${Math.random().toString(36).slice(2, 10)}`,
+      stamp: [...legacyMigrationStamp],
+      at: 0,
+      image: background,
+    });
+    return { backgroundRevisions: revisions };
+  }
+
+  const map: SectionMap = { background };
+  if (revisions.length > 0) map.backgroundRevisions = revisions;
+  return map;
 }
 
 /** 读行内格式；格式坏掉时尽量保留合法部分，绝不因为一个片段拒绝整份存档。 */
@@ -502,7 +544,7 @@ function toSectionAvatar(raw: unknown): SectionAvatar | undefined {
   };
 }
 
-function toSections(raw: unknown): Section[] {
+function toSections(raw: unknown, legacyMigrationStamp?: Stamp): Section[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((item) => {
     if (typeof item !== "object" || item === null) return [];
@@ -522,7 +564,7 @@ function toSections(raw: unknown): Section[] {
     };
     if (record.kind === "map") {
       section.kind = "map";
-      section.map = toSectionMap(record.map);
+      section.map = toSectionMap(record.map, legacyMigrationStamp);
     }
     if (typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)) {
       section.updatedAt = record.updatedAt;
@@ -616,7 +658,8 @@ export function parseArchive(raw: string): ArchiveDoc | null {
     record.version !== 5 &&
     record.version !== 6 &&
     record.version !== 7 &&
-    record.version !== 8
+    record.version !== 8 &&
+    record.version !== 9
   ) {
     return null;
   }
@@ -632,7 +675,15 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   const time = toTimeConfig(meta.time, units, storedStamps);
   if (time === null) return null;
 
-  const sections = toSections(record.sections);
+  const earliestStoredStamp = storedStamps.reduce<Stamp | undefined>(
+    (earliest, stamp) =>
+      !earliest || compareStamps(stamp, earliest) < 0 ? stamp : earliest,
+    undefined,
+  );
+  const sections = toSections(
+    record.sections,
+    record.version <= 8 ? earliestStoredStamp : undefined,
+  );
   const pinnedTags = toStringArray(meta.pinnedTags);
   // 旧存档没有 tagPool：从板块标签和置顶标签补齐，读回来就能继续用「清理闲置标签」
   const tagPool = uniqueStrings([
@@ -642,7 +693,7 @@ export function parseArchive(raw: string): ArchiveDoc | null {
   ]);
 
   return {
-    version: 8,
+    version: 9,
     meta: {
       id: meta.id,
       name: typeof meta.name === "string" ? meta.name : "未命名档案",

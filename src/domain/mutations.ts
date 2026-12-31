@@ -50,7 +50,7 @@ function normalizeMapLayer(value: number): number {
 }
 
 function cloneMap(map: SectionMap | undefined, background?: ImageAsset | null): SectionMap {
-  return {
+  const copy: SectionMap = {
     background:
       background !== undefined
         ? background
@@ -60,6 +60,16 @@ function cloneMap(map: SectionMap | undefined, background?: ImageAsset | null): 
           ? { ...map.background }
           : null,
   };
+  if (map?.backgroundRevisions && map.backgroundRevisions.length > 0) {
+    copy.backgroundRevisions = map.backgroundRevisions.map((revision) => ({
+      ...revision,
+      id: revision.id,
+      stamp: [...revision.stamp],
+      at: revision.at,
+      image: { ...revision.image },
+    }));
+  }
+  return copy;
 }
 
 export function newId(prefix: string): string {
@@ -96,7 +106,7 @@ function mergeTagPool(pool: readonly string[], tags: readonly string[]): string[
 export function newArchive(name: string, units: TimeUnit[], time?: ArchiveDoc["meta"]["time"]): ArchiveDoc {
   const now = Date.now();
   return {
-    version: 8,
+    version: 9,
     meta: {
       id: newId("arc"),
       name: name.trim() || "未命名档案",
@@ -138,13 +148,14 @@ export function addSection(
     kind?: "text" | "map";
     map?: SectionMap;
   },
+  sectionId: string = newId("sec"),
 ): ArchiveDoc {
   const isMap = input.kind === "map";
   const note = isMap ? (input.note ?? "") : (input.note ?? NEW_SECTION_NOTE);
   const tags =
     isMap && !input.tags.includes("地图") ? [...input.tags, "地图"] : input.tags;
   const section: Section = {
-    id: newId("sec"),
+    id: sectionId,
     name: input.name.trim() || (isMap ? NEW_MAP_SECTION_NAME : NEW_SECTION_NAME),
     tags,
     note,
@@ -207,6 +218,72 @@ export function updateSection(
         else delete next.noteSpans;
       }
       return next;
+    }),
+  });
+}
+
+/** 在当前时间点写入（或覆盖）地图底图关键帧。 */
+export function saveMapBackground(
+  doc: ArchiveDoc,
+  sectionId: string,
+  stamp: Stamp,
+  image: ImageAsset,
+): ArchiveDoc {
+  const target = doc.sections.find((section) => section.id === sectionId);
+  if (!target || target.kind !== "map") return doc;
+  const now = Date.now();
+  return touch({
+    ...doc,
+    sections: doc.sections.map((section) => {
+      if (section.id !== sectionId) return section;
+      const revisions = [...(section.map?.backgroundRevisions ?? [])];
+      const existing = revisions.findIndex((revision) => sameStamp(revision.stamp, stamp));
+      const next = {
+        id: existing >= 0 ? revisions[existing].id : newId("bgrev"),
+        stamp: [...stamp],
+        at: now,
+        image: { ...image },
+      };
+      if (existing >= 0) revisions[existing] = next;
+      else revisions.push(next);
+      revisions.sort((a, b) => compareStamps(a.stamp, b.stamp));
+      return {
+        ...section,
+        updatedAt: now,
+        map: {
+          ...section.map,
+          backgroundRevisions: revisions,
+        },
+      };
+    }),
+  });
+}
+
+/** 删除某一个时间点的底图关键帧；历史静态回退仍由 Section.map.background 兜底。 */
+export function deleteMapBackgroundAt(
+  doc: ArchiveDoc,
+  sectionId: string,
+  stamp: Stamp,
+): ArchiveDoc {
+  const target = doc.sections.find((section) => section.id === sectionId);
+  if (!target?.map?.backgroundRevisions?.some((revision) => sameStamp(revision.stamp, stamp))) {
+    return doc;
+  }
+  const now = Date.now();
+  return touch({
+    ...doc,
+    sections: doc.sections.map((section) => {
+      if (section.id !== sectionId || !section.map) return section;
+      return {
+        ...section,
+        updatedAt: now,
+        map: {
+          ...section.map,
+          backgroundRevisions: (section.map.backgroundRevisions ?? []).filter(
+            (revision) => !sameStamp(revision.stamp, stamp),
+          ),
+        },
+      };
     }),
   });
 }
@@ -472,6 +549,7 @@ export function addEntry(
   sectionId: string,
   stamp: Stamp,
   input: RevisionInput,
+  entryId: string = newId("ent"),
 ): { doc: ArchiveDoc; entryId: string } {
   const revision: Revision = {
     id: newId("rev"),
@@ -497,7 +575,7 @@ export function addEntry(
   if (input.mapShowLabel !== undefined) revision.mapShowLabel = input.mapShowLabel;
 
   const entry: Entry = {
-    id: newId("ent"),
+    id: entryId,
     sectionId,
     revisions: [revision],
   };

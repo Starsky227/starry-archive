@@ -144,6 +144,7 @@ export function normalizeMarker(raw: unknown): InlineMarker | undefined {
     const marker: CalcMarker = {
       id: record.id,
       kind: "calc",
+      name: typeof record.name === "string" ? record.name : "",
       formula: typeof record.formula === "string" ? record.formula : "",
     };
     const scope = cleanScope(record.scope);
@@ -159,7 +160,12 @@ export function cloneMarker(marker: InlineMarker): InlineMarker {
   if (marker.kind === "data") {
     return { id: marker.id, kind: "data", name: marker.name, value: marker.value };
   }
-  const copy: InlineMarker = { id: marker.id, kind: "calc", formula: marker.formula };
+  const copy: InlineMarker = {
+    id: marker.id,
+    kind: "calc",
+    name: marker.name,
+    formula: marker.formula,
+  };
   if (marker.scope && (marker.scope.entries.length > 0 || marker.scope.sections.length > 0)) {
     copy.scope = {
       entries: [...marker.scope.entries],
@@ -176,6 +182,7 @@ function sameMarker(a: InlineMarker | undefined, b: InlineMarker | undefined): b
     return a.name === b.name && a.value === b.value;
   }
   if (a.kind === "calc" && b.kind === "calc") {
+    if (a.name !== b.name) return false;
     if (a.formula !== b.formula) return false;
     const left = a.scope ?? { entries: [], sections: [] };
     const right = b.scope ?? { entries: [], sections: [] };
